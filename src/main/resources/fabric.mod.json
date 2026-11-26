@@ -28,7 +28,8 @@
     ]
   },
   "mixins": [
-    "ppltrades.mixins.json"
+    "ppltrades.mixins.json",
+    "ppltrades.litematica.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=${loader_version}",
@@ -39,6 +40,8 @@
     "pochatok": "*",
     "jei": "*",
     "roughlyenoughitems": "*",
+    "litematica": "*",
+    "rawmats": "*",
     "modmenu": "*",
     "cloth-config": "*"
   }

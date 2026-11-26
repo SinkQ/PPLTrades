@@ -6,13 +6,11 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.item.ItemStack;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
 
-import java.math.BigDecimal;
-import java.math.MathContext;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -135,10 +133,7 @@ public final class TooltipHandler {
             stats.add(Stat.MEDIAN); // без колонок цены подсказка бессмысленна
         }
 
-        lines.add((unit == 1
-                ? Component.translatable("ppltrades.tooltip.price.header.piece")
-                : Component.translatable("ppltrades.tooltip.price.header.stack", unit))
-                .withStyle(ChatFormatting.GRAY));
+        lines.add(PriceDisplay.header(unit, config.priceCurrency).withStyle(ChatFormatting.GRAY));
 
         if (config.priceLayout == PpltradesConfig.PriceLayout.COMPACT) {
             for (Row row : rows) {
@@ -161,8 +156,8 @@ public final class TooltipHandler {
             List<Component> cells = new ArrayList<>();
             cells.add(row.label().withStyle(ChatFormatting.GRAY));
             for (int i = 0; i < stats.size(); i++) {
-                cells.add(i == 0 ? mainCell(stats.get(0), cur, prev, unit, config.trend)
-                        : plain(cur == null ? null : stats.get(i).of(cur) * unit));
+                cells.add(i == 0 ? mainCell(stats.get(0), cur, prev, unit, config.trend, config.priceCurrency)
+                        : plain(cur == null ? null : stats.get(i).of(cur) * unit, config.priceCurrency));
             }
             if (config.showListings) {
                 cells.add(Component.literal(cur == null ? "0" : String.valueOf(cur.n())).withStyle(ChatFormatting.DARK_GRAY));
@@ -186,8 +181,8 @@ public final class TooltipHandler {
             if (labels) {
                 line.append(column(stats.get(i).key)).append(Component.literal(" "));
             }
-            line.append(i == 0 ? mainCell(stats.get(0), cur, prev, unit, config.trend)
-                    : plain(cur == null ? null : stats.get(i).of(cur) * unit));
+            line.append(i == 0 ? mainCell(stats.get(0), cur, prev, unit, config.trend, config.priceCurrency)
+                    : plain(cur == null ? null : stats.get(i).of(cur) * unit, config.priceCurrency));
         }
         if (config.showListings && cur != null) {
             line.append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
@@ -254,8 +249,8 @@ public final class TooltipHandler {
         return Component.translatable("ppltrades.tooltip.price.col." + key).withStyle(ChatFormatting.DARK_GRAY);
     }
 
-    private static Component plain(Double v) {
-        return Component.literal(v == null ? "—" : format(v)).withStyle(ChatFormatting.WHITE);
+    private static Component plain(Double v, PriceCurrency currency) {
+        return (v == null ? Component.literal("—") : PriceDisplay.format(v, currency)).withStyle(ChatFormatting.WHITE);
     }
 
     /**
@@ -264,15 +259,14 @@ public final class TooltipHandler {
      * ▲ красная — подорожало, ▼ зелёная — подешевело; при равенстве стрелки нет.
      */
     private static Component mainCell(Stat stat, PriceStats cur, PriceStats prev, int unit,
-                                      PpltradesConfig.TrendMode mode) {
+                                      PpltradesConfig.TrendMode mode, PriceCurrency currency) {
         Double currentValue = cur == null ? null : stat.of(cur) * unit;
-        String now = currentValue == null ? null : format(currentValue);
-        MutableComponent cell = Component.literal(now == null ? "—" : now).withStyle(ChatFormatting.AQUA);
+        MutableComponent cell = (currentValue == null ? Component.literal("—") : PriceDisplay.format(currentValue, currency))
+                .withStyle(ChatFormatting.AQUA);
         if (prev == null || mode == PpltradesConfig.TrendMode.OFF) {
             return cell;
         }
         double previousValue = stat.of(prev) * unit;
-        String before = format(previousValue);
         Component arrow = Component.empty();
         if (currentValue != null && Double.isFinite(currentValue) && Double.isFinite(previousValue)) {
             int cmp = Double.compare(currentValue, previousValue);
@@ -285,7 +279,8 @@ public final class TooltipHandler {
         if (mode == PpltradesConfig.TrendMode.ARROW) {
             return cell.append(arrow);
         }
-        return cell.append(Component.literal(" (" + before).withStyle(ChatFormatting.DARK_GRAY))
+        return cell.append(Component.literal(" (").withStyle(ChatFormatting.DARK_GRAY))
+                .append(PriceDisplay.format(previousValue, currency).withStyle(ChatFormatting.DARK_GRAY))
                 .append(arrow)
                 .append(Component.literal(")").withStyle(ChatFormatting.DARK_GRAY));
     }
@@ -321,14 +316,5 @@ public final class TooltipHandler {
             lines.add(line);
         }
         return lines;
-    }
-
-    static String format(double v) {
-        if (!Double.isFinite(v)) {
-            return "?";
-        }
-        BigDecimal d = BigDecimal.valueOf(v);
-        d = v >= 1 ? d.setScale(2, RoundingMode.HALF_UP) : d.round(new MathContext(2, RoundingMode.HALF_UP));
-        return d.stripTrailingZeros().toPlainString();
     }
 }

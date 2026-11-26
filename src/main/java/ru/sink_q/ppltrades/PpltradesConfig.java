@@ -64,6 +64,11 @@ public final class PpltradesConfig {
     public boolean showCategory = true;
     public PriceLayout priceLayout = PriceLayout.TABLE;
     public PriceUnit priceUnit = PriceUnit.AUTO;
+    public PriceCurrency priceCurrency = PriceCurrency.DIAMONDS;
+    public boolean litematicaPrices = true;
+    public PriceCurrency litematicaCurrency = PriceCurrency.MIXED;
+    public boolean litematicaPurchasePrices = false;
+    public LitematicaHighlightMode litematicaHighlightMode = LitematicaHighlightMode.WHITE;
     public boolean showMedian = true;
     public boolean showAvg = true;
     public boolean showMin = true;
@@ -83,7 +88,7 @@ public final class PpltradesConfig {
     // --- сеть ------------------------------------------------------------------------------------
     /** Писать в чат, если сервер цен недоступен. */
     public boolean notifyUnreachable = true;
-    /** Сообщать в чате о новой версии мода (ссылку даёт сервер цен). */
+    /** Сообщать в чате о новой версии мода со ссылкой на Modrinth. */
     public boolean notifyUpdates = true;
 
     public enum TooltipTrigger { SHIFT, ALT, CONTROL, ALWAYS }
@@ -91,6 +96,10 @@ public final class PpltradesConfig {
     public enum PriceLayout { TABLE, COMPACT }
 
     public enum PriceUnit { AUTO, PIECE, STACK }
+
+    public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED }
+
+    public enum LitematicaHighlightMode { WHITE, RAINBOW }
 
     public enum TrendMode { OFF, ARROW, FULL }
 
@@ -181,14 +190,48 @@ public final class PpltradesConfig {
                     || "false".equalsIgnoreCase(collecting.getAsString())))))) {
                 throw new IOException();
             }
+            normalizeEnumValue(root, "priceCurrency", PriceCurrency.values(), PriceCurrency.DIAMONDS);
+            normalizeEnumValue(root, "litematicaCurrency", PriceCurrency.values(), PriceCurrency.MIXED);
+            normalizeEnumValue(root, "litematicaHighlightMode",
+                    LitematicaHighlightMode.values(), LitematicaHighlightMode.WHITE);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
             loaded.signSearchAliases = limitedAliases(loaded.signSearchAliases);
+            normalizePriceCurrency(loaded);
+            if (loaded.litematicaCurrency == null) {
+                loaded.litematicaCurrency = PriceCurrency.MIXED;
+            }
+            if (loaded.litematicaHighlightMode == null) {
+                loaded.litematicaHighlightMode = LitematicaHighlightMode.WHITE;
+            }
             return new ConfigRead(loaded, true);
         } catch (Exception failure) {
             PpltradesConfig disabled = new PpltradesConfig();
             disabled.collectPrices = false;
             return new ConfigRead(disabled, false);
         }
+    }
+
+    private static void normalizePriceCurrency(PpltradesConfig config) {
+        if (config.priceCurrency == null) {
+            config.priceCurrency = PriceCurrency.DIAMONDS;
+        }
+    }
+
+    private static <E extends Enum<E>> void normalizeEnumValue(
+            JsonObject root, String key, E[] values, E defaultValue) {
+        JsonElement element = root.get(key);
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+            String value = element.getAsString();
+            for (E candidate : values) {
+                if (candidate.name().equals(value)) {
+                    return;
+                }
+            }
+        }
+        root.addProperty(key, defaultValue.name());
     }
 
     /** Returns whether a nonblank API base URL is a valid HTTPS URL. */

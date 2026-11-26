@@ -12,6 +12,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ru.sink_q.ppltrades.compat.litematica.LitematicaMixinPlugin;
+import ru.sink_q.ppltrades.compat.litematica.LitematicaPrices;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 import ru.sink_q.ppltrades.price.PriceApi;
 
@@ -33,6 +35,9 @@ public class Ppltrades implements ClientModInitializer {
         TradeCategories.load();
         SignSearch.register();
         BarrelHighlight.register();
+        if (LitematicaMixinPlugin.supported()) {
+            LitematicaPrices.register();
+        }
 
         ItemTooltipCallback.EVENT.register((stack, context, flag, lines) -> TooltipHandler.append(stack, lines));
 
@@ -89,7 +94,8 @@ public class Ppltrades implements ClientModInitializer {
     }
 
     public static void refreshVisiblePrices() {
-        if (PpltradesConfig.get().showPrices && isPriceTrackingActive()) {
+        var config = PpltradesConfig.get();
+        if ((config.showPrices || (config.litematicaPrices && LitematicaMixinPlugin.supported())) && isPriceTrackingActive()) {
             PriceApi.refreshPrices();
         }
     }

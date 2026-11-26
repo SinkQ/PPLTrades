@@ -208,9 +208,8 @@ public final class PriceApi {
                     Set<String> worlds = new HashSet<>();
                     JsonObject config = JsonParser.parseString(response.body()).getAsJsonObject();
                     JsonElement latest = config.get("latestVersion");
-                    JsonElement url = config.get("downloadUrl");
-                    if (latest != null && latest.isJsonPrimitive() && url != null && url.isJsonPrimitive()) {
-                        ru.sink_q.ppltrades.UpdateNotice.onConfig(latest.getAsString(), url.getAsString());
+                    if (latest != null && latest.isJsonPrimitive() && latest.getAsJsonPrimitive().isString()) {
+                        ru.sink_q.ppltrades.UpdateNotice.onConfig(latest.getAsString());
                     }
                     JsonElement list = config.get("tradingWorlds");
                     if (list == null || !list.isJsonArray()) {

@@ -12,6 +12,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.item.ItemStack;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
@@ -79,6 +80,7 @@ public final class ItemInfoScreen extends Screen {
     private final String key;
     private Range range = Range.WEEK;
     private boolean perStack;
+    private PriceCurrency currency;
     private List<Point> history;     // null = загрузка
     private boolean historyFailed;
     private List<Listing> listings;  // null = загрузка
@@ -97,7 +99,9 @@ public final class ItemInfoScreen extends Screen {
         int max = stack.getMaxStackSize();
         Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
         double ref = prices == null ? 1 : referenceMedian(prices);
-        PpltradesConfig.PriceUnit unit = PpltradesConfig.get().priceUnit;
+        PpltradesConfig config = PpltradesConfig.get();
+        PpltradesConfig.PriceUnit unit = config.priceUnit;
+        this.currency = config.priceCurrency;
         this.perStack = max > 1 && (unit == PpltradesConfig.PriceUnit.STACK
                 || (unit == PpltradesConfig.PriceUnit.AUTO && ref < 1));
     }
@@ -121,20 +125,29 @@ public final class ItemInfoScreen extends Screen {
             }).bounds(x, chartTop - 2, 32, 14).build());
             x += 34;
         }
-        // 4 кнопки на всю ширину окна; короткие подписи, полный текст — во всплывающей подсказке
+        // Короткие подписи, полный текст — во всплывающей подсказке.
         int by = height - 26;
         int gap = 6;
-        int bw = (WIDTH - 3 * gap) / 4;
+        int bw = (WIDTH - 4 * gap) / 5;
         addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.unit." + (perStack ? "stack" : "piece")),
                 b -> {
                     perStack = !perStack && stack.getMaxStackSize() > 1;
                     b.setMessage(Component.translatable("ppltrades.info.unit." + (perStack ? "stack" : "piece")));
                 }).bounds(left, by, bw, 20)
                 .tooltip(Tooltip.create(Component.translatable("ppltrades.info.unit.tooltip"))).build());
+        addRenderableWidget(Button.builder(PriceDisplay.currencyLabel(currency), b -> {
+            currency = switch (currency) {
+                case DIAMONDS -> PriceCurrency.BLOCKS;
+                case BLOCKS -> PriceCurrency.MIXED;
+                case MIXED -> PriceCurrency.DIAMONDS;
+            };
+            b.setMessage(PriceDisplay.currencyLabel(currency));
+        }).bounds(left + bw + gap, by, bw, 20)
+                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.currency.tooltip"))).build());
         addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.search"), b -> {
             onClose();
             SignSearch.search(stack);
-        }).bounds(left + bw + gap, by, bw, 20)
+        }).bounds(left + 2 * (bw + gap), by, bw, 20)
                 .tooltip(Tooltip.create(Component.translatable("ppltrades.info.search.tooltip"))).build());
         addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.site"), b -> {
             String apiUrl = PpltradesConfig.activeApiUrl();
@@ -142,10 +155,10 @@ public final class ItemInfoScreen extends Screen {
                 ConfirmLinkScreen.confirmLinkNow(this, URI.create(apiUrl + "/#/item/"
                         + URLEncoder.encode(key, StandardCharsets.UTF_8).replace("+", "%20")), false);
             }
-        }).bounds(left + 2 * (bw + gap), by, bw, 20)
+        }).bounds(left + 3 * (bw + gap), by, bw, 20)
                 .tooltip(Tooltip.create(Component.translatable("ppltrades.info.site.tooltip"))).build());
         addRenderableWidget(Button.builder(Component.translatable("gui.back"), b -> onClose())
-                .bounds(left + 3 * (bw + gap), by, bw, 20).build());
+                .bounds(left + 4 * (bw + gap), by, bw, 20).build());
 
         if (history == null && !historyFailed) {
             loadHistory();
@@ -324,15 +337,14 @@ public final class ItemInfoScreen extends Screen {
 
     private void drawStats(GuiGraphicsExtractor g, int y) {
         int unit = perStack ? stack.getMaxStackSize() : 1;
-        g.text(font, Component.translatable(perStack ? "ppltrades.tooltip.price.header.stack" : "ppltrades.tooltip.price.header.piece",
-                unit), left, y, C_MUTED, false);
+        g.text(font, PriceDisplay.header(unit, currency), left, y, C_MUTED, false);
         Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
         int colW = WIDTH / 3;
         int i = 0;
         for (PriceStats.Window w : PriceStats.Window.values()) {
             int x = left + i++ * colW;
             int cy = y + 12;
-            g.outline(x, cy, colW - 6, 50, C_BORDER);
+            g.outline(x, cy, colW - 6, currency == PriceCurrency.MIXED ? 56 : 50, C_BORDER);
             g.text(font, Component.translatable("ppltrades.tooltip.price.window." + w.key), x + 5, cy + 4, C_MUTED, false);
             PriceStats.Trend t = prices == null ? null : prices.get(w);
             PriceStats cur = t == null ? null : t.current();
@@ -340,27 +352,40 @@ public final class ItemInfoScreen extends Screen {
                 g.text(font, Component.translatable("ppltrades.info.no_data"), x + 5, cy + 18, C_MUTED, false);
                 continue;
             }
-            String median = TooltipHandler.format(cur.median() * unit);
-            g.text(font, Component.literal(median).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD), x + 5, cy + 16, C_TEXT, true);
+            Component median = priceText(cur.median(), unit).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD);
+            g.text(font, median, x + 5, cy + 16, C_TEXT, true);
             PriceStats prev = t.previous();
             if (prev != null && Double.isFinite(cur.median()) && cur.median() > 0
                     && Double.isFinite(prev.median()) && prev.median() > 0) {
-                String before = TooltipHandler.format(prev.median() * unit);
                 int cmp = Double.compare(cur.median(), prev.median());
                 if (cmp != 0) {
                     double pct = (cur.median() / prev.median() - 1) * 100;
                     if (Double.isFinite(pct)) {
                         MutableComponent tr = Component.literal((cmp > 0 ? "▲ +" : "▼ ") + Math.round(pct) + "%")
                                 .withStyle(cmp > 0 ? ChatFormatting.RED : ChatFormatting.GREEN);
-                        g.text(font, tr, x + 10 + font.width(median), cy + 16, C_TEXT, false);
+                        int trendX = x + 10 + font.width(median);
+                        if (trendX + font.width(tr) <= x + colW - 9) {
+                            g.text(font, tr, trendX, cy + 16, C_TEXT, false);
+                        }
                     }
                 }
             }
-            g.text(font, Component.translatable("ppltrades.info.min_avg",
-                            TooltipHandler.format(cur.min() * unit), TooltipHandler.format(cur.avg() * unit)),
-                    x + 5, cy + 28, C_MUTED, false);
-            g.text(font, Component.translatable("ppltrades.tooltip.price.listings", cur.n()), x + 5, cy + 38, C_MUTED, false);
+            Component min = priceText(cur.min(), unit);
+            Component avg = priceText(cur.avg(), unit);
+            int lotsY = cy + 38;
+            if (currency == PriceCurrency.MIXED) {
+                g.text(font, Component.translatable("ppltrades.info.stat.min", min), x + 5, cy + 26, C_MUTED, false);
+                g.text(font, Component.translatable("ppltrades.info.stat.avg", avg), x + 5, cy + 35, C_MUTED, false);
+                lotsY = cy + 44;
+            } else {
+                g.text(font, Component.translatable("ppltrades.info.min_avg", min, avg), x + 5, cy + 28, C_MUTED, false);
+            }
+            g.text(font, Component.translatable("ppltrades.tooltip.price.listings", cur.n()), x + 5, lotsY, C_MUTED, false);
         }
+    }
+
+    private MutableComponent priceText(double perItem, int quantity) {
+        return PriceDisplay.format(perItem * quantity, currency);
     }
 
     private void drawChart(GuiGraphicsExtractor g, int mouseX, int mouseY) {
@@ -396,8 +421,8 @@ public final class ItemInfoScreen extends Screen {
         int pw = w - 8;
         int py = y0 + 4;
         int ph = h - 8;
-        g.text(font, TooltipHandler.format(hi), x0 + 3, y0 + 2, C_MUTED, false);
-        g.text(font, TooltipHandler.format(lo), x0 + 3, y0 + h - 10, C_MUTED, false);
+        g.text(font, PriceDisplay.format(hi, currency), x0 + 3, y0 + 2, C_MUTED, false);
+        g.text(font, PriceDisplay.format(lo, currency), x0 + 3, y0 + h - 10, C_MUTED, false);
 
         int prevMx = -1, prevMy = 0, prevLx = -1, prevLy = 0;
         Point hover = null;
@@ -429,7 +454,7 @@ public final class ItemInfoScreen extends Screen {
         if (hover != null) {
             long ago = System.currentTimeMillis() / 1000 - hover.t();
             Component tip = Component.translatable("ppltrades.info.point",
-                    ago(ago), TooltipHandler.format(hover.median() * unit), TooltipHandler.format(hover.min() * unit));
+                    ago(ago), priceText(hover.median(), unit), priceText(hover.min(), unit));
             int tw = font.width(tip) + 6;
             int tx = Math.min(mouseX + 6, x0 + w - tw);
             g.fill(tx, mouseY - 14, tx + tw, mouseY - 2, 0xE0000000);
@@ -463,7 +488,7 @@ public final class ItemInfoScreen extends Screen {
         int wPrice = font.width(hPrice), wCount = font.width(hCount), wCoords = font.width(hCoords);
         int wSeller = font.width(hSeller);
         for (Listing l : listings) {
-            wPrice = Math.max(wPrice, font.width(TooltipHandler.format(l.price() * unit)));
+            wPrice = Math.max(wPrice, font.width(priceText(l.price(), unit)));
             wCount = Math.max(wCount, font.width(String.valueOf(l.count())));
             wCoords = Math.max(wCoords, font.width(l.coords()));
             wSeller = Math.max(wSeller, font.width(l.seller()));
@@ -490,7 +515,7 @@ public final class ItemInfoScreen extends Screen {
             if (hovered) {
                 g.fill(left - 2, y - 1, left + WIDTH + 2, y + ROW - 1, 0x30FFFFFF);
             }
-            g.text(font, TooltipHandler.format(l.price() * unit), left, y, 0xFF55FFFF, false);
+            g.text(font, priceText(l.price(), unit), left, y, 0xFF55FFFF, false);
             g.text(font, String.valueOf(l.count()), xCount, y, C_TEXT, false);
             g.text(font, l.coords(), xCoords, y, C_TEXT, false);
             g.text(font, font.plainSubstrByWidth(l.seller(), wSeller), xSeller, y, 0xFFFFD27F, false);

@@ -1,0 +1,89 @@
+package ru.sink_q.ppltrades;
+
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
+
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
+import java.util.Locale;
+
+/** Presentation only: received prices and calculations remain in diamonds. */
+public final class PriceDisplay {
+    private static final int DIAMONDS_PER_BLOCK = 9;
+    private static final BigDecimal BLOCK = BigDecimal.valueOf(DIAMONDS_PER_BLOCK);
+
+    private PriceDisplay() {}
+
+    static MutableComponent currencyLabel(PriceCurrency currency) {
+        return Component.translatable("ppltrades.price.currency." + currency.name().toLowerCase(Locale.ROOT));
+    }
+
+    static MutableComponent header(int quantity, PriceCurrency currency) {
+        return quantity == 1
+                ? Component.translatable("ppltrades.tooltip.price.header.piece", currencyLabel(currency))
+                : Component.translatable("ppltrades.tooltip.price.header.stack", quantity, currencyLabel(currency));
+    }
+
+    static MutableComponent format(double diamonds, PriceCurrency currency) {
+        if (!Double.isFinite(diamonds) || diamonds < 0) {
+            return Component.literal("?");
+        }
+        return switch (currency) {
+            case DIAMONDS -> Component.literal(decimal(diamonds));
+            case BLOCKS -> Component.literal(decimal(diamonds / DIAMONDS_PER_BLOCK));
+            case MIXED -> mixed(diamonds);
+        };
+    }
+
+    public static MutableComponent withUnit(double diamonds, PriceCurrency currency) {
+        var amount = format(diamonds, currency);
+        return currency == PriceCurrency.MIXED ? amount : amount.append(" ").append(currencyLabel(currency));
+    }
+
+    /** Whole-payment prices never show a fraction of a diamond block. */
+    public static MutableComponent wholeDiamonds(long diamonds, PriceCurrency currency) {
+        if (currency == PriceCurrency.DIAMONDS) {
+            return Component.literal(Long.toString(diamonds)).append(" ").append(currencyLabel(currency));
+        }
+        String blocks = Long.toString(diamonds / DIAMONDS_PER_BLOCK);
+        String remainder = Long.toString(diamonds % DIAMONDS_PER_BLOCK);
+        return currency == PriceCurrency.BLOCKS && remainder.equals("0")
+                ? Component.translatable("ppltrades.price.mixed.blocks", blocks)
+                : mixed(blocks, remainder);
+    }
+
+    private static MutableComponent mixed(double diamonds) {
+        var amount = split(diamonds);
+        return mixed(amount.blocks().toPlainString(), amount.remainder().toPlainString());
+    }
+
+    private static MutableComponent mixed(String blocks, String remainder) {
+        if (blocks.equals("0")) {
+            return Component.translatable("ppltrades.price.mixed.diamonds", remainder);
+        }
+        if (remainder.equals("0")) {
+            return Component.translatable("ppltrades.price.mixed.blocks", blocks);
+        }
+        return Component.translatable("ppltrades.price.mixed", blocks, remainder);
+    }
+
+    private record MixedAmount(BigDecimal blocks, BigDecimal remainder) {}
+
+    private static MixedAmount split(double diamonds) {
+        // Round first so, e.g., 17.999 is shown as 2 blocks rather than 1 block + 9 diamonds.
+        BigDecimal[] split = rounded(diamonds).divideAndRemainder(BLOCK);
+        return new MixedAmount(split[0].setScale(0), split[1].stripTrailingZeros());
+    }
+
+    private static String decimal(double value) {
+        return rounded(value).toPlainString();
+    }
+
+    private static BigDecimal rounded(double value) {
+        BigDecimal d = BigDecimal.valueOf(value);
+        return (value >= 1 ? d.setScale(2, RoundingMode.HALF_UP) : d.round(new MathContext(2, RoundingMode.HALF_UP)))
+                .stripTrailingZeros();
+    }
+}

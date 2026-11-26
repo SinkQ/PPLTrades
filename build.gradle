@@ -47,11 +47,21 @@ dependencies {
     compileOnly "me.shedaniel.cloth:basic-math:0.6.1"
     compileOnly "maven.modrinth:modmenu:${project.modmenu_version}"
     compileOnly "maven.modrinth:cloth-config:${project.cloth_config_version}"
+    compileOnly "maven.modrinth:litematica:${project.litematica_version}"
+    compileOnly "maven.modrinth:malilib:${project.malilib_version}"
+    compileOnly "maven.modrinth:litematica-rawmaterials:${project.rawmats_version}"
     runtimeOnly "maven.modrinth:modmenu:${project.modmenu_version}"
     runtimeOnly "maven.modrinth:cloth-config:${project.cloth_config_version}"
+    if (project.hasProperty('testLitematica') || project.hasProperty('testRawmats')) {
+        runtimeOnly "maven.modrinth:litematica:${project.litematica_version}"
+        runtimeOnly "maven.modrinth:malilib:${project.malilib_version}"
+    }
     if (project.hasProperty('testRei')) { // gradlew runClient -PtestRei
         runtimeOnly "maven.modrinth:rei:${project.rei_version}"
         runtimeOnly "maven.modrinth:architectury-api:${project.architectury_version}"
+    }
+    if (project.hasProperty('testRawmats')) {
+        runtimeOnly "maven.modrinth:litematica-rawmaterials:${project.rawmats_version}"
     }
 }
 
@@ -112,6 +122,30 @@ tasks.register('testPriceStatsValidation', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.price.PriceStatsValidationTest'
 }
 
+tasks.register('testPriceDisplay', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.PriceDisplayTest'
+}
+
+tasks.register('testMaterialQuote', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.compat.litematica.MaterialQuoteTest'
+}
+
+tasks.register('testPurchasePlan', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.compat.litematica.PurchasePlanTest'
+}
+
+tasks.register('testCraftPurchasePlanner', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.compat.litematica.CraftPurchasePlannerTest'
+}
+
 tasks.register('testPrivateJsonFiles', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -148,7 +182,8 @@ tasks.named('test') {
     // Проверки запускаются обычными Java main, без зависимости от JUnit.
     failOnNoDiscoveredTests = false
     dependsOn 'testSignSearchMasks', 'testConfigScreenValues', 'testApiTransport', 'testUpdateNotice',
-            'testPriceStatsValidation', 'testPrivateJsonFiles', 'testQueueJson'
+            'testPriceStatsValidation', 'testPriceDisplay', 'testMaterialQuote', 'testPurchasePlan',
+            'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson'
 }
 
 jar {

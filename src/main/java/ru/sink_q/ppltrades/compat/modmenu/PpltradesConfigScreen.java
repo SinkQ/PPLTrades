@@ -23,10 +23,12 @@ final class PpltradesConfigScreen {
     static Screen create(Screen parent) {
         PpltradesConfig config = PpltradesConfig.get();
         boolean previouslyShowedPrices = config.showPrices;
+        boolean previouslyShowedLitematicaPrices = config.litematicaPrices;
         var builder = ConfigBuilder.create().setParentScreen(parent).setTitle(text("title"))
                 .setSavingRunnable(() -> {
                     PpltradesConfig.save();
-                    if (!previouslyShowedPrices && config.showPrices) {
+                    if ((!previouslyShowedPrices && config.showPrices)
+                            || (!previouslyShowedLitematicaPrices && config.litematicaPrices)) {
                         Ppltrades.refreshVisiblePrices();
                     }
                 });
@@ -60,6 +62,13 @@ final class PpltradesConfigScreen {
                 .setTooltip(text("unit.tooltip"))
                 .setSaveConsumer(value -> config.priceUnit = value)
                 .build());
+        tooltip.addEntry(entries.startEnumSelector(text("currency"), PpltradesConfig.PriceCurrency.class,
+                        config.priceCurrency)
+                .setDefaultValue(PpltradesConfig.PriceCurrency.DIAMONDS)
+                .setEnumNameProvider(value -> text("currency." + value.name().toLowerCase(java.util.Locale.ROOT)))
+                .setTooltip(text("currency.tooltip"))
+                .setSaveConsumer(value -> config.priceCurrency = value)
+                .build());
         tooltip.addEntry(entries.startSubCategory(text("columns"), List.of(
                         toggle(entries, "col.median", config.showMedian, true, v -> config.showMedian = v),
                         toggle(entries, "col.avg", config.showAvg, true, v -> config.showAvg = v),
@@ -80,6 +89,27 @@ final class PpltradesConfigScreen {
                 .setEnumNameProvider(value -> text("trend." + value.name().toLowerCase()))
                 .setTooltip(text("trend.tooltip"))
                 .setSaveConsumer(value -> config.trend = value)
+                .build());
+
+        var litematica = builder.getOrCreateCategory(text("litematica"));
+        litematica.addEntry(toggle(entries, "litematica_prices", config.litematicaPrices, true,
+                value -> config.litematicaPrices = value));
+        litematica.addEntry(toggle(entries, "litematica_purchase_prices", config.litematicaPurchasePrices, false,
+                value -> config.litematicaPurchasePrices = value));
+        litematica.addEntry(entries.startEnumSelector(text("litematica_currency"),
+                        PpltradesConfig.PriceCurrency.class, config.litematicaCurrency)
+                .setDefaultValue(PpltradesConfig.PriceCurrency.MIXED)
+                .setEnumNameProvider(value -> text("currency." + value.name().toLowerCase(java.util.Locale.ROOT)))
+                .setTooltip(text("litematica_currency.tooltip"))
+                .setSaveConsumer(value -> config.litematicaCurrency = value)
+                .build());
+        litematica.addEntry(entries.startEnumSelector(text("litematica_highlight_style"),
+                        PpltradesConfig.LitematicaHighlightMode.class, config.litematicaHighlightMode)
+                .setDefaultValue(PpltradesConfig.LitematicaHighlightMode.WHITE)
+                .setEnumNameProvider(value -> text("litematica_highlight_style."
+                        + value.name().toLowerCase(java.util.Locale.ROOT)))
+                .setTooltip(text("litematica_highlight_style.tooltip"))
+                .setSaveConsumer(value -> config.litematicaHighlightMode = value)
                 .build());
 
         // --- сбор и сеть -------------------------------------------------------------------------

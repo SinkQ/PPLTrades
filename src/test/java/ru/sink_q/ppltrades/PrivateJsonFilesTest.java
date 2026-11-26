@@ -77,6 +77,44 @@ public final class PrivateJsonFilesTest {
         Path path = directory.resolve("config-fixture.json");
         var absent = PpltradesConfig.readForLoad(path);
         check(absent.saveOnLoad() && absent.config().collectPrices, "Absent config lost the normal defaults");
+        check(absent.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS,
+                "Absent config lost the default price currency");
+        check(absent.config().litematicaPrices
+                        && !absent.config().litematicaPurchasePrices
+                        && absent.config().litematicaCurrency == PpltradesConfig.PriceCurrency.MIXED
+                        && absent.config().litematicaHighlightMode == PpltradesConfig.LitematicaHighlightMode.WHITE,
+                "Absent config lost the Litematica defaults");
+        Files.writeString(path, "{\"collectPrices\":false}");
+        var legacyConfig = PpltradesConfig.readForLoad(path);
+        check(legacyConfig.saveOnLoad()
+                        && legacyConfig.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS
+                        && legacyConfig.config().litematicaCurrency == PpltradesConfig.PriceCurrency.MIXED
+                        && legacyConfig.config().litematicaHighlightMode == PpltradesConfig.LitematicaHighlightMode.WHITE,
+                "Config without a price currency lost the default");
+        for (String invalidCurrency : List.of("{\"priceCurrency\":null}", "{\"priceCurrency\":\"INVALID\"}")) {
+            Files.writeString(path, invalidCurrency);
+            var loaded = PpltradesConfig.readForLoad(path);
+            check(loaded.saveOnLoad()
+                            && loaded.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS,
+                    "Invalid price currency did not fall back to diamonds");
+        }
+        for (String invalidCurrency : List.of("{\"litematicaCurrency\":null}",
+                "{\"litematicaCurrency\":\"INVALID\"}")) {
+            Files.writeString(path, invalidCurrency);
+            var loaded = PpltradesConfig.readForLoad(path);
+            check(loaded.saveOnLoad()
+                            && loaded.config().litematicaCurrency == PpltradesConfig.PriceCurrency.MIXED,
+                    "Invalid Litematica currency did not fall back to mixed");
+        }
+        for (String invalidMode : List.of("{\"litematicaHighlightMode\":null}",
+                "{\"litematicaHighlightMode\":\"INVALID\"}")) {
+            Files.writeString(path, invalidMode);
+            var loaded = PpltradesConfig.readForLoad(path);
+            check(loaded.saveOnLoad()
+                            && loaded.config().litematicaHighlightMode
+                            == PpltradesConfig.LitematicaHighlightMode.WHITE,
+                    "Invalid Litematica highlight mode did not fall back to warm white");
+        }
         for (String invalid : List.of("", "{", "null", "[]", "{} {}", "{\"collectPrices\":null}",
                 "{\"collectPrices\":\"unknown\"}", "{\"collectPrices\":12}")) {
             Files.writeString(path, invalid);
@@ -96,6 +134,11 @@ public final class PrivateJsonFilesTest {
 
         PpltradesConfig config = new PpltradesConfig();
         config.collectPrices = false;
+        config.priceCurrency = PpltradesConfig.PriceCurrency.MIXED;
+        config.litematicaPrices = false;
+        config.litematicaPurchasePrices = true;
+        config.litematicaCurrency = PpltradesConfig.PriceCurrency.BLOCKS;
+        config.litematicaHighlightMode = PpltradesConfig.LitematicaHighlightMode.RAINBOW;
         config.proxy = "http://name:label@127.0.0.1:7890/";
         config.signSearchAliases = Map.of("minecraft:copper_block", List.of("Медный блок", "A=B"));
         // An explicit save can repair an ordinary invalid/oversized file.
@@ -104,6 +147,13 @@ public final class PrivateJsonFilesTest {
         check("http://127.0.0.1:7890/".equals(config.proxy), "Local HTTP proxy changed");
         var valid = PpltradesConfig.readForLoad(path);
         check(valid.saveOnLoad() && !valid.config().collectPrices, "Valid opt-out config changed");
+        check(valid.config().priceCurrency == PpltradesConfig.PriceCurrency.MIXED,
+                "Price currency did not persist");
+        check(!valid.config().litematicaPrices
+                        && valid.config().litematicaPurchasePrices
+                        && valid.config().litematicaCurrency == PpltradesConfig.PriceCurrency.BLOCKS
+                        && valid.config().litematicaHighlightMode == PpltradesConfig.LitematicaHighlightMode.RAINBOW,
+                "Litematica price settings did not persist");
         check(config.signSearchAliases.equals(valid.config().signSearchAliases), "Ordinary aliases changed");
         checkOwnerOnly(path);
 
