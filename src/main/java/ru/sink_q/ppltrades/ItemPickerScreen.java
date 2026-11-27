@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -251,10 +252,11 @@ public final class ItemPickerScreen extends Screen {
         if (stack.isEmpty()) {
             return false;
         }
-        if (event.button() == 1) { // ПКМ: поиск по табличкам, вернуться в игру к подсветке
+        // В 26.3 кнопки нумеруются с 1 (левая = 1, правая = 3), а не как в GLFW: только константы.
+        if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) { // поиск по табличкам, назад в игру к подсветке
             onClose();
             SignSearch.search(stack);
-        } else if (event.button() == 0) {
+        } else if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             minecraft.gui.setScreen(new ItemInfoScreen(this, stack.copy()));
         }
         return true;
