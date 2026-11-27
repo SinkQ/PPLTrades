@@ -2,6 +2,7 @@ package ru.sink_q.ppltrades;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
@@ -30,6 +31,7 @@ public final class SignSearch {
 
     private static KeyMapping searchKey;
     private static KeyMapping infoKey;
+    private static KeyMapping pickerKey;
 
     private SignSearch() {
     }
@@ -47,9 +49,27 @@ public final class SignSearch {
                 InputConstants.KEY_I,
                 Ppltrades.KEY_CATEGORY
         ));
+        // ' — на русской раскладке это клавиша Э
+        pickerKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.ppltrades.item_picker",
+                InputConstants.Type.KEYBOARD,
+                InputConstants.KEY_APOSTROPHE,
+                Ppltrades.KEY_CATEGORY
+        ));
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (pickerKey.consumeClick()) {
+                if (mc.gui.screen() == null && mc.player != null) {
+                    mc.gui.setScreen(new ItemPickerScreen(null));
+                }
+            }
+        });
     }
 
     public static void onScreenKeyPress(Screen screen, KeyEvent event) {
+        if (pickerKey.matches(event) && !(screen instanceof ItemPickerScreen) && !isTyping(screen)) {
+            Minecraft.getInstance().gui.setScreen(new ItemPickerScreen(screen));
+            return;
+        }
         boolean search = searchKey.matches(event);
         boolean info = infoKey.matches(event) && !(screen instanceof ItemInfoScreen);
         if (!(search || info) || isTyping(screen)) {
