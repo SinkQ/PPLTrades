@@ -99,6 +99,9 @@ public final class SignSearch {
 
         // Клиентская команда Pochatok; Fabric перехватывает её и не отправляет на сервер.
         mc.player.connection.sendCommand(SEARCH_COMMAND + " " + mask);
+        // Pochatok выполняет команду сразу и пишет маску над хотбаром. Это дублирует уведомление справа
+        // сверху, поэтому стираем строку: Pochatok только что сам заменил ею прежнее сообщение.
+        mc.gui.hud.setOverlayMessage(Component.empty(), false);
         showSearchToast(mc, PpltradesConfig.get().searchOverlay, itemName, mask);
     }
 
