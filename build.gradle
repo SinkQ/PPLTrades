@@ -65,6 +65,16 @@ dependencies {
     }
 }
 
+if (project.hasProperty('commentsPreview')) { // gradlew runClient -PcommentsPreview -> comments via http://127.0.0.1:8788
+    loom {
+        runs {
+            client {
+                property 'ppltrades.commentsPreview', 'true'
+            }
+        }
+    }
+}
+
 processResources {
     inputs.property "version", project.version
     inputs.property "minecraft_version", project.minecraft_version

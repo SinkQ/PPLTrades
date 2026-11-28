@@ -41,6 +41,7 @@ final class ApiTransport {
     private static final Duration PROXY_CONNECT_TIMEOUT = Duration.ofSeconds(20);
     private static final long PROXY_REDETECT_MS = 60_000;
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final URI MOJANG_JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
 
     record Response(String base, HttpResponse<String> http) {}
 
@@ -135,6 +136,74 @@ final class ApiTransport {
         Ppltrades.LOGGER.warn("Сервер цен недоступен ни одним способом:\n  {}", String.join("\n  ", errors));
         proxyDetectedAt = 0; // при следующей попытке заново определим системный прокси (VPN могли включить)
         throw last != null ? last : new IOException("нет адресов сервера цен");
+    }
+
+    /**
+     * Ровно одна попытка на уже выбранный (закреплённый) адрес: без перебора зеркал и маршрутов и без повтора
+     * по таймауту. Для изменяющих запросов (комментарии), где сервер мог уже сохранить запись до обрыва связи:
+     * повтор через другой маршрут создал бы дубликат.
+     * @throws IOException при ошибке связи или перенаправлении; повторять решает только пользователь
+     */
+    static Response sendOnce(String pinnedBase, Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        if (pinnedBase == null || !baseUrls().contains(pinnedBase)) {
+            throw new IOException("Адрес сервиса цен не разрешён");
+        }
+        List<Route> routes = routes();
+        Route route = pinnedBase.equals(lastBase) && routes.contains(lastRoute) ? lastRoute : routes.get(0);
+        HttpResponse<String> response = client(route).send(request.apply(pinnedBase), limitedHandler());
+        if (response.statusCode() >= 300 && response.statusCode() < 400) {
+            throw new IOException("Перенаправление сервиса цен не разрешено");
+        }
+        return new Response(pinnedBase, response);
+    }
+
+    /**
+     * Фиксированный локальный адрес предпросмотра комментариев (только при -Dppltrades.commentsPreview=true).
+     * Обычный HTTP допускается исключительно для этого loopback-адреса; общая проверка HTTPS не ослабляется.
+     */
+    static final String PREVIEW_BASE = "http://127.0.0.1:8788";
+    private static HttpClient previewClient;
+
+    /** Одна попытка к локальному серверу предпросмотра: напрямую (без прокси), без перенаправлений и повторов. */
+    static Response sendPreview(Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        HttpRequest built = request.apply(PREVIEW_BASE);
+        URI uri = built.uri();
+        if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost()) || uri.getPort() != 8788
+                || uri.getRawUserInfo() != null) {
+            throw new IOException("Предпросмотр комментариев допускает только " + PREVIEW_BASE);
+        }
+        if (previewClient == null) {
+            previewClient = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(3))
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .proxy(HttpClient.Builder.NO_PROXY)
+                    .build();
+        }
+        HttpResponse<String> response = previewClient.send(built, limitedHandler());
+        if (response.statusCode() >= 300 && response.statusCode() < 400) {
+            throw new IOException("Перенаправление сервера предпросмотра не разрешено");
+        }
+        return new Response(PREVIEW_BASE, response);
+    }
+
+    static HttpRequest mojangJoinRequest(String json) {
+        return HttpRequest.newBuilder(MOJANG_JOIN)
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                .build();
+    }
+
+    /** Send the game credential only to Mojang, via the configured PPLTrades route, without redirect or proxy bypass. */
+    static int joinMojang(String json) throws IOException, InterruptedException {
+        return client(routes().getFirst()).send(mojangJoinRequest(json), HttpResponse.BodyHandlers.discarding())
+                .statusCode();
+    }
+
+    private static HttpResponse.BodyHandler<String> limitedHandler() {
+        return HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8),
+                MAX_RESPONSE_BYTES);
     }
 
     private static boolean isLast(Map.Entry<String, Route> attempt) {

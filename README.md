@@ -16,7 +16,7 @@
 ## Установка
 
 1. Установите **Minecraft Java Edition 26.3**, **Java 25** и [Fabric Loader](https://fabricmc.net/use/installer/) версии **0.20.1** или новее.
-2. Скачайте JAR из [актуального релиза](https://github.com/SinkQ/PPLTrades/releases/latest) и положите его в папку `mods` вместе с [Fabric API](https://modrinth.com/mod/fabric-api) для Minecraft 26.3.
+2. Скачайте актуальный JAR с [сайта PPLTrades](https://ppltrades.pages.dev/) и положите его в папку `mods` вместе с [Fabric API](https://modrinth.com/mod/fabric-api) для Minecraft 26.3.
 3. Для поиска по табличкам установите [Pochatok](https://modrinth.com/mod/pochatok) для Minecraft 26.3. [JEI](https://modrinth.com/mod/jei) или [REI](https://modrinth.com/mod/rei) необязательны.
 4. Для цен в списке материалов нужны [Litematica](https://modrinth.com/mod/litematica) 0.29.x и [MaLiLib](https://modrinth.com/mod/malilib) для Minecraft 26.3. Без них мод работает как обычно.
 
@@ -45,6 +45,8 @@
 
 При просмотре списка Litematica сервис получает только идентификаторы товаров для проверки их остатков. Схема, координаты и количество предметов в инвентаре не отправляются.
 
+Комментарии публикуются только по явной отправке в **I → Комментарии**. На сайте и в моде отображаются текст, ник Minecraft, голова игрока и время публикации. У чужих комментариев можно нажать на флажок для жалобы.
+
 ## Сборка из исходников
 
 Нужен JDK 25 или новее. Из корня репозитория выполните:
@@ -53,7 +55,7 @@
 ./gradlew build
 ```
 
-В Windows PowerShell: `.\gradlew.bat build`. Сборка запускает проверки клиента, включая поисковые маски, настройки, сетевой транспорт и уведомления об обновлениях. Готовый мод — `build/libs/ppltrades-1.0.4+26.3.jar`.
+В Windows PowerShell: `.\gradlew.bat build`. Сборка запускает проверки клиента, включая поисковые маски, настройки, сетевой транспорт и уведомления об обновлениях. Готовый мод — `build/libs/ppltrades-1.0.5+26.3.jar`.
 
 ## Лицензия
 

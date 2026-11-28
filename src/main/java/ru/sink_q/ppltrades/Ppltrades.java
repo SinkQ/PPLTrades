@@ -34,6 +34,7 @@ public class Ppltrades implements ClientModInitializer {
         PpltradesConfig.load();
         TradeCategories.load();
         SignSearch.register();
+        SiteLoginCommand.register();
         BarrelHighlight.register();
         if (LitematicaMixinPlugin.supported()) {
             LitematicaPrices.register();

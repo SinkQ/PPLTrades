@@ -12,8 +12,12 @@ import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.PrivateJsonFiles;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.net.URI;
+import java.net.URLEncoder;
+import java.util.function.BiConsumer;
+import java.util.function.IntConsumer;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -41,6 +45,7 @@ public final class PriceApi {
     private static final int MAX_BATCH = 50;
     private static final long AUTH_RETRY_DELAY_MS = 3 * 60 * 1000L;
     private static final Pattern BEARER_TOKEN = Pattern.compile("[A-Za-z0-9._~+/-]++=*");
+    private static final Pattern SITE_LOGIN_CODE = Pattern.compile("[A-HJ-NP-Z2-9]{12}");
 
     private static final class LocalFiles {
         /** Токен переживает перезапуск игры, чтобы не дёргать сессионный сервер Mojang. */
@@ -75,6 +80,11 @@ public final class PriceApi {
     private static boolean unreachableNotified;
 
     private PriceApi() {
+    }
+
+    /** В режиме предпросмотра кнопка сайта открывает ту же локальную ленту. */
+    public static String commentsSiteUrl() {
+        return commentsPreview() ? ApiTransport.PREVIEW_BASE : PpltradesConfig.activeApiUrl();
     }
 
     /** Статистика по предмету (id без "minecraft:") или null, если данных нет. */
@@ -397,34 +407,7 @@ public final class PriceApi {
         }
 
         try {
-            ApiTransport.Response answered = send(null, base -> request(base, "/v1/auth/challenge").GET().build());
-            HttpResponse<String> challenge = answered.http();
-            if (challenge.statusCode() != 200) {
-                throw new IllegalStateException("challenge: HTTP " + challenge.statusCode());
-            }
-            JsonObject auth = JsonParser.parseString(challenge.body()).getAsJsonObject();
-            if (!auth.has("authVersion") || auth.get("authVersion").getAsInt() != AuthProof.VERSION) {
-                throw new IllegalStateException("Сервис цен не поддерживает безопасное подтверждение PPLTrades");
-            }
-            String serverId = auth.get("serverId").getAsString();
-            String nonce = AuthProof.newNonce();
-            String proof = AuthProof.derive(serverId, nonce);
-
-            Minecraft mc = Minecraft.getInstance();
-            User user = mc.getUser();
-            mc.services().sessionService().joinServer(user.getProfileId(), user.getAccessToken(), proof);
-
-            JsonObject body = new JsonObject();
-            body.addProperty("username", user.getName());
-            body.addProperty("serverId", serverId);
-            body.addProperty("clientNonce", nonce);
-            HttpResponse<String> verify = post(answered.base(), "/v1/auth/verify", body, null);
-            if (verify.statusCode() != 200) {
-                throw new IllegalStateException("verify: HTTP " + verify.statusCode());
-            }
-            JsonObject result = JsonParser.parseString(verify.body()).getAsJsonObject();
-            session = new Session(answered.base(), result.get("token").getAsString(),
-                    Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L));
+            session = authenticate(false);
             saveToken();
             return true;
         } catch (Exception e) {
@@ -433,6 +416,419 @@ public final class PriceApi {
                     AUTH_RETRY_DELAY_MS / 60000, e.toString());
             return false;
         }
+    }
+
+    /**
+     * Подтверждение лицензии: запрос бэкенда, joinServer у Mojang с производным proof, обмен на токен.
+     * В режиме предпросмотра всё (кроме самого Mojang) идёт только на локальный {@link ApiTransport#PREVIEW_BASE}.
+     */
+    private static Session authenticate(boolean preview) throws Exception {
+        return authenticate(preview, null);
+    }
+
+    private static Session authenticate(boolean preview, String pinnedBase) throws Exception {
+        java.util.function.Function<String, HttpRequest> challengeRequest =
+                base -> request(base, "/v1/auth/challenge").GET().build();
+        ApiTransport.Response answered;
+        try {
+            answered = preview ? ApiTransport.sendPreview(challengeRequest)
+                    : pinnedBase != null ? ApiTransport.send(pinnedBase, challengeRequest)
+                    : send(null, challengeRequest);
+        } catch (IOException e) {
+            throw new LoginProofFailure(502, "challenge connection");
+        }
+        HttpResponse<String> challenge = answered.http();
+        if (challenge.statusCode() != 200) {
+            throw new LoginProofFailure(challenge.statusCode() == 429 ? 429 : 502,
+                    "challenge HTTP " + challenge.statusCode());
+        }
+        JsonObject auth = JsonParser.parseString(challenge.body()).getAsJsonObject();
+        if (!auth.has("authVersion") || auth.get("authVersion").getAsInt() != AuthProof.VERSION) {
+            throw new IllegalStateException("Сервис цен не поддерживает безопасное подтверждение PPLTrades");
+        }
+        String serverId = auth.get("serverId").getAsString();
+        String nonce = AuthProof.newNonce();
+        String proof = AuthProof.derive(serverId, nonce);
+
+        Minecraft mc = Minecraft.getInstance();
+        User user = mc.getUser();
+        JsonObject mojangBody = new JsonObject();
+        mojangBody.addProperty("accessToken", user.getAccessToken());
+        mojangBody.addProperty("selectedProfile", user.getProfileId().toString().replace("-", ""));
+        mojangBody.addProperty("serverId", proof);
+        int mojangStatus;
+        try {
+            mojangStatus = ApiTransport.joinMojang(GSON.toJson(mojangBody));
+        } catch (IOException e) {
+            throw new LoginProofFailure(504, "Mojang connection");
+        }
+        if (mojangStatus < 200 || mojangStatus >= 300) {
+            int status = switch (mojangStatus) {
+                case 400, 401, 403 -> 401;
+                case 429 -> 429;
+                default -> 504;
+            };
+            throw new LoginProofFailure(status, "Mojang HTTP " + mojangStatus);
+        }
+
+        JsonObject body = new JsonObject();
+        body.addProperty("username", user.getName());
+        body.addProperty("serverId", serverId);
+        body.addProperty("clientNonce", nonce);
+        var verifyRequest = jsonPost("/v1/auth/verify", GSON.toJson(body), null);
+        HttpResponse<String> verify;
+        try {
+            verify = preview ? ApiTransport.sendPreview(verifyRequest).http()
+                    : pinnedBase != null ? ApiTransport.sendOnce(pinnedBase, verifyRequest).http()
+                    : send(answered.base(), verifyRequest).http();
+        } catch (IOException e) {
+            throw new LoginProofFailure(502, "verify connection");
+        }
+        if (verify.statusCode() != 200) {
+            throw new LoginProofFailure(verify.statusCode(), "verify HTTP " + verify.statusCode());
+        }
+        JsonObject result = JsonParser.parseString(verify.body()).getAsJsonObject();
+        return new Session(answered.base(), result.get("token").getAsString(),
+                Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L));
+    }
+
+    private static final class LoginProofFailure extends Exception {
+        private final int status;
+
+        private LoginProofFailure(int status, String stage) {
+            super(stage);
+            this.status = status;
+        }
+    }
+
+    public static boolean isSiteLoginCode(String code) {
+        return code != null && SITE_LOGIN_CODE.matcher(code).matches();
+    }
+
+    /** One in-memory confirmation, pinned to the verified account and the official site. */
+    public static final class SiteLoginApproval {
+        private final Session verifiedSession;
+        private final String code;
+        private final String nickname;
+        private final java.util.UUID profile;
+        private final AtomicBoolean used = new AtomicBoolean();
+
+        private SiteLoginApproval(Session verifiedSession, String code, String nickname, java.util.UUID profile) {
+            this.verifiedSession = verifiedSession;
+            this.code = code;
+            this.nickname = nickname;
+            this.profile = profile;
+        }
+
+        public String origin() {
+            return verifiedSession.base();
+        }
+
+        public String nickname() {
+            return nickname;
+        }
+
+        public String codeSuffix() {
+            return code.substring(code.length() - 4);
+        }
+
+        /** Only call on the explicit approval button, never just from parsing the chat command. */
+        public void approve(IntConsumer onDone) {
+            if (!used.compareAndSet(false, true)) {
+                return;
+            }
+            EXECUTOR.execute(() -> {
+                int result = 0;
+                try {
+                    if (profile.equals(Minecraft.getInstance().getUser().getProfileId())) {
+                        HttpResponse<String> response = siteLoginRequest(verifiedSession, "approve", code);
+                        JsonObject json = parseObject(response.body());
+                        result = siteLoginStatus(response.statusCode(), json);
+                        if (result == 200) {
+                            JsonElement ok = json == null ? null : json.get("ok");
+                            if (ok == null || !ok.isJsonPrimitive() || !ok.getAsJsonPrimitive().isBoolean()
+                                    || !ok.getAsBoolean()) {
+                                result = 0;
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    // Never log the one-time code, credentials or response body.
+                    Ppltrades.LOGGER.debug("PPLTrades site login approval failed: {}", e.getClass().getSimpleName());
+                }
+                int status = result;
+                Minecraft.getInstance().execute(() -> onDone.accept(status));
+            });
+        }
+    }
+
+    /** Look up the pending browser request only after proving the current account itself to Mojang. */
+    public static void inspectSiteLogin(String code, BiConsumer<Integer, SiteLoginApproval> onDone) {
+        EXECUTOR.execute(() -> {
+            int status = 0;
+            SiteLoginApproval result = null;
+            // The comments preview build may use only the fixed loopback backend.
+            boolean preview = COMMENTS_PREVIEW;
+            String origin = preview ? ApiTransport.PREVIEW_BASE : PpltradesConfig.DEFAULT_API_URL;
+            if (!isSiteLoginCode(code)) {
+                status = 400;
+            } else if (!preview && !ApiTransport.baseUrls().contains(origin)) {
+                status = 409;
+            } else {
+                Session verified = null;
+                User user = Minecraft.getInstance().getUser();
+                try {
+                    verified = authenticate(preview, origin);
+                } catch (LoginProofFailure e) {
+                    status = e.status;
+                    Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getMessage());
+                } catch (Exception e) {
+                    status = 502;
+                    Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getClass().getSimpleName());
+                }
+                if (verified != null) {
+                    try {
+                        HttpResponse<String> response = siteLoginRequest(verified, "inspect", code);
+                        JsonObject json = parseObject(response.body());
+                        status = siteLoginStatus(response.statusCode(), json);
+                        if (status == 200) {
+                            String target = jsonString(json, "origin");
+                            String nickname = jsonString(json, "nickname");
+                            if (origin.equals(target) && user.getName().equalsIgnoreCase(nickname)
+                                    && user.getProfileId().equals(Minecraft.getInstance().getUser().getProfileId())) {
+                                result = new SiteLoginApproval(verified, code, nickname, user.getProfileId());
+                            } else {
+                                status = 0;
+                            }
+                        }
+                    } catch (Exception e) {
+                        status = 0;
+                        Ppltrades.LOGGER.debug("PPLTrades site login lookup failed: {}", e.getClass().getSimpleName());
+                    }
+                }
+            }
+            int doneStatus = status;
+            SiteLoginApproval done = result;
+            Minecraft.getInstance().execute(() -> onDone.accept(doneStatus, done));
+        });
+    }
+
+    private static String jsonString(JsonObject object, String field) {
+        JsonElement value = object == null ? null : object.get(field);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
+                ? value.getAsString() : "";
+    }
+
+    static int siteLoginStatus(int status, JsonObject json) {
+        // A gateway's generic 404 is different from the login API rejecting a pairing code.
+        return status == 404 && !"pairing not found".equals(jsonString(json, "error")) ? 501 : status;
+    }
+
+    private static HttpResponse<String> siteLoginRequest(Session verified, String step, String code) throws Exception {
+        JsonObject body = new JsonObject();
+        body.addProperty("code", code);
+        var req = jsonPost("/v1/site-login/" + step, GSON.toJson(body), verified.token());
+        return (ApiTransport.PREVIEW_BASE.equals(verified.base())
+                ? ApiTransport.sendPreview(req) : ApiTransport.sendOnce(verified.base(), req)).http();
+    }
+
+    // ---- Комментарии ----
+
+    private static final boolean COMMENTS_PREVIEW = Boolean.getBoolean("ppltrades.commentsPreview");
+    private static final long PREVIEW_AUTH_RETRY_DELAY_MS = 15_000L;
+    // доступ только из сетевого потока; токен предпросмотра только в памяти и только для loopback
+    private static Session previewSession;
+    private static long previewAuthBlockedUntilMs;
+
+    static {
+        if (COMMENTS_PREVIEW) {
+            Ppltrades.LOGGER.warn("PPLTrades: предпросмотр комментариев включён, комментарии идут на {}",
+                    ApiTransport.PREVIEW_BASE);
+        }
+    }
+
+    /**
+     * Включён ли локальный предпросмотр комментариев (JVM-флаг {@code -Dppltrades.commentsPreview=true}).
+     * Тогда чтение и отправка комментариев идут только на {@code http://127.0.0.1:8788}, без отката на основной сервер.
+     */
+    public static boolean commentsPreview() {
+        return COMMENTS_PREVIEW;
+    }
+
+    /**
+     * GET {@code /v1/comments?key=...[&before=...]}. Колбэк в игровом потоке:
+     * адрес ответившего бэкенда и JSON (HTTP 200) либо {@code (null, null)} при ошибке.
+     */
+    public static void fetchComments(String key, Long before, BiConsumer<String, JsonObject> onDone) {
+        java.util.Objects.requireNonNull(onDone, "onDone");
+        if (key == null || key.isEmpty()) {
+            Minecraft.getInstance().execute(() -> onDone.accept(null, null));
+            return;
+        }
+        String path = "/v1/comments?key=" + URLEncoder.encode(key, StandardCharsets.UTF_8)
+                + (before != null ? "&before=" + before.longValue() : "");
+        EXECUTOR.execute(() -> {
+            String source = null;
+            JsonObject result = null;
+            try {
+                java.util.function.Function<String, HttpRequest> req = base -> request(base, path).GET().build();
+                ApiTransport.Response received = COMMENTS_PREVIEW ? ApiTransport.sendPreview(req) : send(null, req);
+                HttpResponse<String> response = received.http();
+                if (response.statusCode() == 200) {
+                    result = parseObject(response.body());
+                    if (result != null) {
+                        source = received.base();
+                    }
+                }
+            } catch (Exception e) {
+                Ppltrades.LOGGER.warn("Не удалось загрузить комментарии: {}", e.toString());
+            }
+            String doneSource = source;
+            JsonObject done = result;
+            Minecraft.getInstance().execute(() -> onDone.accept(doneSource, done));
+        });
+    }
+
+    /**
+     * POST {@code /v1/comments} с телом {@code {key, text}} от имени подтверждённого лицензионного аккаунта.
+     * Ровно одна попытка на закреплённый адрес токена (без перебора маршрутов/зеркал), чтобы не создать дубликат.
+     * Колбэк в игровом потоке, {@code (status, json)}:
+     * <ul>
+     *     <li>201 — успех, json = {@code {comment:{...}}} (гарантированно содержит объект comment);</li>
+     *     <li>401 — подтверждение аккаунта не удалось (офлайн-аккаунт, Mojang недоступен, токен отклонён;
+     *     токен сброшен, следующая явная попытка авторизуется заново), json = тело ответа или null;</li>
+     *     <li>прочие HTTP-статусы (400/403/413/429/5xx...) — как есть, json = тело ответа, если это JSON-объект, иначе null;</li>
+     *     <li>0 — ошибка сети/таймаут (результат неизвестен: сервер мог сохранить комментарий) или 201 с некорректным JSON.</li>
+     * </ul>
+     */
+    public static void postComment(String key, String text, BiConsumer<Integer, JsonObject> onDone) {
+        java.util.Objects.requireNonNull(onDone, "onDone");
+        JsonObject body = new JsonObject();
+        body.addProperty("key", key == null ? "" : key);
+        body.addProperty("text", text == null ? "" : text);
+        String json = GSON.toJson(body);
+        EXECUTOR.execute(() -> {
+            int status = 0;
+            JsonObject result = null;
+            try {
+                boolean preview = COMMENTS_PREVIEW;
+                if (preview ? !ensurePreviewToken() : !ensureToken()) {
+                    status = 401;
+                } else {
+                    Session s = preview ? previewSession : session;
+                    var req = jsonPost("/v1/comments", json, s.token());
+                    HttpResponse<String> response = preview
+                            ? ApiTransport.sendPreview(req).http()
+                            : ApiTransport.sendOnce(s.base(), req).http();
+                    status = response.statusCode();
+                    result = parseObject(response.body());
+                    if (status == 401) {
+                        if (preview) {
+                            previewSession = null;
+                        } else {
+                            forgetToken();
+                        }
+                    } else if (status == 201) {
+                        JsonElement comment = result == null ? null : result.get("comment");
+                        if (comment == null || !comment.isJsonObject()) {
+                            status = 0;
+                            result = null;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                status = 0;
+                result = null;
+                Ppltrades.LOGGER.warn("Не удалось отправить комментарий: {}", e.toString());
+            }
+            int doneStatus = status;
+            JsonObject done = result;
+            Minecraft.getInstance().execute(() -> onDone.accept(doneStatus, done));
+        });
+    }
+
+    /**
+     * POST {@code /v1/comments/{id}/reports} with a public report reason. The request is pinned to
+     * the exact backend that returned the comment and is attempted once; the callback runs on the game thread.
+     */
+    public static void reportComment(String source, long commentId, String reason, IntConsumer onDone) {
+        java.util.Objects.requireNonNull(onDone, "onDone");
+        EXECUTOR.execute(() -> {
+            int status = 0;
+            try {
+                if (commentId > 0 && isCommentReportReason(reason)
+                        && (COMMENTS_PREVIEW ? ApiTransport.PREVIEW_BASE.equals(source) : source != null)) {
+                    JsonObject body = new JsonObject();
+                    body.addProperty("reason", reason);
+                    String path = "/v1/comments/" + commentId + "/reports";
+                    java.util.function.Function<String, HttpRequest> req =
+                            jsonPost(path, GSON.toJson(body), null);
+                    ApiTransport.Response sent = COMMENTS_PREVIEW
+                            ? ApiTransport.sendPreview(req)
+                            : ApiTransport.sendOnce(source, req);
+                    HttpResponse<String> response = sent.http();
+                    status = response.statusCode();
+                    if (status == 200) {
+                        JsonObject result = parseObject(response.body());
+                        JsonElement reported = result == null ? null : result.get("reported");
+                        if (reported == null || !reported.isJsonPrimitive()
+                                || !reported.getAsJsonPrimitive().isBoolean() || !reported.getAsBoolean()) {
+                            status = 0;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                status = 0;
+                Ppltrades.LOGGER.warn("Не удалось отправить жалобу на комментарий: {}", e.toString());
+            }
+            int doneStatus = status;
+            Minecraft.getInstance().execute(() -> onDone.accept(doneStatus));
+        });
+    }
+
+    private static boolean isCommentReportReason(String reason) {
+        return "prohibited_words".equals(reason) || "harassment".equals(reason)
+                || "spam".equals(reason) || "other".equals(reason);
+    }
+
+    private static boolean ensurePreviewToken() {
+        long now = System.currentTimeMillis();
+        if (previewSession != null && now < previewSession.expiresAtMs() - 5 * 60 * 1000L) {
+            return true;
+        }
+        if (now < previewAuthBlockedUntilMs) {
+            return false;
+        }
+        try {
+            previewSession = authenticate(true);
+            return true;
+        } catch (Exception e) {
+            previewSession = null;
+            previewAuthBlockedUntilMs = now + PREVIEW_AUTH_RETRY_DELAY_MS;
+            Ppltrades.LOGGER.warn("Авторизация на сервере предпросмотра комментариев не удалась: {}", e.toString());
+            return false;
+        }
+    }
+
+    private static JsonObject parseObject(String body) {
+        try {
+            JsonElement element = JsonParser.parseString(body);
+            return element.isJsonObject() ? element.getAsJsonObject() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static java.util.function.Function<String, HttpRequest> jsonPost(String path, String json, String bearer) {
+        return base -> {
+            HttpRequest.Builder builder = request(base, path)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
+            if (bearer != null) {
+                builder.header("Authorization", "Bearer " + bearer);
+            }
+            return builder.build();
+        };
     }
 
     /** Токен с диска, если он выдан этому же аккаунту для этого же бэкенда. */
@@ -479,16 +875,7 @@ public final class PriceApi {
     }
 
     private static HttpResponse<String> post(String pinnedBase, String path, JsonObject body, String bearer) throws Exception {
-        String json = GSON.toJson(body);
-        return send(pinnedBase, base -> {
-            HttpRequest.Builder builder = request(base, path)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
-            if (bearer != null) {
-                builder.header("Authorization", "Bearer " + bearer);
-            }
-            return builder.build();
-        }).http();
+        return send(pinnedBase, jsonPost(path, GSON.toJson(body), bearer)).http();
     }
 
     private static HttpResponse<String> get(String path) throws Exception {

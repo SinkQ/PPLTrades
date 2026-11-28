@@ -9,6 +9,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.item.ItemStack;
@@ -78,6 +79,11 @@ public final class ItemInfoScreen extends Screen {
     private final Screen parent;
     private final ItemStack stack;
     private final String key;
+    private final ItemCommentsPane comments;
+    private final Button[] ranges = new Button[Range.values().length];
+    private Button lotsTab, commentsTab;
+    private boolean commentsOpen;
+    private boolean chartVisible = true;
     private Range range = Range.WEEK;
     private boolean perStack;
     private PriceCurrency currency;
@@ -96,6 +102,7 @@ public final class ItemInfoScreen extends Screen {
         this.parent = parent;
         this.stack = stack.copyWithCount(1);
         this.key = ItemVariants.priceKey(stack);
+        this.comments = new ItemCommentsPane(key);
         int max = stack.getMaxStackSize();
         Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
         double ref = prices == null ? 1 : referenceMedian(prices);
@@ -111,20 +118,27 @@ public final class ItemInfoScreen extends Screen {
         left = (width - WIDTH) / 2;
         int top = 12;
         chartTop = top + 102;
-        listTop = chartTop + 98;
-        // строки лотов начинаются под заголовком и шапкой колонок, внизу место под строку прокрутки
-        int firstRow = listTop + 12 + ROW;
-        listRows = Math.max(1, (panelBottom() - 4 - ROW - firstRow) / ROW);
 
         int x = left + WIDTH - 3 * 34;
         for (Range r : Range.values()) {
             Range target = r;
-            addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.range." + r.api), b -> {
+            ranges[r.ordinal()] = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.range." + r.api), b -> {
                 range = target;
                 loadHistory();
             }).bounds(x, chartTop - 2, 32, 14).build());
             x += 34;
         }
+        lotsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.lots"), b -> {
+            commentsOpen = false;
+            layoutLowerPane();
+        }).bounds(left, 0, 70, 16).build());
+        commentsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.tab"), b -> {
+            commentsOpen = true;
+            layoutLowerPane();
+        }).bounds(left + 74, 0, 106, 16).build());
+        comments.init(font, this::addRenderableWidget);
+        layoutLowerPane();
+
         // Короткие подписи, полный текст — во всплывающей подсказке.
         int by = height - 26;
         int gap = 6;
@@ -150,7 +164,7 @@ public final class ItemInfoScreen extends Screen {
         }).bounds(left + 2 * (bw + gap), by, bw, 20)
                 .tooltip(Tooltip.create(Component.translatable("ppltrades.info.search.tooltip"))).build());
         addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.site"), b -> {
-            String apiUrl = PpltradesConfig.activeApiUrl();
+            String apiUrl = PriceApi.commentsSiteUrl();
             if (key != null && apiUrl != null && !apiUrl.isBlank()) {
                 ConfirmLinkScreen.confirmLinkNow(this, URI.create(apiUrl + "/#/item/"
                         + URLEncoder.encode(key, StandardCharsets.UTF_8).replace("+", "%20")), false);
@@ -166,6 +180,23 @@ public final class ItemInfoScreen extends Screen {
         if (listings == null && !listingsFailed) {
             loadListings();
         }
+    }
+
+    private void layoutLowerPane() {
+        // При крупном масштабе GUI график в режиме обсуждения уступает место ленте.
+        chartVisible = !commentsOpen || panelBottom() >= 306;
+        int tabsY = chartVisible ? chartTop + 90 : chartTop - 2;
+        lotsTab.setY(tabsY);
+        commentsTab.setY(tabsY);
+        lotsTab.active = commentsOpen;
+        commentsTab.active = !commentsOpen;
+        for (Button button : ranges) {
+            button.visible = chartVisible;
+        }
+        listTop = tabsY + 21;
+        int firstRow = listTop + 12 + ROW;
+        listRows = Math.max(1, (panelBottom() - 4 - ROW - firstRow) / ROW);
+        comments.layout(commentsOpen, left, WIDTH, tabsY, panelBottom());
     }
 
     private void loadHistory() {
@@ -331,8 +362,14 @@ public final class ItemInfoScreen extends Screen {
         g.text(font, sub, left + 22, top + 10, C_MUTED, false);
 
         drawStats(g, top + 28);
-        drawChart(g, mouseX, mouseY);
-        drawListings(g, mouseX, mouseY);
+        if (chartVisible) {
+            drawChart(g, mouseX, mouseY);
+        }
+        if (commentsOpen) {
+            comments.draw(g, mouseX, mouseY);
+        } else {
+            drawListings(g, mouseX, mouseY);
+        }
     }
 
     private void drawStats(GuiGraphicsExtractor g, int y) {
@@ -534,8 +571,19 @@ public final class ItemInfoScreen extends Screen {
     // --- ввод -------------------------------------------------------------------------------------
 
     @Override
+    public boolean keyPressed(KeyEvent event) {
+        if (event.isConfirmation() && comments.submitFocused()) {
+            return true;
+        }
+        return super.keyPressed(event);
+    }
+
+    @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        if (listings != null && mouseY >= listTop) {
+        if (commentsOpen && comments.mouseScrolled(mouseX, mouseY, scrollY)) {
+            return true;
+        }
+        if (!commentsOpen && listings != null && mouseY >= listTop && mouseY < panelBottom()) {
             listScroll -= (int) Math.signum(scrollY) * 3;
             return true;
         }
@@ -547,6 +595,9 @@ public final class ItemInfoScreen extends Screen {
         // сначала кнопки — ровно один раз (раньше super вызывался повторно и кнопки срабатывали дважды)
         if (super.mouseClicked(event, doubleClick)) {
             return true;
+        }
+        if (commentsOpen) {
+            return comments.mouseClicked(event, this);
         }
         if (listings != null) {
             int first = listTop + 12 + ROW;
@@ -642,7 +693,7 @@ public final class ItemInfoScreen extends Screen {
         return (long) value;
     }
 
-    private static Component ago(long seconds) {
+    static Component ago(long seconds) {
         if (seconds < 3600) {
             return Component.translatable("ppltrades.info.ago.min", Math.max(1, seconds / 60));
         }
