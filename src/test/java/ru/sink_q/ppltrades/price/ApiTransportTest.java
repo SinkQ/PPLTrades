@@ -1,6 +1,7 @@
 package ru.sink_q.ppltrades.price;
 
 import com.google.gson.JsonObject;
+import com.sun.net.httpserver.HttpServer;
 import ru.sink_q.ppltrades.PpltradesConfig;
 
 import java.io.BufferedReader;
@@ -9,10 +10,15 @@ import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /** Проверка разбора адресов прокси (запуск: gradlew testApiTransport, входит в gradlew test). */
 public final class ApiTransportTest {
@@ -43,10 +49,14 @@ public final class ApiTransportTest {
         expect("127.0.0.1:10809", InetSocketAddress.createUnresolved("127.0.0.1", 10809));
         expect("http://127.0.0.1:7890/", InetSocketAddress.createUnresolved("127.0.0.1", 7890));
         expect(" http://user@proxy.local:3128 ", InetSocketAddress.createUnresolved("proxy.local", 3128));
+        expect("socks-gateway.example.org:3128",
+                InetSocketAddress.createUnresolved("socks-gateway.example.org", 3128));
         expect("socks5://127.0.0.1:1080", null); // java.net.http не умеет SOCKS
+        expect("http://proxy.local:3128/path", null);
         expect("127.0.0.1", null);
         expect("http://:80", null);
         testMojangUsesConfiguredHttpProxy();
+        testReorderedMirrors();
 
         InetSocketAddress system = ApiTransport.detectSystemProxy();
         System.out.println("system proxy on this machine: " + (system == null ? "none" : system));
@@ -55,6 +65,62 @@ public final class ApiTransportTest {
             throw new AssertionError(failures + " proxy parsing check(s) failed");
         }
         System.out.println("ApiTransportTest: OK");
+    }
+
+    private static void testReorderedMirrors() throws Exception {
+        var config = PpltradesConfig.get();
+        String primary = PpltradesConfig.activeApiUrl();
+        String first = "https://first.example.org";
+        String second = "https://second.example.org";
+        String oldProxy = config.proxy;
+        List<String> oldMirrors = config.mirrorUrls;
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            boolean unavailable = "/unavailable".equals(exchange.getRequestURI().getPath());
+            try (exchange) {
+                exchange.getResponseHeaders().set("X-Test-Route",
+                        exchange.getRequestURI().isAbsolute() ? "proxy" : "direct");
+                exchange.sendResponseHeaders(unavailable ? 302 : 200, -1);
+            }
+        });
+        server.start();
+        try {
+            config.proxy = "none";
+            config.mirrorUrls = List.of(second, first);
+            List<String> attempted = new ArrayList<>();
+            String loopback = "http://127.0.0.1:" + server.getAddress().getPort();
+            Function<String, HttpRequest> request = base -> {
+                attempted.add(base);
+                return HttpRequest.newBuilder(URI.create(loopback + (base.equals(primary) ? "/unavailable" : "/ok")))
+                        .build();
+            };
+            if (!second.equals(ApiTransport.send(null, request).base()) || !attempted.equals(List.of(primary, second))) {
+                throw new AssertionError("First request did not follow the configured mirror order");
+            }
+            attempted.clear();
+            ApiTransport.send(null, request);
+            if (!attempted.equals(List.of(second))) {
+                throw new AssertionError("The last working mirror should be reused while addresses are unchanged");
+            }
+            config.mirrorUrls = List.of(first, second);
+            ApiTransport.send(second, request);
+            attempted.clear();
+            if (!first.equals(ApiTransport.send(null, request).base()) || !attempted.equals(List.of(primary, first))) {
+                throw new AssertionError("A request pinned to the old mirror masked the new mirror order");
+            }
+
+            config.proxy = loopback;
+            var pinned = ApiTransport.sendOnce(first, request).http();
+            var unpinned = ApiTransport.send(null, request).http();
+            if (!"proxy".equals(pinned.headers().firstValue("X-Test-Route").orElse(null))
+                    || !"proxy".equals(unpinned.headers().firstValue("X-Test-Route").orElse(null))) {
+                throw new AssertionError("A cached direct connection bypassed the newly configured proxy");
+            }
+        } finally {
+            server.stop(0);
+            config.proxy = oldProxy;
+            config.mirrorUrls = oldMirrors;
+        }
     }
 
     private static void testMojangUsesConfiguredHttpProxy() throws Exception {

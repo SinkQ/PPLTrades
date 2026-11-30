@@ -13,6 +13,7 @@ import ru.sink_q.ppltrades.price.PriceStats;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -72,7 +73,8 @@ public final class TooltipHandler {
         if (!triggerHeld(config.tooltipTrigger)) {
             if (config.showTriggerHint && config.showPrices && PepeLand.isConnected() && hasPrices(stack)) {
                 lines.add(Component.translatable("ppltrades.tooltip.hint",
-                                Component.translatable("ppltrades.config.trigger." + config.tooltipTrigger.name().toLowerCase()))
+                                Component.translatable("ppltrades.config.trigger."
+                                        + config.tooltipTrigger.name().toLowerCase(Locale.ROOT)))
                         .withStyle(ChatFormatting.DARK_GRAY));
             }
             return;
@@ -80,15 +82,20 @@ public final class TooltipHandler {
 
         if (config.showCategory) {
             TradeCategories.Entry entry = TradeCategories.get(stack);
-            Component category = entry != null
-                    ? Component.translatable("ppltrades.category." + entry.categoryId()).withStyle(ChatFormatting.GOLD)
-                    : Component.translatable("ppltrades.tooltip.category.none").withStyle(ChatFormatting.DARK_GRAY);
-            lines.add(Component.translatable("ppltrades.tooltip.category", category).withStyle(ChatFormatting.GRAY));
+            lines.add(categoryLine(entry == null ? null : entry.categoryId()));
         }
 
         if (config.showPrices && PepeLand.isConnected()) {
-            appendPrices(stack, lines, config);
+            String key = ItemVariants.priceKey(stack);
+            appendPriceLines(stack.getMaxStackSize(), lines, config, key == null ? null : PriceApi.getPrices(key));
         }
+    }
+
+    public static Component categoryLine(String categoryId) {
+        Component category = categoryId != null
+                ? Component.translatable("ppltrades.category." + categoryId).withStyle(ChatFormatting.GOLD)
+                : Component.translatable("ppltrades.tooltip.category.none").withStyle(ChatFormatting.DARK_GRAY);
+        return Component.translatable("ppltrades.tooltip.category", category).withStyle(ChatFormatting.GRAY);
     }
 
     private static boolean triggerHeld(PpltradesConfig.TooltipTrigger trigger) {
@@ -106,16 +113,18 @@ public final class TooltipHandler {
         return key != null && PriceApi.getPrices(key) != null;
     }
 
-    private static void appendPrices(ItemStack stack, List<Component> lines, PpltradesConfig config) {
-        String priceKey = ItemVariants.priceKey(stack); // enchanted_book@sharpness=1 и т.п.
-        Map<PriceStats.Window, PriceStats.Trend> prices = priceKey == null ? null : PriceApi.getPrices(priceKey);
+    /** Formats price lines on the client thread, with the caller supplying the price data. */
+    public static void appendPriceLines(int maxStack, List<Component> lines, PpltradesConfig config,
+                                        Map<PriceStats.Window, PriceStats.Trend> prices) {
+        if (!config.showPrices) {
+            return;
+        }
         List<Row> rows = prices == null ? List.of() : buildRows(prices, config);
         if (rows.isEmpty()) {
             lines.add(Component.translatable("ppltrades.tooltip.price.none").withStyle(ChatFormatting.DARK_GRAY));
             return;
         }
 
-        int maxStack = stack.getMaxStackSize();
         int unit = switch (config.priceUnit) {
             case PIECE -> 1;
             case STACK -> maxStack;

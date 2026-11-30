@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,7 +29,7 @@ import java.util.function.Function;
  * <ul>
  *     <li>Перебирает адреса: основной {@code apiUrl}, затем зеркала {@code mirrorUrls} из конфига.</li>
  *     <li>Для каждого адреса пробует маршруты: через прокси (системный или из конфига), затем напрямую.</li>
- *     <li>Запоминает последнюю рабочую пару «адрес + маршрут» и начинает с неё.</li>
+ *     <li>Запоминает последнюю рабочую пару «адрес + маршрут», пока не изменятся адреса или маршруты.</li>
  * </ul>
  * Прокси: {@code "system"} (по умолчанию: системный прокси Windows или переменные HTTPS_PROXY/HTTP_PROXY),
  * {@code "none"}, либо явный {@code "http://host:port"}. Встроенный HTTP-клиент Java работает только с HTTP-прокси
@@ -52,18 +53,22 @@ final class ApiTransport {
         }
     }
 
+    private record PreferredRoute(List<String> bases, List<Route> routes, String base, Route route) {}
+
     private static final Map<Route, HttpClient> CLIENTS = new LinkedHashMap<>();
     private static InetSocketAddress detectedProxy;
     private static long proxyDetectedAt;
+    private static PreferredRoute preferredRoute;
     private static String lastBase;
     private static Route lastRoute;
+    private static List<Route> lastRouteOrder = List.of();
 
     private ApiTransport() {
     }
 
     /** Основной адрес, затем зеркала (без повторов). */
     static List<String> baseUrls() {
-        List<String> urls = new ArrayList<>();
+        var urls = new LinkedHashSet<String>();
         String primary = PpltradesConfig.activeApiUrl();
         if (!PpltradesConfig.isSecureApiUrl(primary)) {
             return List.of();
@@ -74,13 +79,13 @@ final class ApiTransport {
             for (String m : mirrors) {
                 if (m != null && !m.isBlank()) {
                     String url = PpltradesConfig.normalizeApiUrl(m);
-                    if (PpltradesConfig.isSecureApiUrl(url) && !urls.contains(url)) {
+                    if (PpltradesConfig.isSecureApiUrl(url)) {
                         urls.add(url);
                     }
                 }
             }
         }
-        return urls;
+        return List.copyOf(urls);
     }
 
     /**
@@ -89,16 +94,23 @@ final class ApiTransport {
      */
     static Response send(String pinnedBase, Function<String, HttpRequest> request) throws IOException, InterruptedException {
         List<Map.Entry<String, Route>> attempts = new ArrayList<>();
-        for (String base : baseUrls()) {
+        List<String> bases = baseUrls();
+        List<Route> routes = bases.isEmpty() ? List.of() : routes();
+        for (String base : bases) {
             if (pinnedBase != null && !pinnedBase.equals(base)) {
                 continue;
             }
-            for (Route route : routes()) {
+            for (Route route : routes) {
                 attempts.add(Map.entry(base, route));
             }
         }
-        // последняя рабочая пара — первой
-        attempts.sort((a, b) -> Boolean.compare(!isLast(a), !isLast(b)));
+        PreferredRoute preferred = preferredRoute;
+        if (preferred != null && bases.equals(preferred.bases()) && routes.equals(preferred.routes())) {
+            var preferredAttempt = Map.entry(preferred.base(), preferred.route());
+            if (attempts.remove(preferredAttempt)) {
+                attempts.addFirst(preferredAttempt);
+            }
+        }
         IOException last = null;
         List<String> errors = new ArrayList<>();
         for (Map.Entry<String, Route> attempt : attempts) {
@@ -125,6 +137,10 @@ final class ApiTransport {
                 }
                 lastBase = base;
                 lastRoute = route;
+                lastRouteOrder = routes;
+                if (pinnedBase == null) {
+                    preferredRoute = new PreferredRoute(bases, routes, base, route);
+                }
                 return new Response(base, response);
             } catch (IOException e) {
                 last = e;
@@ -149,7 +165,7 @@ final class ApiTransport {
             throw new IOException("Адрес сервиса цен не разрешён");
         }
         List<Route> routes = routes();
-        Route route = pinnedBase.equals(lastBase) && routes.contains(lastRoute) ? lastRoute : routes.get(0);
+        Route route = pinnedBase.equals(lastBase) && routes.equals(lastRouteOrder) ? lastRoute : routes.getFirst();
         HttpResponse<String> response = client(route).send(request.apply(pinnedBase), limitedHandler());
         if (response.statusCode() >= 300 && response.statusCode() < 400) {
             throw new IOException("Перенаправление сервиса цен не разрешено");
@@ -204,10 +220,6 @@ final class ApiTransport {
     private static HttpResponse.BodyHandler<String> limitedHandler() {
         return HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8),
                 MAX_RESPONSE_BYTES);
-    }
-
-    private static boolean isLast(Map.Entry<String, Route> attempt) {
-        return attempt.getKey().equals(lastBase) && attempt.getValue().equals(lastRoute);
     }
 
     /** Есть ли вообще прокси для попытки (для текста подсказки игроку). */
@@ -348,21 +360,7 @@ final class ApiTransport {
 
     /** "host:port", "http://host:port", "http://user@host:port/" -> адрес; SOCKS не поддерживается. */
     static InetSocketAddress parseProxy(String value) {
-        String v = value.trim();
-        if (v.toLowerCase(Locale.ROOT).startsWith("socks")) {
-            return null;
-        }
-        if (!v.contains("://")) {
-            v = "http://" + v;
-        }
-        try {
-            URI uri = URI.create(v);
-            if (uri.getHost() == null || uri.getPort() <= 0) {
-                return null;
-            }
-            return InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
+        URI uri = PpltradesConfig.parseHttpProxy(value);
+        return uri == null ? null : InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
     }
 }

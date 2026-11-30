@@ -42,7 +42,6 @@
     "roughlyenoughitems": "*",
     "litematica": "*",
     "rawmats": "*",
-    "modmenu": "*",
-    "cloth-config": "*"
+    "modmenu": "*"
   }
 }
