@@ -1,0 +1,29 @@
+name: Telegram issue and PR notifications
+
+on:
+  issues:
+    types: [opened, reopened, closed]
+  # Deliberately no checkout or execution of code from the PR.
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Notify Telegram
+        if: ${{ env.TELEGRAM_TOKEN != '' && env.TELEGRAM_CHAT != '' }}
+        uses: appleboy/telegram-action@68ac04bda0e0f4755e24649161566b4b6732cc83 # v1.1.2
+        with:
+          token: ${{ env.TELEGRAM_TOKEN }}
+          to: ${{ env.TELEGRAM_CHAT }}
+          disable_web_page_preview: true
+          message: |
+            ${{ github.repository }} — ${{ github.event_name == 'issues' && 'Issue' || 'PR' }} #${{ github.event.issue.number || github.event.pull_request.number }}: ${{ github.event.pull_request.merged && 'merged' || github.event.action }}
+            ${{ github.server_url }}/${{ github.repository }}/${{ github.event_name == 'issues' && 'issues' || 'pull' }}/${{ github.event.issue.number || github.event.pull_request.number }}
