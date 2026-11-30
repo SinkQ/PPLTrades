@@ -336,7 +336,7 @@ public final class PriceApi {
 
     /** @return false, если отправку стоит прекратить до следующей попытки */
     private static boolean sendBatch(String serverAddress, List<JsonObject> batch) throws Exception {
-        if (!ensureToken()) {
+        if (!PpltradesConfig.get().collectPrices || !ensureToken()) {
             requeue(batch);
             return false;
         }
@@ -348,6 +348,10 @@ public final class PriceApi {
         batch.forEach(reports::add);
         body.add("reports", reports);
 
+        if (!PpltradesConfig.get().collectPrices) {
+            requeue(batch);
+            return false;
+        }
         HttpResponse<String> response;
         try {
             response = post(session.base(), "/v1/reports", body, session.token());

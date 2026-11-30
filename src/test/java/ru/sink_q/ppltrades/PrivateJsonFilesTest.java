@@ -22,6 +22,7 @@ public final class PrivateJsonFilesTest {
         try {
             privateBoundedFiles(directory);
             configFiles(directory);
+            configChanges(directory);
             proxySettings();
             linkedFiles(directory);
         } finally {
@@ -32,6 +33,37 @@ public final class PrivateJsonFilesTest {
             }
         }
         System.out.println("PrivateJsonFilesTest: OK");
+    }
+
+    private static void configChanges(Path directory) throws Exception {
+        Path path = directory.resolve("settings-changes.json");
+        Files.writeString(path, """
+                {"apiUrl":"https://before.example.org","litematicaPurchasePrices":true,
+                 "signSearchAliases":{"minecraft:redstone_block":["ред блок","A=B"]},
+                 "mirrorUrls":["https://second.example.org","https://first.example.org"]}
+                """);
+        PpltradesConfig current = PpltradesConfig.readForLoad(path).config();
+        String oldFile = Files.readString(path);
+        expectIoFailure(() -> PpltradesConfig.writeChanges(directory, current, c -> c.showPrices = false));
+        check(current.showPrices && oldFile.equals(Files.readString(path)), "Failed edit changed the saved state");
+
+        PpltradesConfig committed = PpltradesConfig.writeChanges(path, current, c -> {
+            c.showPrices = false;
+            c.apiUrl = "https://after.example.org";
+            c.mirrorUrls = c.mirrorUrls.reversed();
+            c.proxy = "http://fixture-user@proxy.example.org:8080/";
+        });
+        PpltradesConfig reopened = PpltradesConfig.readForLoad(path).config();
+        check(current.showPrices && !committed.showPrices && !reopened.showPrices,
+                "Successful edit did not create a separate committed snapshot");
+        check(reopened.litematicaPurchasePrices, "An unrelated current configuration value was lost");
+        check("https://after.example.org".equals(reopened.apiUrl), "New service address was not written");
+        check(reopened.signSearchAliases.equals(current.signSearchAliases), "Legacy aliases changed");
+        check(reopened.mirrorUrls.equals(List.of("https://first.example.org", "https://second.example.org")),
+                "Fallback address order changed on reopening the config");
+        check("http://proxy.example.org:8080/".equals(committed.proxy)
+                        && !Files.readString(path).contains("fixture-user"),
+                "The editor write path retained unsupported proxy credentials");
     }
 
     private static void privateBoundedFiles(Path directory) throws Exception {

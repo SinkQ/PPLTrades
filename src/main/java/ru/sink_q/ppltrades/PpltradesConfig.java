@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /** Конфиг config/ppltrades.json. Создаётся со значениями по умолчанию при первом запуске. */
@@ -25,15 +26,15 @@ public final class PpltradesConfig {
     private static final String LEGACY_API_URL = "https://ppltrades.mooo.com";
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
-    private static final int MAX_SIGN_ALIASES = 200;
-    private static final int MAX_ALIASES_PER_ITEM = 32;
+    public static final int MAX_SIGN_ALIASES = 200;
+    public static final int MAX_ALIASES_PER_ITEM = 32;
     private static final int MAX_ALIAS_LENGTH = 128;
     private static final int MAX_ALIAS_ITEM_ID_LENGTH = 256;
     private static final Pattern ALIAS_ITEM_ID = Pattern.compile("(?:[a-z0-9_.-]+:)?[a-z0-9/._-]+");
 
-    private static PpltradesConfig instance = new PpltradesConfig();
+    private static volatile PpltradesConfig instance = new PpltradesConfig();
     // Токен и очередь цен используют один адрес сервиса в течение всего запуска клиента.
-    private static String activeApiUrl = DEFAULT_API_URL;
+    private static volatile String activeApiUrl = DEFAULT_API_URL;
 
     /** URL бэкенда цен (без завершающего /). */
     public String apiUrl = DEFAULT_API_URL;
@@ -113,53 +114,54 @@ public final class PpltradesConfig {
         return activeApiUrl;
     }
 
-    public static void load() {
+    public static synchronized void load() {
         Path path = configPath();
         ConfigRead read = readForLoad(path);
-        instance = read.config();
+        PpltradesConfig loaded = read.config();
         if (!read.saveOnLoad()) {
             // Invalid, oversized, unreadable and linked files must not opt the user into uploads.
             // Keep the original file for repair; only an explicit UI save may replace a regular file.
             Ppltrades.LOGGER.error("Не удалось прочитать конфиг PPLTrades; сбор цен отключён, файл оставлен без изменений");
         }
         // Переносим только прежний адрес по умолчанию и заглушки из ранних версий.
-        String url = instance.apiUrl == null ? DEFAULT_API_URL : normalizeApiUrl(instance.apiUrl);
+        String url = loaded.apiUrl == null ? DEFAULT_API_URL : normalizeApiUrl(loaded.apiUrl);
         if (LEGACY_API_URL.equalsIgnoreCase(url)
                 || (LEGACY_API_URL + ":8443").equalsIgnoreCase(url)
                 || url.contains("ppltrades.example.com")
                 || url.contains("pplttrades.mooo.com")
                 || url.contains("ppltrades.mooo.com")) { // старый адрес до переезда на Cloudflare Pages
-            instance.apiUrl = DEFAULT_API_URL;
+            loaded.apiUrl = DEFAULT_API_URL;
         } else {
             // Keep invalid input unchanged so it remains available for repair in the config screen.
             if (url.isBlank() || isSecureApiUrl(url)) {
-                instance.apiUrl = url;
+                loaded.apiUrl = url;
             }
         }
-        if (instance.signSearchAliases == null) {
-            instance.signSearchAliases = Map.of();
+        if (loaded.signSearchAliases == null) {
+            loaded.signSearchAliases = Map.of();
         }
-        if (instance.mirrorUrls == null) {
-            instance.mirrorUrls = List.of();
+        if (loaded.mirrorUrls == null) {
+            loaded.mirrorUrls = List.of();
         }
-        instance.proxy = proxyWithoutCredentials(instance.proxy);
+        loaded.proxy = proxyWithoutCredentials(loaded.proxy);
         // неизвестные/старые значения перечислений Gson читает как null
-        if (instance.tooltipTrigger == null) {
-            instance.tooltipTrigger = TooltipTrigger.SHIFT;
+        if (loaded.tooltipTrigger == null) {
+            loaded.tooltipTrigger = TooltipTrigger.SHIFT;
         }
-        if (instance.priceLayout == null) {
-            instance.priceLayout = PriceLayout.TABLE;
+        if (loaded.priceLayout == null) {
+            loaded.priceLayout = PriceLayout.TABLE;
         }
-        if (instance.priceUnit == null) {
-            instance.priceUnit = PriceUnit.AUTO;
+        if (loaded.priceUnit == null) {
+            loaded.priceUnit = PriceUnit.AUTO;
         }
-        if (instance.trend == null) {
-            instance.trend = TrendMode.FULL;
+        if (loaded.trend == null) {
+            loaded.trend = TrendMode.FULL;
         }
-        if (instance.searchOverlay == null) {
-            instance.searchOverlay = SearchOverlay.ITEM_NAME;
+        if (loaded.searchOverlay == null) {
+            loaded.searchOverlay = SearchOverlay.ITEM_NAME;
         }
-        activeApiUrl = isSecureApiUrl(instance.apiUrl) ? normalizeApiUrl(instance.apiUrl) : "";
+        activeApiUrl = isSecureApiUrl(loaded.apiUrl) ? normalizeApiUrl(loaded.apiUrl) : "";
+        instance = loaded;
         if (read.saveOnLoad()) {
             save();
         }
@@ -263,12 +265,36 @@ public final class PpltradesConfig {
         return FabricLoader.getInstance().getConfigDir().resolve(Ppltrades.MOD_ID + ".json");
     }
 
-    public static void save() {
+    public static synchronized void save() {
         try {
             writeConfig(configPath(), instance);
         } catch (Exception e) {
             Ppltrades.LOGGER.error("Не удалось сохранить конфиг PPLTrades");
         }
+    }
+
+    /** Apply editor changes to the latest configuration and publish only after an atomic write. */
+    public static synchronized PpltradesConfig applyChanges(Consumer<PpltradesConfig> edits) throws IOException {
+        instance = writeChanges(configPath(), instance, edits);
+        return instance;
+    }
+
+    static PpltradesConfig writeChanges(Path path, PpltradesConfig current, Consumer<PpltradesConfig> edits)
+            throws IOException {
+        PpltradesConfig candidate = GSON.fromJson(GSON.toJsonTree(current), PpltradesConfig.class);
+        edits.accept(candidate);
+        writeConfig(path, candidate);
+        return candidate;
+    }
+
+    public static boolean validAliasItemId(String id) {
+        return id.length() <= MAX_ALIAS_ITEM_ID_LENGTH
+                && id.length() + (id.indexOf(':') < 0 ? "minecraft:".length() : 0) <= MAX_ALIAS_ITEM_ID_LENGTH
+                && ALIAS_ITEM_ID.matcher(id).matches();
+    }
+
+    public static boolean validAliasName(String name) {
+        return !name.isBlank() && name.length() <= MAX_ALIAS_LENGTH;
     }
 
     static void writeConfig(Path path, PpltradesConfig config) throws IOException {
@@ -289,21 +315,17 @@ public final class PpltradesConfig {
         outer:
         for (var entry : aliases.entrySet()) {
             String item = entry.getKey();
-            if (item == null || item.length() > MAX_ALIAS_ITEM_ID_LENGTH
-                    || !ALIAS_ITEM_ID.matcher(item).matches() || entry.getValue() == null) {
+            if (item == null || !validAliasItemId(item) || entry.getValue() == null) {
                 continue;
             }
             String id = item.indexOf(':') < 0 ? "minecraft:" + item : item;
-            if (id.length() > MAX_ALIAS_ITEM_ID_LENGTH) {
-                continue;
-            }
             int checked = 0;
             for (String name : entry.getValue()) {
                 // Match the bounded input inspected by SignSearchMask, including invalid rows.
                 if (++checked > MAX_ALIASES_PER_ITEM) {
                     break;
                 }
-                if (name == null || name.length() > MAX_ALIAS_LENGTH || name.isBlank()) {
+                if (name == null || !validAliasName(name)) {
                     continue;
                 }
                 var names = result.computeIfAbsent(id, ignored -> new ArrayList<>());
@@ -320,7 +342,7 @@ public final class PpltradesConfig {
     }
 
     /** Proxy authentication was never supported. Do not retain it, even in malformed input. */
-    static String proxyWithoutCredentials(String value) {
+    public static String proxyWithoutCredentials(String value) {
         if (value == null || value.isBlank()) {
             return "system";
         }
@@ -328,6 +350,31 @@ public final class PpltradesConfig {
         if (proxy.equalsIgnoreCase("system") || proxy.equalsIgnoreCase("none") || proxy.equalsIgnoreCase("off")) {
             return proxy;
         }
+        URI uri = parseHttpProxy(proxy);
+        if (uri == null) {
+            return "none";
+        }
+        if (uri.getRawUserInfo() == null) {
+            return proxy;
+        }
+        String authority = uri.getRawAuthority();
+        String address = authority.substring(authority.lastIndexOf('@') + 1) + uri.getRawPath();
+        return proxy.contains("://") ? uri.getScheme() + "://" + address : address;
+    }
+
+    public static boolean validProxySetting(String value) {
+        String proxy = value.trim();
+        if (proxy.isEmpty() || proxy.equalsIgnoreCase("system") || proxy.equalsIgnoreCase("none")
+                || proxy.equalsIgnoreCase("off")) {
+            return true;
+        }
+        URI uri = parseHttpProxy(proxy);
+        return uri != null && uri.getRawUserInfo() == null;
+    }
+
+    /** Parses an HTTP proxy endpoint. Callers must never use its user info for authentication. */
+    public static URI parseHttpProxy(String value) {
+        String proxy = value.trim();
         boolean hasScheme = proxy.contains("://");
         String source = hasScheme ? proxy : "http://" + proxy;
         try {
@@ -338,18 +385,11 @@ public final class PpltradesConfig {
                     || uri.getHost() == null || uri.getPort() < 1 || uri.getPort() > 65535
                     || (path != null && !path.isEmpty() && !path.equals("/"))
                     || uri.getRawQuery() != null || uri.getRawFragment() != null) {
-                return "none";
+                return null;
             }
-            if (uri.getRawUserInfo() == null) {
-                return proxy;
-            }
-            String authority = uri.getRawAuthority();
-            String clean = source.substring(0, source.indexOf("://") + 3)
-                    + authority.substring(authority.lastIndexOf('@') + 1) + (path == null ? "" : path);
-            return hasScheme ? clean : clean.substring("http://".length());
+            return uri;
         } catch (IllegalArgumentException failure) {
-            // Do not fall back to the input: bad escapes, whitespace or extra '@' may be credentials.
-            return "none";
+            return null;
         }
     }
 }

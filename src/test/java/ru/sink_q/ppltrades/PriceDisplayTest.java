@@ -3,8 +3,11 @@ package ru.sink_q.ppltrades;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
+import ru.sink_q.ppltrades.price.PriceStats;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 
 public final class PriceDisplayTest {
@@ -31,6 +34,20 @@ public final class PriceDisplayTest {
                 Component.translatable("ppltrades.price.currency.blocks"));
         translation(PriceDisplay.header(64, PriceCurrency.MIXED), "ppltrades.tooltip.price.header.stack",
                 64, Component.translatable("ppltrades.price.currency.mixed"));
+        previewWithoutItemComponents();
+    }
+
+    private static void previewWithoutItemComponents() {
+        var config = new PpltradesConfig();
+        config.priceLayout = PpltradesConfig.PriceLayout.COMPACT;
+        var prices = Map.of(PriceStats.Window.HOUR, new PriceStats.Trend(new PriceStats(.1, .3, .25, 2), null));
+        var lines = new ArrayList<Component>();
+        TooltipHandler.appendPriceLines(64, lines, config, prices);
+        translation(lines.getFirst(), "ppltrades.tooltip.price.header.stack",
+                64, Component.translatable("ppltrades.price.currency.diamonds"));
+        if (lines.size() != 2) {
+            throw new AssertionError("Expected a header and one price row from fixed data");
+        }
     }
 
     private static void translation(Component component, String key, Object... args) {

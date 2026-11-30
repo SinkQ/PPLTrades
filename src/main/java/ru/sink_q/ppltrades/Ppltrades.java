@@ -1,19 +1,23 @@
 package ru.sink_q.ppltrades;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.options.controls.KeyBindsScreen;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.sink_q.ppltrades.compat.litematica.LitematicaMixinPlugin;
 import ru.sink_q.ppltrades.compat.litematica.LitematicaPrices;
+import ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 import ru.sink_q.ppltrades.price.PriceApi;
 
@@ -28,12 +32,15 @@ public class Ppltrades implements ClientModInitializer {
 
     private static int ticks;
     private static String lastWorld;
+    private static KeyMapping settingsKey;
 
     @Override
     public void onInitializeClient() {
         PpltradesConfig.load();
         TradeCategories.load();
         SignSearch.register();
+        settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.open_settings",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_F7, KEY_CATEGORY));
         SiteLoginCommand.register();
         BarrelHighlight.register();
         if (LitematicaMixinPlugin.supported()) {
@@ -44,7 +51,15 @@ public class Ppltrades implements ClientModInitializer {
 
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
             // Все экраны: инвентари/сундуки, а также окно рецептов JEI.
-            ScreenKeyboardEvents.afterKeyPress(screen).register(SignSearch::onScreenKeyPress);
+            ScreenKeyboardEvents.afterKeyPress(screen).register((current, event) -> {
+                if (client.gui.screen() == current && !(current instanceof PpltradesConfigScreen)
+                        && !(current instanceof KeyBindsScreen) && settingsKey.matches(event)
+                        && !SignSearch.isTyping(current)) {
+                    client.gui.setScreen(new PpltradesConfigScreen(current));
+                    return;
+                }
+                SignSearch.onScreenKeyPress(current, event);
+            });
             // открыли подсвеченную бочку — подсветка больше не нужна (в любом мире)
             if (screen instanceof net.minecraft.client.gui.screens.inventory.ContainerScreen && client.level != null) {
                 BarrelHighlight.onBarrelOpened(BarrelCollector.findTargetBarrel(client));
@@ -72,6 +87,11 @@ public class Ppltrades implements ClientModInitializer {
     }
 
     private static void onTick(Minecraft mc) {
+        while (settingsKey.consumeClick()) {
+            if (mc.gui.screen() == null && mc.player != null) {
+                mc.gui.setScreen(new PpltradesConfigScreen(null));
+            }
+        }
         if (!isPriceTrackingActive()) {
             return;
         }
