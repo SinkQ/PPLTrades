@@ -36,6 +36,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -64,13 +65,159 @@ public final class ItemPickerTest {
         catalog(book1, book2);
         history(registries, book1, book2);
         layout();
+        gallery();
+        galleryLayout();
         System.out.println("ItemPickerTest: OK");
+    }
+
+    private static String png(int width, int height, int rgb) throws Exception {
+        var image = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        for (int i = 0; i < width * height; i++) {
+            image.setRGB(i % width, i / width, rgb);
+        }
+        var out = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(image, "png", out);
+        return java.util.Base64.getEncoder().encodeToString(out.toByteArray());
+    }
+
+    private static com.google.gson.JsonObject lot(String image, double price, int x, String... sign) {
+        var lot = new com.google.gson.JsonObject();
+        lot.addProperty("mapPreview", image);
+        lot.addProperty("price", price);
+        lot.addProperty("count", 1);
+        lot.addProperty("x", x);
+        lot.addProperty("y", 64);
+        lot.addProperty("z", -5);
+        lot.addProperty("world", "pepeland");
+        lot.addProperty("dimension", "minecraft:overworld");
+        JsonArray lines = new JsonArray();
+        for (String line : sign) {
+            lines.add(line);
+        }
+        JsonArray signs = new JsonArray();
+        signs.add(lines);
+        lot.add("signs", signs);
+        return lot;
+    }
+
+    private static void gallery() throws Exception {
+        String red = png(128, 128, 0xFF0000);
+        String blue = png(128, 128, 0x0000FF);
+        String green = png(64, 64, 0x00FF00);
+        check(ItemPickerGallery.validPreview(red) && red.startsWith("iVBORw0KGgo"), "Generated PNG is not accepted");
+        check(!ItemPickerGallery.validPreview(null) && !ItemPickerGallery.validPreview("R0lGODlh")
+                && !ItemPickerGallery.validPreview("iVBORw0KGgo<script>")
+                && !ItemPickerGallery.validPreview("iVBORw0KGgo" + "A".repeat(ItemPickerGallery.MAX_PREVIEW_CHARS)),
+                "Invalid, foreign or oversized previews must be rejected");
+        check(ItemPickerGallery.png(red) != null && ItemPickerGallery.png(green) != null,
+                "Map-sized PNGs must decode");
+        byte[] huge = java.util.Base64.getDecoder().decode(red);
+        huge[16] = 0; huge[17] = 0; huge[18] = 0x10; huge[19] = 0; // 4096 px wide header
+        check(!ItemPickerGallery.pngHeaderOk(huge)
+                && ItemPickerGallery.png(java.util.Base64.getEncoder().encodeToString(huge)) == null,
+                "A PNG header promising a huge image must be rejected before decoding");
+        check(ItemPickerGallery.png(png(129, 1, 0)) == null, "Wider than a map must be rejected");
+        check(!ItemPickerGallery.pngHeaderOk(new byte[10]), "Short data is not a PNG");
+
+        check("Steve_01".equals(ItemPickerGallery.nick("  [Steve_01] ")), "Nick in brackets not found");
+        check(ItemPickerGallery.nick("2 алм") == null && ItemPickerGallery.nick("100 алм") == null && ItemPickerGallery.nick("ab") == null
+                && ItemPickerGallery.nick("Арт за 5") == null && ItemPickerGallery.nick("a".repeat(17)) == null,
+                "Price or short lines are not nicks");
+
+        var json = new com.google.gson.JsonObject();
+        JsonArray listings = new JsonArray();
+        listings.add(lot(red, 12, 1, "  Закат  ", "12 алм", "", "Painter_1"));
+        listings.add(lot(red, 8, 2, "Закат над морем", "8 алм", "Seller2", "-"));
+        listings.add(lot(blue, 5, 3, "", "5 алм"));
+        listings.add(lot(green, 30, 4, "Лес"));
+        listings.add(lot("not-a-png", 1, 5, "Битый"));
+        var noCoords = lot(blue, 1, 6, "Без координат");
+        noCoords.remove("x");
+        listings.add(noCoords);
+        listings.add(lot(blue, -3, 7, "Отрицательная цена"));
+        listings.add(new JsonPrimitive("junk"));
+        json.add("listings", listings);
+        json.addProperty("nextCursor", "abc");
+        var page = ItemPickerGallery.parse(json);
+        check(page != null && page.lots().size() == 4 && "abc".equals(page.nextCursor()),
+                "Invalid lots must be skipped and the cursor kept");
+        check("Закат".equals(page.lots().getFirst().title()) && "Painter_1".equals(page.lots().getFirst().seller())
+                && "Seller2".equals(page.lots().get(1).seller()) && page.lots().get(2).title() == null,
+                "Title must be the trimmed first line, seller the last nick-like line");
+        check(ItemPickerGallery.parse(null) == null && ItemPickerGallery.parse(new com.google.gson.JsonObject()) == null,
+                "A response without listings is an error");
+        var last = new com.google.gson.JsonObject();
+        last.add("listings", new JsonArray());
+        last.addProperty("nextCursor", "");
+        check(ItemPickerGallery.parse(last).nextCursor() == null, "Empty cursor means the end");
+
+        var lots = new LinkedHashMap<String, ItemPickerGallery.Lot>();
+        check(ItemPickerGallery.append(lots, page.lots()) == 4 && ItemPickerGallery.append(lots, page.lots()) == 0,
+                "The same barrels from another page must not be added twice");
+        var arts = ItemPickerGallery.group(lots.values());
+        check(arts.size() == 3, "Identical images must share one card");
+        check(arts.get(0).image().equals(blue) && arts.get(1).image().equals(red) && arts.get(2).image().equals(green),
+                "Cards must be sorted cheapest first");
+        var sunset = arts.get(1);
+        check(sunset.lots() == 2 && sunset.price() == 8 && sunset.cheapest().x() == 2
+                && "Закат над морем".equals(sunset.title()), "A card must show the cheapest lot and count all lots");
+        check(arts.get(0).title() == null, "Missing title stays empty for the fallback label");
+
+        check(ItemPickerGallery.filter(arts, "", "Арт на карте") == arts, "Blank query must keep every card");
+        check(ItemPickerGallery.filter(arts, "закат", "Арт на карте").equals(List.of(sunset)), "Title search failed");
+        check(ItemPickerGallery.filter(arts, "pfrfn", "Арт на карте").equals(List.of(sunset)),
+                "Wrong keyboard layout must still find the title");
+        check(ItemPickerGallery.filter(arts, "арт", "Арт на карте").equals(List.of(arts.get(0))),
+                "Untitled cards must be searchable by the fallback label");
+        check(ItemPickerGallery.filter(arts, "закат лес", "Арт на карте").isEmpty(), "Every word must match");
+
+        var many = new ArrayList<ItemPickerGallery.Lot>();
+        for (int i = 0; i < ItemPickerGallery.MAX_LOTS + 50; i++) {
+            many.add(new ItemPickerGallery.Lot("iVBORw0KGgo" + i, null, 1, 1, null, "w", "d", i, 0, 0));
+        }
+        var capped = new LinkedHashMap<String, ItemPickerGallery.Lot>();
+        ItemPickerGallery.append(capped, many);
+        check(capped.size() == ItemPickerGallery.MAX_LOTS, "Stored lots must be capped");
+        check(ItemPickerGallery.group(capped.values()).size() == ItemPickerGallery.MAX_ARTS, "Cards must be capped");
+        check(ItemPickerGallery.request(null).equals("/v1/listings?key=filled_map&limit=30&includeMapPreviews=true")
+                && ItemPickerGallery.request("a b&c").endsWith("&cursor=a+b%26c"), "Wrong gallery request");
+    }
+
+    private static void galleryLayout() {
+        for (int width : List.of(198, 320, 455, 760)) {
+            ItemPickerLayout layout = ItemPickerLayout.forScreen(width, 400, 9);
+            var gallery = layout.positionGallery(25, 9, 17, 29, 0);
+            var tiles = gallery.tiles();
+            check(tiles.columns() >= 1 && tiles.image() >= 16, "Tiles must fit at width " + width);
+            Rect first = tiles.cell(0);
+            Rect lastInRow = tiles.cell(tiles.columns() - 1);
+            check(first.x() == gallery.textX() && lastInRow.right() == gallery.textX() + layout.contentWidth(),
+                    "Tile row must span the content width at width " + width);
+            check(tiles.image() <= first.width() - 8 || tiles.image() == 16, "Map image overflows its tile");
+            for (int i = 0; i < Math.min(25, tiles.columns() * 2); i++) {
+                Rect cell = tiles.cell(i);
+                if (cell.bottom() <= gallery.clip().bottom()) {
+                    check(tiles.hit(gallery.clip(), cell.x(), cell.y()) == i
+                            && tiles.hit(gallery.clip(), cell.right() - 0.5, cell.bottom() - 0.5) == i
+                            && tiles.hit(gallery.clip(), cell.right(), cell.y()) == -1,
+                            "Tile hit testing is off at width " + width);
+                }
+            }
+            check(gallery.footer().y() > tiles.cell(24).bottom(), "Footer overlaps tiles");
+            var end = layout.positionGallery(25, 9, 17, 29, Integer.MAX_VALUE);
+            check(end.scroll() == end.maxScroll() && end.footer().bottom() <= end.clip().bottom(),
+                    "Scrolling to the end must reveal the footer");
+            var empty = layout.positionGallery(0, 9, 17, 9, 0);
+            check(empty.maxScroll() == 0 && empty.tiles().endVisible(empty.clip()) == 0,
+                    "An empty gallery must not scroll");
+        }
     }
 
     private static void catalog(ItemStack book1, ItemStack book2) {
         check(Arrays.stream(Category.values()).map(c -> c.id == null ? "all" : c.id).toList().equals(List.of(
                 "all", "blocks", "armor-and-tools", "food-and-potions", "books", "dyes-and-plants",
-                "mob-drops", "miscellaneous", "valuables")), "Wrong 3 by 3 category order");
+                "mob-drops", "miscellaneous", "valuables", "gallery")), "Wrong 3 by 3 category order");
+        check(Category.values().length == ItemPickerLayout.CATEGORY_COUNT, "Layout and categories disagree");
         ItemStack chest = new ItemStack(Items.CHEST);
         chest.set(DataComponents.CUSTOM_NAME, Component.literal("Дубовый сундук"));
         ItemStack apple = new ItemStack(Items.APPLE);
@@ -218,7 +365,7 @@ public final class ItemPickerTest {
 
     private static void layout() {
         ItemPickerLayout wide = ItemPickerLayout.forScreen(760, 430, 9);
-        ItemPickerLayout narrow = ItemPickerLayout.forScreen(198, 280, 9);
+        ItemPickerLayout narrow = ItemPickerLayout.forScreen(198, 310, 9);
         ItemPickerLayout shortScreen = ItemPickerLayout.forScreen(320, 130, 9);
         check(wide.panel().width() == 560 && wide.panel().height() == 286, "Incorrect desktop panel maximum");
         check(wide.bodyTop() - wide.panel().y() == TradeScreenTheme.HEADER_HEIGHT
@@ -227,15 +374,22 @@ public final class ItemPickerTest {
         check(shortScreen.compact() && shortScreen.results().height() >= ItemPickerLayout.CELL,
                 "Short screen must offer the category overlay and keep space for results");
         for (ItemPickerLayout layout : List.of(wide, narrow, shortScreen)) {
-            check(layout.categories().size() == 9, "Category grid does not have nine buttons");
+            check(layout.categories().size() == 10, "Category grid does not have nine buttons and the gallery row");
             Rect first = layout.categories().getFirst();
-            for (int i = 0; i < 9; i++) {
+            for (int i = 0; i < 10; i++) {
                 Rect cell = layout.categories().get(i);
-                check(cell.width() == first.width() && cell.height() == first.height(), "Category buttons differ in size");
+                check(cell.height() == first.height(), "Category buttons differ in height");
+                if (i < 9) {
+                    check(cell.width() == first.width(), "Category buttons differ in size");
+                    check(cell.x() == layout.categories().get(i % 3).x()
+                            && cell.y() == layout.categories().get(i - i % 3).y(), "Category order is not a 3 by 3 grid");
+                } else {
+                    check(cell.x() == first.x() && cell.right() == layout.categories().get(2).right()
+                                    && cell.y() > layout.categories().get(8).bottom(),
+                            "Gallery must be a full-width row under the 3 by 3 grid");
+                }
                 check(layout.panel().contains(cell.x(), cell.y())
                         && layout.panel().contains(cell.right() - 1, cell.bottom() - 1), "Category button is clipped");
-                check(cell.x() == layout.categories().get(i % 3).x()
-                        && cell.y() == layout.categories().get(i - i % 3).y(), "Category order is not a 3 by 3 grid");
                 if (!layout.compact()) {
                     check(!layout.results().contains(cell.x(), cell.y()), "Fixed control is in the scroll viewport");
                 }

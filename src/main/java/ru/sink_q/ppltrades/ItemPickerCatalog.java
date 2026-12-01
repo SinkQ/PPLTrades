@@ -29,7 +29,9 @@ final class ItemPickerCatalog {
         DYES("dyes-and-plants", "dyes"),
         LOOT("mob-drops", "loot"),
         MISC("miscellaneous", "misc"),
-        VALUABLES("valuables", null);
+        VALUABLES("valuables", null),
+        /** Арты на картах: вместо слотов предметов показываются превью карт из лотов. */
+        GALLERY("gallery", null);
 
         final String id;
         private final String shortKey;
@@ -52,6 +54,7 @@ final class ItemPickerCatalog {
         }
     }
 
+    /** Карты и связки карт не попадают в сетку предметов: их показывает отдельная «Галерея». */
     private static final Set<String> EXCLUDED = Set.of("prohibited-sales", "server-currency", "gallery");
     private static final String EN_KEYS = "\u00601234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./"
             + "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";

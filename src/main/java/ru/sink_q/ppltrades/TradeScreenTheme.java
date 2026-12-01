@@ -35,7 +35,7 @@ public final class TradeScreenTheme {
     private TradeScreenTheme() {
     }
 
-    static int highlightFill(boolean selected, boolean hovered) {
+    public static int highlightFill(boolean selected, boolean hovered) {
         if (selected) {
             return hovered ? 0xFF1C3A34 : 0xFF142B27;
         }

@@ -19,14 +19,22 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.ItemPickerCatalog.Category;
 import ru.sink_q.ppltrades.ItemPickerCatalog.Entry;
+import ru.sink_q.ppltrades.ItemPickerGallery.Art;
+import ru.sink_q.ppltrades.ItemPickerGallery.Lot;
+import ru.sink_q.ppltrades.ItemPickerLayout.Gallery;
 import ru.sink_q.ppltrades.ItemPickerLayout.Grid;
 import ru.sink_q.ppltrades.ItemPickerLayout.Rect;
 import ru.sink_q.ppltrades.ItemPickerLayout.Results;
+import ru.sink_q.ppltrades.ItemPickerLayout.TileGrid;
+import ru.sink_q.ppltrades.ItemPickerLayout.Viewport;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
+import net.minecraft.core.BlockPos;
+import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -66,6 +74,19 @@ public final class ItemPickerScreen extends Screen {
     private PickerButton barrels;
     /** Создаётся с экраном: до привязки компонентов предметов статический ItemStack ломает запуск. */
     private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
+    private final ItemStack mapIcon = new ItemStack(Items.FILLED_MAP);
+    private final GalleryTextures galleryTextures = new GalleryTextures();
+    private final Map<String, Lot> galleryLots = new LinkedHashMap<>();
+    private List<Art> galleryArts = List.of();
+    private List<Art> galleryShown = List.of();
+    private String galleryCursor;
+    private int galleryPages;
+    /** Хотя бы одна страница получена. */
+    private boolean galleryLoaded;
+    private boolean galleryLoading;
+    private boolean galleryFailed;
+    /** Растёт при закрытии экрана: ответы на старые запросы отбрасываются. */
+    private int galleryGeneration;
     private boolean categoryMenuOpen;
     private Runnable pending;
     private int scroll;
@@ -122,6 +143,7 @@ public final class ItemPickerScreen extends Screen {
             refilter(true);
         });
         price.setTooltip(Tooltip.create(text("filter.tooltip")));
+        updateModeControls();
 
         toggle = layout.compact()
                 ? addButton(layout.categoryToggle(), category.label(), Control.TOGGLE, null, () -> showCategoryMenu(true))
@@ -149,12 +171,27 @@ public final class ItemPickerScreen extends Screen {
         if (category != target) {
             category = target;
             refilter(true);
+            updateModeControls();
         }
         if (categoryMenuOpen) {
             toggle.setMessage(category.label());
             toggle.setTooltip(Tooltip.create(category.label()));
             showCategoryMenu(false);
         }
+    }
+
+    /** В «Галерее» фильтр цен не нужен, а поиск идёт по названиям артов. */
+    private void updateModeControls() {
+        boolean gallery = gallery();
+        price.active = !gallery;
+        search.setHint(text(gallery ? "gallery.search" : "search").copy().withColor(MUTED));
+        if (gallery && !galleryLoaded) {
+            requestGallery(true);
+        }
+    }
+
+    private boolean gallery() {
+        return category == Category.GALLERY;
     }
 
     private void showCategoryMenu(boolean open) {
@@ -220,16 +257,285 @@ public final class ItemPickerScreen extends Screen {
         List<ItemStack> history = HISTORY.items(registryContext());
         if (history != recent) {
             recent = history;
-            scroll = results().scroll();
+            scroll = viewport().scroll();
+        }
+        if (gallery() && !categoryMenuOpen) {
+            if (!galleryLoaded) {
+                requestGallery(true);
+            } else if (lastQuery.isBlank()) {
+                // Докручено до конца — подгружаем следующую страницу, как лента на сайте.
+                Gallery position = galleryPosition();
+                if (position.scroll() >= position.maxScroll() - position.tiles().tileHeight()) {
+                    requestGallery(true);
+                }
+            }
         }
     }
 
     private void refilter(boolean resetScroll) {
-        shown = ItemPickerCatalog.filter(catalog, category, lastQuery, lastPricedOnly, priceKeys);
-        count = Component.translatable("ppltrades.picker.subtitle", shown.size(), catalog.size());
+        if (gallery()) {
+            galleryShown = ItemPickerGallery.filter(galleryArts, lastQuery, text("gallery.untitled").getString());
+            count = Component.translatable("ppltrades.picker.subtitle", galleryShown.size(), galleryArts.size());
+        } else {
+            shown = ItemPickerCatalog.filter(catalog, category, lastQuery, lastPricedOnly, priceKeys);
+            count = Component.translatable("ppltrades.picker.subtitle", shown.size(), catalog.size());
+        }
         stackedHeading = font.width(category.label()) + font.width(count) + 16 > layout.contentWidth();
         headingHeight = (stackedHeading ? 2 : 1) * font.lineHeight + 8;
-        scroll = results(resetScroll ? 0 : scroll).scroll();
+        scroll = gallery() ? galleryPosition(resetScroll ? 0 : scroll).scroll()
+                : results(resetScroll ? 0 : scroll).scroll();
+    }
+
+    // --- Галерея ----------------------------------------------------------------------------------
+
+    /**
+     * Первая страница или следующая по курсору. Автоматический запрос ({@code auto}) не повторяется после ошибки:
+     * для этого есть кнопка «Повторить».
+     */
+    private void requestGallery(boolean auto) {
+        if (galleryLoading || auto && galleryFailed || galleryLoaded && !galleryHasMore()) {
+            return;
+        }
+        String cursor = galleryLoaded ? galleryCursor : null;
+        int generation = galleryGeneration;
+        galleryLoading = true;
+        galleryFailed = false;
+        PriceApi.fetchJson(ItemPickerGallery.request(cursor), json -> {
+            if (generation != galleryGeneration) {
+                return;
+            }
+            galleryLoading = false;
+            ItemPickerGallery.Page page = ItemPickerGallery.parse(json);
+            if (page == null) {
+                galleryFailed = true;
+                refilter(false);
+                return;
+            }
+            galleryLoaded = true;
+            galleryPages++;
+            ItemPickerGallery.append(galleryLots, page.lots());
+            String next = page.nextCursor();
+            // Повтор курсора означал бы бесконечную ленту одних и тех же лотов.
+            galleryCursor = next == null || next.equals(cursor) || galleryLots.size() >= ItemPickerGallery.MAX_LOTS
+                    ? null : next;
+            galleryArts = ItemPickerGallery.group(galleryLots.values());
+            refilter(false);
+        });
+    }
+
+    private boolean galleryHasMore() {
+        return galleryLoaded && galleryCursor != null && galleryPages < ItemPickerGallery.MAX_PAGES
+                && galleryLots.size() < ItemPickerGallery.MAX_LOTS;
+    }
+
+    /** Строка состояния под плитками или null. */
+    private Component galleryStatus() {
+        if (galleryLoading) {
+            return text(galleryLoaded ? "gallery.loading_more" : "gallery.loading");
+        }
+        if (galleryFailed) {
+            return text("gallery.error");
+        }
+        if (!galleryLoaded) {
+            return text("gallery.loading");
+        }
+        if (galleryArts.isEmpty()) {
+            return text(galleryHasMore() ? "gallery.empty_page" : "gallery.empty");
+        }
+        if (galleryShown.isEmpty()) {
+            return text("empty");
+        }
+        if (!galleryHasMore() && galleryLots.size() >= ItemPickerGallery.MAX_LOTS) {
+            return text("gallery.limit");
+        }
+        return null;
+    }
+
+    /** Подпись кнопки под плитками («Повторить» или «Показать ещё») или null. */
+    private Component galleryAction() {
+        if (galleryLoading) {
+            return null;
+        }
+        if (galleryFailed) {
+            return text("gallery.retry");
+        }
+        return galleryHasMore() ? text("gallery.more") : null;
+    }
+
+    private int galleryFooterHeight() {
+        boolean status = galleryStatus() != null;
+        boolean action = galleryAction() != null;
+        return (status ? font.lineHeight : 0) + (action ? (status ? 4 : 0) + CONTROL_HEIGHT : 0);
+    }
+
+    private Gallery galleryPosition() {
+        return galleryPosition(scroll);
+    }
+
+    private Gallery galleryPosition(int offset) {
+        return layout.positionGallery(galleryShown.size(), font.lineHeight, headingHeight, galleryFooterHeight(),
+                offset);
+    }
+
+    private Rect galleryButton(Gallery position, Component label) {
+        Rect footer = position.footer();
+        int width = Math.min(footer.width(), font.width(label) + 24);
+        return new Rect(footer.x() + (footer.width() - width) / 2, footer.bottom() - CONTROL_HEIGHT,
+                width, CONTROL_HEIGHT);
+    }
+
+    private Viewport viewport() {
+        return gallery() ? galleryPosition() : results();
+    }
+
+    private void drawGallery(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        galleryTextures.frame();
+        Gallery position = galleryPosition();
+        Rect clip = position.clip();
+        int x = position.textX();
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
+        drawHeading(g, x, position.headingY());
+
+        TileGrid tiles = position.tiles();
+        int hover = tiles.hit(clip, mouseX, mouseY);
+        for (int i = tiles.firstVisible(clip); i < tiles.endVisible(clip); i++) {
+            drawArt(g, galleryShown.get(i), tiles.cell(i), tiles.image(), i == hover);
+        }
+
+        Rect footer = position.footer();
+        Component status = galleryStatus();
+        if (status != null) {
+            g.text(font, fit(status, footer.width()), footer.x(), footer.y(), galleryFailed ? ERROR : MUTED, false);
+        }
+        Component action = galleryAction();
+        if (action != null) {
+            Rect button = galleryButton(position, action);
+            boolean hovered = button.contains(mouseX, mouseY) && clip.contains(mouseX, mouseY);
+            var colors = buttonColors(ButtonStyle.STANDARD, false, hovered, true, false);
+            paintButton(g, button.x(), button.y(), button.width(), button.height(), ButtonStyle.STANDARD, colors, false);
+            String label = fit(action, button.width() - 8);
+            g.text(font, label, button.x() + (button.width() - font.width(label)) / 2,
+                    button.y() + (button.height() - font.lineHeight + 1) / 2, colors.text(), false);
+        }
+        g.disableScissor();
+
+        if (position.maxScroll() > 0) {
+            Rect track = position.track();
+            Rect thumb = position.thumb();
+            scrollbar(g, thumb.x(), track.y(), track.bottom(), thumb.y(), thumb.height(),
+                    dragOffset >= 0 || track.contains(mouseX, mouseY));
+        }
+        if (hover >= 0) {
+            g.setComponentTooltipForNextFrame(font, artTooltip(galleryShown.get(hover)), mouseX, mouseY);
+        }
+    }
+
+    private void drawArt(GuiGraphicsExtractor g, Art art, Rect cell, int size, boolean hovered) {
+        boolean highlighted = BarrelHighlight.isShown(lotPos(art.cheapest()));
+        surface(g, cell.x(), cell.y(), cell.width(), cell.height(), hovered ? highlightFill(false, true) : SURFACE,
+                highlighted ? ACCENT : hovered ? BORDER_HOVER : ROW_BORDER);
+        int imageX = cell.x() + (cell.width() - size) / 2;
+        int imageY = cell.y() + 4;
+        Identifier texture = galleryTextures.get(art.image());
+        if (texture != null) {
+            g.blit(texture, imageX, imageY, imageX + size, imageY + size, 0, 1, 0, 1);
+        } else {
+            g.fill(imageX, imageY, imageX + size, imageY + size, 0xFF101012);
+            g.item(mapIcon, imageX + (size - 16) / 2, imageY + (size - 16) / 2);
+        }
+        int textX = cell.x() + 4;
+        int textWidth = cell.width() - 8;
+        int y = imageY + size + 4;
+        g.text(font, fit(artTitle(art), textWidth), textX, y, TEXT, false);
+        y += font.lineHeight + 1;
+        g.text(font, fit(artPrice(art), textWidth), textX, y, ACCENT_TEXT, false);
+        y += font.lineHeight + 1;
+        g.text(font, fit(Component.translatable("ppltrades.picker.gallery.lots", art.lots()), textWidth),
+                textX, y, MUTED, false);
+    }
+
+    private Component artTitle(Art art) {
+        return art.title() == null ? text("gallery.untitled") : Component.literal(art.title());
+    }
+
+    private static Component artPrice(Art art) {
+        Component price = PriceDisplay.withUnit(art.price(), PpltradesConfig.get().priceCurrency);
+        return art.lots() > 1 ? Component.translatable("ppltrades.picker.gallery.from", price) : price;
+    }
+
+    private List<Component> artTooltip(Art art) {
+        Lot lot = art.cheapest();
+        List<Component> lines = new ArrayList<>();
+        lines.add(artTitle(art));
+        lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.price", artPrice(art)).withColor(ACCENT_TEXT));
+        lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.lots", art.lots()).withColor(MUTED));
+        if (lot.seller() != null) {
+            lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.seller", lot.seller()).withColor(MUTED));
+        }
+        lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.coords", lot.coords()).withColor(MUTED));
+        lines.add(text(inLotWorld(lot) ? "gallery.tooltip.click" : "gallery.tooltip.copy").copy().withColor(MUTED));
+        return lines;
+    }
+
+    private static BlockPos lotPos(Lot lot) {
+        return new BlockPos(lot.x(), lot.y(), lot.z());
+    }
+
+    private boolean inLotWorld(Lot lot) {
+        return minecraft.level != null && PepeLand.isConnected() && lot.world().equals(PepeLand.worldId())
+                && lot.dimension().equals(minecraft.level.dimension().identifier().toString());
+    }
+
+    /** ЛКМ по арту: подсветить самую дешёвую бочку и скопировать координаты, как в списке лотов. */
+    private void clickArt(Art art) {
+        Lot lot = art.cheapest();
+        BlockPos pos = lotPos(lot);
+        Component message;
+        if (!inLotWorld(lot)) {
+            minecraft.keyboardHandler.setClipboard(lot.coords());
+            message = Component.translatable("ppltrades.info.lot_copied", lot.coords());
+        } else if (BarrelHighlight.isShown(pos)) {
+            BarrelHighlight.clear();
+            message = Component.translatable("ppltrades.info.highlight_cleared");
+        } else {
+            BarrelHighlight.show(pos);
+            minecraft.keyboardHandler.setClipboard(lot.coords());
+            message = Component.translatable("ppltrades.info.highlighted", lot.coords());
+        }
+        if (minecraft.player != null) {
+            minecraft.player.sendOverlayMessage(message);
+        }
+    }
+
+    private boolean galleryClicked(MouseButtonEvent event) {
+        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+            return false;
+        }
+        Gallery position = galleryPosition();
+        if (!position.clip().contains(event.x(), event.y())) {
+            return false;
+        }
+        int index = position.tiles().hit(position.clip(), event.x(), event.y());
+        if (index >= 0) {
+            clickArt(galleryShown.get(index));
+            return true;
+        }
+        Component action = galleryAction();
+        if (action != null && galleryButton(position, action).contains(event.x(), event.y())) {
+            requestGallery(false);
+            refilter(false);
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void removed() {
+        super.removed();
+        // Текстуры живут, пока открыт экран; при возвращении картинки декодируются заново.
+        galleryTextures.close();
+        galleryGeneration++;
+        galleryLoading = false;
     }
 
     private Results results() {
@@ -267,6 +573,10 @@ public final class ItemPickerScreen extends Screen {
         if (categoryMenuOpen || layout.results().height() == 0) {
             return;
         }
+        if (gallery()) {
+            drawGallery(g, mouseX, mouseY);
+            return;
+        }
 
         Results position = results();
         Rect clip = position.clip();
@@ -280,14 +590,7 @@ public final class ItemPickerScreen extends Screen {
                     i -> hasPrice(ItemVariants.priceKey(recent.get(i))), mouseX, mouseY);
         }
 
-        int y = position.categoryTitleY();
-        surface(g, x, y, layout.contentWidth(), headingHeight, SURFACE, ROW_BORDER);
-        int labelWidth = stackedHeading ? layout.contentWidth() - 12
-                : layout.contentWidth() - font.width(count) - 16;
-        String heading = fit(category.label(), Math.max(1, labelWidth));
-        g.text(font, heading, x + 6, y + 4, TEXT, false);
-        g.text(font, count, x + layout.contentWidth() - font.width(count) - 6,
-                y + 4 + (stackedHeading ? font.lineHeight : 0), MUTED, false);
+        drawHeading(g, x, position.categoryTitleY());
         if (shown.isEmpty()) {
             g.text(font, text("empty"), x, position.items().y(), MUTED, false);
         } else {
@@ -306,6 +609,16 @@ public final class ItemPickerScreen extends Screen {
         if (!hovered.isEmpty()) {
             g.setTooltipForNextFrame(font, hovered, mouseX, mouseY);
         }
+    }
+
+    private void drawHeading(GuiGraphicsExtractor g, int x, int y) {
+        surface(g, x, y, layout.contentWidth(), headingHeight, SURFACE, ROW_BORDER);
+        int labelWidth = stackedHeading ? layout.contentWidth() - 12
+                : layout.contentWidth() - font.width(count) - 16;
+        String heading = fit(category.label(), Math.max(1, labelWidth));
+        g.text(font, heading, x + 6, y + 4, TEXT, false);
+        g.text(font, count, x + layout.contentWidth() - font.width(count) - 6,
+                y + 4 + (stackedHeading ? font.lineHeight : 0), MUTED, false);
     }
 
     private void drawGrid(GuiGraphicsExtractor g, Grid grid, Rect clip, IntFunction<ItemStack> stackAt,
@@ -348,14 +661,18 @@ public final class ItemPickerScreen extends Screen {
             }
             return true;
         }
-        Results position = results();
+        Viewport view = viewport();
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT
-                && position.maxScroll() > 0 && position.track().contains(event.x(), event.y())) {
-            dragOffset = event.y() >= position.thumb().y() && event.y() < position.thumb().bottom()
-                    ? (int) event.y() - position.thumb().y() : position.thumb().height() / 2;
-            dragThumb(position, event.y());
+                && view.maxScroll() > 0 && view.track().contains(event.x(), event.y())) {
+            dragOffset = event.y() >= view.thumb().y() && event.y() < view.thumb().bottom()
+                    ? (int) event.y() - view.thumb().y() : view.thumb().height() / 2;
+            dragThumb(view, event.y());
             return true;
         }
+        if (gallery()) {
+            return galleryClicked(event);
+        }
+        Results position = results();
         ItemStack stack = stackAt(position, event.x(), event.y());
         if (stack.isEmpty()) {
             return false;
@@ -386,10 +703,12 @@ public final class ItemPickerScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        Results position = results();
+        Viewport position = viewport();
         if (!categoryMenuOpen && layout.results().contains(mouseX, mouseY)
                 && scrollY != 0 && position.maxScroll() > 0) {
-            int step = minecraft.hasShiftDown() ? layout.results().height() : ItemPickerLayout.PITCH;
+            int row = position instanceof Gallery art
+                    ? Math.max(ItemPickerLayout.PITCH, art.tiles().pitch() / 2) : ItemPickerLayout.PITCH;
+            int step = minecraft.hasShiftDown() ? layout.results().height() : row;
             scroll = Math.clamp(scroll - (int) Math.signum(scrollY) * step, 0, position.maxScroll());
             return true;
         }
@@ -399,7 +718,7 @@ public final class ItemPickerScreen extends Screen {
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double deltaX, double deltaY) {
         if (dragOffset >= 0 && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-            dragThumb(results(), event.y());
+            dragThumb(viewport(), event.y());
             return true;
         }
         return super.mouseDragged(event, deltaX, deltaY);
@@ -414,7 +733,7 @@ public final class ItemPickerScreen extends Screen {
         return super.mouseReleased(event);
     }
 
-    private void dragThumb(Results position, double y) {
+    private void dragThumb(Viewport position, double y) {
         int travel = position.track().height() - position.thumb().height();
         if (travel > 0) {
             double fraction = (y - dragOffset - position.track().y()) / travel;
@@ -553,7 +872,7 @@ public final class ItemPickerScreen extends Screen {
 
         private void drawCategory(GuiGraphicsExtractor g, int color) {
             g.enableScissor(getX() + 3, getY() + 1, getRight() - 1, getBottom() - 1);
-            List<ItemStack> examples = icons.get(target);
+            List<ItemStack> examples = target == Category.GALLERY ? List.of(mapIcon) : icons.get(target);
             for (int i = 0; i < examples.size(); i++) {
                 g.pose().pushMatrix();
                 g.pose().translate(getX() + 4 + i * ICON_STEP, getY() + (getHeight() - ICON_SIZE) / 2);

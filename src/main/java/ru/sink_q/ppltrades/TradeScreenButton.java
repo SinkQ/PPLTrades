@@ -9,23 +9,27 @@ import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
 
 import static ru.sink_q.ppltrades.TradeScreenTheme.*;
 
-final class TradeScreenButton extends Button {
+public final class TradeScreenButton extends Button {
     private final Font font;
     private final ButtonStyle style;
-    boolean selected;
+    public boolean selected;
 
-    TradeScreenButton(Font font, Component label, ButtonStyle style, Runnable action) {
+    public TradeScreenButton(Font font, Component label, ButtonStyle style, Runnable action) {
         super(0, 0, 0, 0, label, ignored -> action.run(), DEFAULT_NARRATION);
         this.font = font;
         this.style = style;
     }
 
     void place(Rect bounds, boolean show) {
-        setX(bounds.x());
-        setY(bounds.y());
-        setWidth(bounds.width());
-        setHeight(bounds.height());
-        visible = show && bounds.width() > 0 && bounds.height() > 0;
+        place(bounds.x(), bounds.y(), bounds.width(), bounds.height(), show);
+    }
+
+    public void place(int x, int y, int width, int height, boolean show) {
+        setX(x);
+        setY(y);
+        setWidth(width);
+        setHeight(height);
+        visible = show && width > 0 && height > 0;
     }
 
     @Override
@@ -45,7 +49,7 @@ final class TradeScreenButton extends Button {
                 y + (getHeight() - font.lineHeight + 1) / 2, colors.text(), false);
     }
 
-    static String elide(Font font, Component label, int width) {
+    public static String elide(Font font, Component label, int width) {
         if (font.width(label) <= width) {
             return label.getString();
         }

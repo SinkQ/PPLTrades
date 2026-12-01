@@ -11,6 +11,11 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
     static final int CELL = 18;
     private static final int CELL_GAP = 2;
     static final int PITCH = CELL + CELL_GAP;
+    /** Сетка 3 × 3 и под ней «Галерея» на всю ширину. */
+    static final int CATEGORY_COUNT = 10;
+    static final int TILE_MIN = 74;
+    static final int TILE_GAP = 4;
+    private static final int TILE_IMAGE_MAX = 96;
     private static final int INSET = 8;
     private static final int GAP = 4;
     private static final int FIELD = CONTROL_HEIGHT;
@@ -27,7 +32,8 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         int bodyTop = panel.y() + header;
         int bodyHeight = Math.max(0, panel.bottom() - bodyTop - 1);
         int categoryHeight = Math.max(25, 2 * lineHeight + 5);
-        int gridHeight = 3 * categoryHeight + 2 * GAP;
+        int rows = categoryRows();
+        int gridHeight = rows * categoryHeight + (rows - 1) * GAP;
         int controlsHeight = 2 * INSET + 2 * FIELD + 2 * GAP + gridHeight;
         boolean stacked = w < 430 || bodyHeight < controlsHeight;
         boolean compact = stacked && bodyHeight < controlsHeight + 68;
@@ -44,7 +50,8 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
 
         int gridY = compact ? bodyTop + INSET : toggle.y();
         if (compact) {
-            categoryHeight = Math.min(categoryHeight, Math.max(3, (bodyHeight - 2 * INSET - 2 * GAP) / 3));
+            categoryHeight = Math.min(categoryHeight,
+                    Math.max(3, (bodyHeight - 2 * INSET - (rows - 1) * GAP) / rows));
         }
         int categoryWidth = (controlsWidth - 2 * GAP) / 3;
         List<Rect> categories = new ArrayList<>();
@@ -52,6 +59,9 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
             categories.add(new Rect(controlsX + (i % 3) * (categoryWidth + GAP),
                     gridY + (i / 3) * (categoryHeight + GAP), categoryWidth, categoryHeight));
         }
+        // Галерея — отдельной строкой: она показывает не предметы, а арты на картах.
+        categories.add(new Rect(controlsX, gridY + 3 * (categoryHeight + GAP),
+                3 * categoryWidth + 2 * GAP, categoryHeight));
 
         int left = stacked ? panel.x() + 1 : panel.x() + SIDEBAR + 1;
         int top = !stacked ? bodyTop : (compact ? toggle.bottom() : categories.getLast().bottom()) + INSET + 1;
@@ -60,6 +70,10 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
                 CONTROL_HEIGHT, CONTROL_HEIGHT);
         return new ItemPickerLayout(panel, close, search, clear, price, toggle, List.copyOf(categories),
                 results, stacked, compact, bodyTop);
+    }
+
+    private static int categoryRows() {
+        return (CATEGORY_COUNT + 2) / 3;
     }
 
     /**
@@ -88,26 +102,77 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         int headingY = historyY + historyHeight + INSET;
         int itemsY = headingY + headingHeight + GAP;
         int contentHeight = itemsY + resultsHeight + INSET;
-        int maxScroll = Math.max(0, contentHeight - results.height());
-        int scroll = Math.clamp(requestedScroll, 0, maxScroll);
+        Scroll scroll = scroll(contentHeight, requestedScroll);
         int x = results.x() + INSET;
-        int y = results.y() - scroll;
-        Rect clip = new Rect(results.x(), results.y(), Math.max(0, results.width() - SCROLLBAR), results.height());
-        Rect track = new Rect(results.right() - SCROLLBAR, results.y(), SCROLLBAR, results.height());
+        int y = results.y() - scroll.offset();
         Grid history = new Grid(x, y + historyY, historyColumns * PITCH - CELL_GAP, historyColumns, historySize);
         Grid items = new Grid(x, y + itemsY, contentWidth, columns, itemCount);
-        int thumbHeight = Math.min(track.height(), Math.max(12, track.height() * track.height() / contentHeight));
-        int thumbY = maxScroll == 0 ? track.y() : track.y() + (track.height() - thumbHeight) * scroll / maxScroll;
-        Rect thumb = new Rect(track.x() + 1, thumbY, 2, thumbHeight);
-        return new Results(clip, track, thumb, history, items, x, y + INSET, y + headingY, scroll, maxScroll);
+        return new Results(scroll.clip(), scroll.track(), scroll.thumb(), history, items, x, y + INSET,
+                y + headingY, scroll.offset(), scroll.max());
+    }
+
+    /**
+     * Раскладка «Галереи»: заголовок, плитки артов и подвал (состояние загрузки и кнопка).
+     *
+     * @param footerHeight высота подвала; 0 — подвала нет
+     */
+    Gallery positionGallery(int artCount, int fontHeight, int headingHeight, int footerHeight, int requestedScroll) {
+        int contentWidth = contentWidth();
+        int columns = Math.max(1, (contentWidth + TILE_GAP) / (TILE_MIN + TILE_GAP));
+        int baseWidth = (contentWidth - (columns - 1) * TILE_GAP) / columns;
+        int image = Math.max(16, Math.min(TILE_IMAGE_MAX, baseWidth - 8));
+        int tileHeight = 4 + image + 4 + 3 * (fontHeight + 1) + 2;
+        int headingY = INSET;
+        int tilesY = headingY + headingHeight + GAP;
+        int tilesHeight = artCount == 0 ? 0 : rows(artCount, columns) * (tileHeight + TILE_GAP) - TILE_GAP;
+        int footerY = tilesY + tilesHeight + (artCount > 0 && footerHeight > 0 ? INSET : 0);
+        int contentHeight = footerY + footerHeight + INSET;
+        Scroll scroll = scroll(contentHeight, requestedScroll);
+        int x = results.x() + INSET;
+        int y = results.y() - scroll.offset();
+        TileGrid tiles = new TileGrid(x, y + tilesY, contentWidth, columns, artCount, tileHeight, image);
+        Rect footer = new Rect(x, y + footerY, contentWidth, footerHeight);
+        return new Gallery(scroll.clip(), scroll.track(), scroll.thumb(), tiles, footer, x, y + headingY,
+                scroll.offset(), scroll.max());
+    }
+
+    private Scroll scroll(int contentHeight, int requested) {
+        int max = Math.max(0, contentHeight - results.height());
+        int offset = Math.clamp(requested, 0, max);
+        Rect clip = new Rect(results.x(), results.y(), Math.max(0, results.width() - SCROLLBAR), results.height());
+        Rect track = new Rect(results.right() - SCROLLBAR, results.y(), SCROLLBAR, results.height());
+        int thumbHeight = Math.min(track.height(),
+                Math.max(12, track.height() * track.height() / Math.max(1, contentHeight)));
+        int thumbY = max == 0 ? track.y() : track.y() + (track.height() - thumbHeight) * offset / max;
+        return new Scroll(clip, track, new Rect(track.x() + 1, thumbY, 2, thumbHeight), offset, max);
     }
 
     private static int rows(int count, int columns) {
         return (count + columns - 1) / columns;
     }
 
+    private record Scroll(Rect clip, Rect track, Rect thumb, int offset, int max) {
+    }
+
+    /** Общее у прокручиваемых областей: окно, полоса прокрутки и смещение. */
+    interface Viewport {
+        Rect clip();
+
+        Rect track();
+
+        Rect thumb();
+
+        int scroll();
+
+        int maxScroll();
+    }
+
     record Results(Rect clip, Rect track, Rect thumb, Grid history, Grid items, int textX, int historyTitleY,
-                   int categoryTitleY, int scroll, int maxScroll) {
+                   int categoryTitleY, int scroll, int maxScroll) implements Viewport {
+    }
+
+    record Gallery(Rect clip, Rect track, Rect thumb, TileGrid tiles, Rect footer, int textX, int headingY,
+                   int scroll, int maxScroll) implements Viewport {
     }
 
     record Grid(int x, int y, int width, int columns, int size) {
@@ -139,6 +204,43 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
 
         int endVisible(Rect clip) {
             return Math.min(size, rows(Math.max(0, clip.bottom() - y), PITCH) * columns);
+        }
+    }
+
+    /** Плитки артов: ширина делится поровну между колонками, картинка квадратная. */
+    record TileGrid(int x, int y, int width, int columns, int size, int tileHeight, int image) {
+        int pitch() {
+            return tileHeight + TILE_GAP;
+        }
+
+        Rect cell(int index) {
+            int col = index % columns;
+            int left = columnOffset(col);
+            return new Rect(x + left, y + index / columns * pitch(),
+                    columnOffset(col + 1) - left - TILE_GAP, tileHeight);
+        }
+
+        private int columnOffset(int column) {
+            return column * (width + TILE_GAP) / columns;
+        }
+
+        int hit(Rect clip, double mouseX, double mouseY) {
+            if (!clip.contains(mouseX, mouseY) || mouseX < x || mouseX >= x + width || mouseY < y) {
+                return -1;
+            }
+            int pixelX = (int) (mouseX - x);
+            int col = ((pixelX + 1) * columns - 1) / (width + TILE_GAP);
+            int row = (int) ((mouseY - y) / pitch());
+            int index = row * columns + col;
+            return index < size && cell(index).contains(mouseX, mouseY) ? index : -1;
+        }
+
+        int firstVisible(Rect clip) {
+            return Math.min(size, Math.max(0, Math.floorDiv(clip.y() - y, pitch())) * columns);
+        }
+
+        int endVisible(Rect clip) {
+            return Math.min(size, rows(Math.max(0, clip.bottom() - y), pitch()) * columns);
         }
     }
 

@@ -7,9 +7,9 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
@@ -18,7 +18,9 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.Ppltrades;
+import ru.sink_q.ppltrades.TradeScreenButton;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.shop.ShopLayout.Rect;
 
 import java.time.DayOfWeek;
 import java.time.Instant;
@@ -27,29 +29,32 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+
+import static ru.sink_q.ppltrades.TradeScreenTheme.*;
 
 /**
  * «Мои бочки»: статистика продаж, бочки с превью содержимого и конкурентами, история событий.
  * Данные приходят с сервиса цен ({@code /v1/shop}); бочка появляется после того, как владелец откроет её
  * с модом, а покупки замечаются, когда бочку открывает кто-то с PPLTrades.
+ * Оформление общее с меню поиска предметов и окном предмета ({@link ru.sink_q.ppltrades.TradeScreenTheme}).
  */
 public final class ShopScreen extends Screen {
-    private static final int C_TEXT = 0xFFE6E6E6;
-    private static final int C_MUTED = 0xFF8A8A8A;
-    private static final int C_ACCENT = 0xFF2DD4BF;
-    private static final int C_ACCENT_DIM = 0xA02DD4BF;
-    private static final int C_GOOD = 0xFF4ADE80;
-    private static final int C_BAD = 0xFFF87171;
-    private static final int C_WARN = 0xFFFBBF24;
-    private static final int C_PANEL = 0xC0101012;
-    private static final int C_BORDER = 0xFF2A2A2E;
-    private static final int C_CARD = 0x18FFFFFF;
-    private static final int C_HOVER = 0x302DD4BF;
-    private static final int C_SELECTED = 0x502DD4BF;
+    private static final int GOOD = 0xFF4ADE80;
+    private static final int BAD = ERROR;
+    private static final int WARN = 0xFFFBBF24;
+    private static final int BAR_DIM = 0xA02DD4BF;
+    private static final int CHART_HOVER = 0x302DD4BF;
+    private static final int STRIPE = 0x0CFFFFFF;
     private static final int CELL = 18;
-    private static final int ROW = 22;
+    /** Строка списка бочек вместе с зазором. */
+    private static final int ROW = 24;
+    private static final int HISTORY_ROW = 18;
+    /** Шаг колёсика — как в меню поиска предметов. */
+    private static final int WHEEL_STEP = 20;
     /** Создаётся с экраном: класс грузится при запуске мода, когда предметы ещё не готовы. */
     private final ItemStack icon = new ItemStack(Items.BARREL);
     private static final DateTimeFormatter DAY_FORMAT = DateTimeFormatter.ofPattern("dd.MM");
@@ -57,6 +62,9 @@ public final class ShopScreen extends Screen {
     private enum Tab { OVERVIEW, BARRELS, HISTORY }
 
     private enum Status { LOADING, READY, ERROR, UNAUTHORIZED }
+
+    /** Прокручиваемые области. */
+    private enum Area { OVERVIEW, LIST, DETAILS, HISTORY }
 
     private static KeyMapping key;
     private static boolean openRequested;
@@ -71,10 +79,19 @@ public final class ShopScreen extends Screen {
     private List<ShopData.Event> history;
     private boolean historyLoading;
     private boolean loadStarted;
-    private int left, panelWidth, contentTop, contentBottom;
-    private int listScroll, detailScroll, historyScroll;
-    private int detailHeight;
     private Component notice;
+
+    private ShopLayout layout;
+    private final Map<Tab, TradeScreenButton> tabButtons = new EnumMap<>(Tab.class);
+    private final Map<Area, Integer> scrolls = new EnumMap<>(Area.class);
+    /** Высота содержимого областей по последнему кадру. */
+    private final Map<Area, Integer> heights = new EnumMap<>(Area.class);
+    private TradeScreenButton refresh;
+    private TradeScreenButton highlight;
+    private TradeScreenButton untrack;
+    private Area dragging;
+    private int dragGrab;
+    private Runnable pending;
 
     public ShopScreen(Screen parent) {
         super(Component.translatable("ppltrades.shop.title"));
@@ -125,7 +142,6 @@ public final class ShopScreen extends Screen {
             } else {
                 status = code == 401 ? Status.UNAUTHORIZED : Status.ERROR;
             }
-            rebuildWidgets();
         });
         if (tab == Tab.HISTORY) {
             loadHistory();
@@ -154,42 +170,36 @@ public final class ShopScreen extends Screen {
 
     @Override
     protected void init() {
-        panelWidth = Math.min(width - 16, 500);
-        left = (width - panelWidth) / 2;
-        contentTop = 54;
-        contentBottom = height - 34;
-
-        int tabWidth = (panelWidth - 8) / 3;
-        Tab[] tabs = Tab.values();
-        for (int i = 0; i < tabs.length; i++) {
-            Tab t = tabs[i];
-            Button b = Button.builder(Component.translatable("ppltrades.shop.tab." + t.name().toLowerCase(Locale.ROOT)),
-                    btn -> switchTab(t)).bounds(left + i * (tabWidth + 4), 32, tabWidth, 16).build();
-            b.active = tab != t;
-            addRenderableWidget(b);
-        }
-
-        int by = height - 26;
-        List<Button> bottom = new ArrayList<>();
-        bottom.add(Button.builder(Component.translatable("ppltrades.shop.refresh"), b -> {
+        tabButtons.clear();
+        dragging = null;
+        Component closeLabel = Component.translatable(parent == null ? "ppltrades.config.close" : "gui.back");
+        TradeScreenButton close = addButton(closeLabel, ButtonStyle.CLOSE, this::onClose);
+        close.setTooltip(Tooltip.create(closeLabel));
+        refresh = addButton(Component.translatable("ppltrades.shop.refresh"), ButtonStyle.STANDARD, () -> {
             notice = null;
             load();
-        }).build());
-        ShopData.Barrel barrel = current();
-        if (tab == Tab.BARRELS && barrel != null) {
-            bottom.add(Button.builder(Component.translatable("ppltrades.shop.highlight"), b -> highlight(barrel))
-                    .tooltip(Tooltip.create(Component.translatable("ppltrades.shop.highlight.tooltip"))).build());
-            bottom.add(Button.builder(Component.translatable("ppltrades.shop.untrack"), b -> untrack(barrel))
-                    .tooltip(Tooltip.create(Component.translatable("ppltrades.shop.untrack.tooltip"))).build());
+        });
+        for (Tab t : Tab.values()) {
+            tabButtons.put(t, addButton(Component.translatable("ppltrades.shop.tab." + t.name().toLowerCase(Locale.ROOT)),
+                    ButtonStyle.NAV, () -> switchTab(t)));
         }
-        bottom.add(Button.builder(Component.translatable("gui.back"), b -> onClose()).build());
-        int gap = 6;
-        int bw = (panelWidth - gap * (bottom.size() - 1)) / bottom.size();
-        for (int i = 0; i < bottom.size(); i++) {
-            Button b = bottom.get(i);
-            b.setRectangle(bw, 20, left + i * (bw + gap), by);
-            addRenderableWidget(b);
-        }
+        highlight = addButton(Component.translatable("ppltrades.shop.highlight"), ButtonStyle.PRIMARY, () -> {
+            ShopData.Barrel barrel = current();
+            if (barrel != null) {
+                highlight(barrel);
+            }
+        });
+        highlight.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.highlight.tooltip")));
+        untrack = addButton(Component.translatable("ppltrades.shop.untrack"), ButtonStyle.DANGER, () -> {
+            ShopData.Barrel barrel = current();
+            if (barrel != null) {
+                untrack(barrel);
+            }
+        });
+        untrack.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.untrack.tooltip")));
+        relayout();
+        close.place(layout.close().x(), layout.close().y(), layout.close().width(), layout.close().height(), true);
+        setInitialFocus(tabButtons.get(tab));
 
         if (!loadStarted) {
             loadStarted = true;
@@ -197,13 +207,52 @@ public final class ShopScreen extends Screen {
         }
     }
 
+    private TradeScreenButton addButton(Component label, ButtonStyle style, Runnable action) {
+        // Действие выполняется после обработки клика, чтобы не менять экран посреди обхода кнопок.
+        return addRenderableWidget(new TradeScreenButton(font, label, style, () -> pending = action));
+    }
+
+    private boolean barrelActions() {
+        return tab == Tab.BARRELS && status == Status.READY && current() != null;
+    }
+
+    /** Пересчитать разметку: ряд действий снизу нужен не всегда. */
+    private void relayout() {
+        boolean footer = barrelActions() || notice != null;
+        layout = ShopLayout.fit(width, height, font.width(refresh.getMessage()) + 16, footer);
+        Rect r = layout.refresh();
+        refresh.place(r.x(), r.y(), r.width(), r.height(), true);
+        for (Tab t : Tab.values()) {
+            Rect bounds = layout.tabs().get(t.ordinal());
+            TradeScreenButton button = tabButtons.get(t);
+            button.place(bounds.x(), bounds.y(), bounds.width(), bounds.height(), true);
+            button.selected = t == tab;
+        }
+        boolean actions = barrelActions();
+        List<Rect> buttons = layout.footerButtons(font.width(highlight.getMessage()) + 16,
+                font.width(untrack.getMessage()) + 16);
+        place(highlight, buttons.get(0), actions);
+        place(untrack, buttons.get(1), actions);
+    }
+
+    private static void place(TradeScreenButton button, Rect bounds, boolean show) {
+        button.place(bounds.x(), bounds.y(), bounds.width(), bounds.height(), show);
+    }
+
     private void switchTab(Tab t) {
         tab = t;
-        historyScroll = 0;
+        scrolls.put(Area.HISTORY, 0);
         if (t == Tab.HISTORY && history == null && !historyLoading) {
             loadHistory();
         }
-        rebuildWidgets();
+        relayout();
+    }
+
+    private void select(int index) {
+        if (index != selected) {
+            selected = index;
+            scrolls.put(Area.DETAILS, 0);
+        }
     }
 
     private void highlight(ShopData.Barrel b) {
@@ -237,37 +286,79 @@ public final class ShopScreen extends Screen {
         });
     }
 
+    // --- прокрутка --------------------------------------------------------------------------------
+
+    private Rect areaBounds(Area area) {
+        return switch (area) {
+            case OVERVIEW, HISTORY -> layout.content();
+            case LIST -> layout.barrels().get(0);
+            case DETAILS -> layout.barrels().get(1);
+        };
+    }
+
+    private List<Area> activeAreas() {
+        if (status != Status.READY || data == null) {
+            return List.of();
+        }
+        return switch (tab) {
+            case OVERVIEW -> data.barrels().isEmpty() ? List.of() : List.of(Area.OVERVIEW);
+            case BARRELS -> data.barrels().isEmpty() ? List.of() : List.of(Area.LIST, Area.DETAILS);
+            case HISTORY -> history == null || history.isEmpty() ? List.of() : List.of(Area.HISTORY);
+        };
+    }
+
+    private int scroll(Area area) {
+        int max = ShopLayout.maxScroll(heights.getOrDefault(area, 0), areaBounds(area).height());
+        int value = Math.clamp(scrolls.getOrDefault(area, 0), 0, max);
+        scrolls.put(area, value);
+        return value;
+    }
+
+    private void drawScrollbar(GuiGraphicsExtractor g, Area area, int mouseX, int mouseY) {
+        Rect bounds = areaBounds(area);
+        int content = heights.getOrDefault(area, 0);
+        if (ShopLayout.maxScroll(content, bounds.height()) == 0) {
+            return;
+        }
+        Rect track = ShopLayout.track(bounds);
+        Rect thumb = ShopLayout.thumb(track, content, scroll(area));
+        scrollbar(g, thumb.x(), track.y(), track.bottom(), thumb.y(), thumb.height(),
+                dragging == area || track.contains(mouseX, mouseY));
+    }
+
     // --- отрисовка --------------------------------------------------------------------------------
 
     @Override
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-        super.extractBackground(g, mouseX, mouseY, partialTick);
-        g.fill(left - 6, 6, left + panelWidth + 6, height - 32, C_PANEL);
-        g.outline(left - 6, 6, panelWidth + 12, height - 38, C_BORDER);
+        if (minecraft.level == null) {
+            super.extractBackground(g, mouseX, mouseY, partialTick);
+        }
+        Rect bounds = layout.panel();
+        panel(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), layout.bodyTop());
     }
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+        relayout();
         super.extractRenderState(g, mouseX, mouseY, partialTick);
-        g.item(icon, left, 10);
-        g.text(font, title, left + 22, 10, C_TEXT, true);
-        g.text(font, subtitle(), left + 22, 20, C_MUTED, false);
-        if (notice != null) {
-            g.text(font, notice, left + panelWidth - font.width(notice), 10, C_WARN, false);
-        }
+        drawHeader(g);
+        drawFooter(g);
 
+        Rect content = layout.content();
+        if (content.height() <= 0) {
+            return;
+        }
         if (status != Status.READY || data == null) {
             String keyText = switch (status) {
                 case LOADING -> "ppltrades.shop.loading";
                 case UNAUTHORIZED -> "ppltrades.shop.unauthorized";
                 default -> "ppltrades.shop.error";
             };
-            drawWrapped(g, Component.translatable(keyText), left + 20, contentTop + 30, panelWidth - 40, C_MUTED);
+            drawMessage(g, Component.translatable(keyText), status == Status.LOADING ? MUTED : ERROR);
             return;
         }
         if (data.barrels().isEmpty() && tab != Tab.HISTORY) {
-            drawWrapped(g, Component.translatable("ppltrades.shop.empty"), left + 20, contentTop + 20,
-                    panelWidth - 40, C_MUTED);
+            drawMessage(g, Component.translatable("ppltrades.shop.empty"), MUTED);
             return;
         }
         switch (tab) {
@@ -275,6 +366,49 @@ public final class ShopScreen extends Screen {
             case BARRELS -> renderBarrels(g, mouseX, mouseY);
             case HISTORY -> renderHistory(g, mouseX, mouseY);
         }
+    }
+
+    private void drawHeader(GuiGraphicsExtractor g) {
+        Rect title = layout.title();
+        if (title.width() <= 0) {
+            return;
+        }
+        boolean withIcon = title.width() >= 60;
+        int textX = withIcon ? title.x() + 20 : title.x();
+        int textWidth = title.right() - textX;
+        if (withIcon) {
+            g.item(icon, title.x(), title.y() + (title.height() - 16) / 2);
+        }
+        boolean twoLines = layout.bodyTop() - layout.panel().y() >= HEADER_HEIGHT;
+        if (twoLines) {
+            g.text(font, TradeScreenButton.elide(font, this.title, textWidth), textX, title.y(), TEXT, false);
+            g.text(font, TradeScreenButton.elide(font, subtitle(), textWidth), textX, title.y() + font.lineHeight + 2,
+                    MUTED, false);
+        } else {
+            g.text(font, TradeScreenButton.elide(font, this.title, textWidth), textX,
+                    title.y() + (title.height() - font.lineHeight) / 2, TEXT, false);
+        }
+    }
+
+    private void drawFooter(GuiGraphicsExtractor g) {
+        Rect footer = layout.footer();
+        if (notice == null || footer.height() == 0) {
+            return;
+        }
+        int right = highlight.visible ? highlight.getX() - 8 : footer.right();
+        g.text(font, TradeScreenButton.elide(font, notice, right - footer.x()), footer.x(),
+                footer.y() + (footer.height() - font.lineHeight + 1) / 2, WARN, false);
+    }
+
+    private void drawMessage(GuiGraphicsExtractor g, Component text, int color) {
+        Rect content = layout.content();
+        int y = content.y() + 4;
+        g.enableScissor(content.x(), content.y(), content.right(), content.bottom());
+        for (var line : font.split(text, Math.max(1, content.width() - 8))) {
+            g.text(font, line, content.x() + 4, y, color, false);
+            y += font.lineHeight + 1;
+        }
+        g.disableScissor();
     }
 
     private Component subtitle() {
@@ -289,108 +423,113 @@ public final class ShopScreen extends Screen {
         return text;
     }
 
+    /** Мышь вне окна прокрутки не должна подсвечивать то, что скрыто за его краем. */
+    private static boolean inside(Rect clip, int mx, int my) {
+        return clip.contains(mx, my);
+    }
+
     // --- вкладка «Обзор» --------------------------------------------------------------------------
 
-    private void renderOverview(GuiGraphicsExtractor g, int mx, int my) {
+    private void renderOverview(GuiGraphicsExtractor g, int mouseX, int mouseY) {
         ShopStats.Summary s = summary;
+        Rect area = layout.content();
+        Rect clip = ShopLayout.clip(area);
+        int width = clip.width();
+        int left = clip.x();
+        boolean hoverable = inside(clip, mouseX, mouseY);
+        int mx = hoverable ? mouseX : Integer.MIN_VALUE;
+        int my = hoverable ? mouseY : Integer.MIN_VALUE;
         long soldOut = data.barrels().stream().filter(ShopData.Barrel::soldOut).count();
         long undercut = data.barrels().stream().filter(b -> b.competition().cheaper() > 0 && !b.soldOut()).count();
 
-        int cols = panelWidth >= 360 ? 4 : 2;
-        int gap = 4;
-        int cardW = (panelWidth - gap * (cols - 1)) / cols;
-        int cardH = 31;
+        int cols = width >= 360 ? 4 : 2;
+        int gap = ShopLayout.GAP;
+        int cardW = (width - gap * (cols - 1)) / cols;
+        int cardH = 3 * font.lineHeight + 10;
         Double wow = s.weekOverWeek();
         Card[] cards = {
                 new Card(tr("card.today"), ShopText.money(s.today().revenue(), false),
-                        tr("card.today.sub", s.today().sales(), s.today().quantity()), C_MUTED),
+                        tr("card.today.sub", s.today().sales(), s.today().quantity()), MUTED),
                 new Card(tr("card.week"), ShopText.money(s.week().revenue(), false),
                         wow == null ? tr("card.week.no_compare") : tr("card.week.compare", signed(wow)),
-                        wow == null ? C_MUTED : wow >= 0 ? C_GOOD : C_BAD),
+                        wow == null ? MUTED : wow >= 0 ? GOOD : BAD),
                 new Card(tr("card.month"), ShopText.money(s.month().revenue(), false),
-                        tr("card.month.sub", s.month().quantity(), s.month().sales()), C_MUTED),
+                        tr("card.month.sub", s.month().quantity(), s.month().sales()), MUTED),
                 new Card(tr("card.pace"), tr("card.pace.value", fmt(s.salesPerDay())),
-                        tr("card.pace.sub", fmt(s.salesPerHour()), fmt(s.itemsPerDay())), C_MUTED),
+                        tr("card.pace.sub", fmt(s.salesPerHour()), fmt(s.itemsPerDay())), MUTED),
                 new Card(tr("card.buyers"), Component.literal(Integer.toString(s.buyers())),
-                        tr("card.buyers.sub", s.returningBuyers(), s.anonymousSales()), C_MUTED),
+                        tr("card.buyers.sub", s.returningBuyers(), s.anonymousSales()), MUTED),
                 new Card(tr("card.average"), ShopText.money(s.averageRevenue(), false),
-                        tr("card.average.sub", fmt(s.averageQuantity())), C_MUTED),
+                        tr("card.average.sub", fmt(s.averageQuantity())), MUTED),
                 new Card(tr("card.barrels"), tr("card.barrels.value", data.barrels().size() - soldOut, data.barrels().size()),
                         soldOut > 0 ? tr("card.barrels.sold_out", soldOut) : tr("card.barrels.ok"),
-                        soldOut > 0 ? C_BAD : C_GOOD),
+                        soldOut > 0 ? BAD : GOOD),
                 new Card(tr("card.competition"),
                         undercut > 0 ? tr("card.competition.undercut", undercut) : tr("card.competition.best"),
-                        tr("card.streak", s.streakDays(), s.activeDays()), undercut > 0 ? C_BAD : C_MUTED),
+                        tr("card.streak", s.streakDays(), s.activeDays()), undercut > 0 ? BAD : MUTED),
         };
-        int y = contentTop;
+        int cardsHeight = ((cards.length + cols - 1) / cols) * (cardH + gap) - gap;
+        int line = font.lineHeight + 2;
+        int histH = 30;
+        int insightLines = 3;
+        // Графики растягиваются на свободное место, но не меньше 40 пикселей: дальше включается прокрутка.
+        int fixed = cardsHeight + ShopLayout.INSET + line + 6 + line + histH + 6 + insightLines * line;
+        int chartH = Math.clamp(area.height() - fixed, 40, 90);
+
+        int start = clip.y() - scroll(Area.OVERVIEW);
+        int y = start;
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
         for (int i = 0; i < cards.length; i++) {
             int cx = left + (i % cols) * (cardW + gap);
             int cy = y + (i / cols) * (cardH + gap);
-            if (cy + cardH > contentBottom) {
-                break;
-            }
             Card c = cards[i];
-            g.fill(cx, cy, cx + cardW, cy + cardH, C_CARD);
-            g.text(font, clip(c.label(), cardW - 6), cx + 3, cy + 3, C_MUTED, false);
-            g.text(font, clip(c.value(), cardW - 6), cx + 3, cy + 12, C_TEXT, true);
-            g.text(font, clip(c.sub(), cardW - 6), cx + 3, cy + 22, c.subColor(), false);
+            surface(g, cx, cy, cardW, cardH, SURFACE, ROW_BORDER);
+            g.text(font, clip(c.label(), cardW - 10), cx + 5, cy + 4, MUTED, false);
+            g.text(font, clip(c.value(), cardW - 10), cx + 5, cy + 5 + font.lineHeight, TEXT, false);
+            g.text(font, clip(c.sub(), cardW - 10), cx + 5, cy + 6 + 2 * font.lineHeight, c.subColor(), false);
         }
-        y += ((cards.length + cols - 1) / cols) * (cardH + gap) + 2;
+        y += cardsHeight + ShopLayout.INSET;
 
-        int remaining = contentBottom - y;
-        int insights = remaining >= 175 ? 3 : remaining >= 150 ? 1 : 0;
-        int chartH, histH;
-        if (remaining >= 120) {
-            histH = 30;
-            chartH = Math.min(70, remaining - insights * 11 - histH - 30);
-        } else {
-            histH = 0;
-            chartH = remaining - 14;
-        }
-        if (chartH < 16) {
-            return;
-        }
+        List<Component[]> tooltip = new ArrayList<>(1);
         // Выручка по дням
-        g.text(font, tr("chart.daily"), left, y, C_TEXT, false);
+        g.text(font, clip(tr("chart.daily"), width / 2), left, y, TEXT, false);
         Component peak = ShopText.money(maxRevenue(s.daily()), false);
-        g.text(font, peak, left + panelWidth - font.width(peak), y, C_MUTED, false);
-        y += 11;
-        int dailyHover = bars(g, left, y, panelWidth, chartH, s.daily(), true, s.daily().length - 1, mx, my);
+        g.text(font, peak, left + width - font.width(peak), y, MUTED, false);
+        y += line;
+        int dailyHover = bars(g, left, y, width, chartH, s.daily(), true, s.daily().length - 1, mx, my);
         if (dailyHover >= 0) {
             ShopStats.Bucket b = s.daily()[dailyHover];
             LocalDate date = s.days().get(dailyHover);
-            tooltip(g, mx, my, Component.literal(DAY_FORMAT.format(date) + ", "
-                            + date.getDayOfWeek().getDisplayName(TextStyle.FULL, locale())),
+            tooltip.add(new Component[]{Component.literal(DAY_FORMAT.format(date) + ", "
+                    + date.getDayOfWeek().getDisplayName(TextStyle.FULL, locale())),
                     tr("tooltip.revenue", ShopText.money(b.revenue(), false)),
-                    tr("tooltip.sales", b.sales(), b.quantity()));
+                    tr("tooltip.sales", b.sales(), b.quantity())});
         }
         y += chartH + 6;
 
-        if (histH > 0) {
-            int half = (panelWidth - 10) / 2;
-            g.text(font, tr("chart.hourly", hourRange(s.bestHour())), left, y, C_TEXT, false);
-            g.text(font, tr("chart.weekday", s.bestWeekday() == null ? Component.literal("—")
-                    : Component.literal(s.bestWeekday().getDisplayName(TextStyle.FULL, locale()))),
-                    left + half + 10, y, C_TEXT, false);
-            y += 11;
-            int hourNow = Instant.now().atZone(ZoneId.systemDefault()).getHour();
-            int hourHover = bars(g, left, y, half, histH, s.hourly(), false, hourNow, mx, my);
-            if (hourHover >= 0) {
-                ShopStats.Bucket b = s.hourly()[hourHover];
-                tooltip(g, mx, my, Component.literal(hourRange(hourHover)),
-                        tr("tooltip.sales", b.sales(), b.quantity()),
-                        tr("tooltip.revenue", ShopText.money(b.revenue(), false)));
-            }
-            int today = LocalDate.now().getDayOfWeek().getValue() - 1;
-            int dayHover = bars(g, left + half + 10, y, half, histH, s.weekday(), false, today, mx, my);
-            if (dayHover >= 0) {
-                ShopStats.Bucket b = s.weekday()[dayHover];
-                tooltip(g, mx, my, Component.literal(DayOfWeek.of(dayHover + 1).getDisplayName(TextStyle.FULL, locale())),
-                        tr("tooltip.sales", b.sales(), b.quantity()),
-                        tr("tooltip.revenue", ShopText.money(b.revenue(), false)));
-            }
-            y += histH + 6;
+        int half = (width - 10) / 2;
+        g.text(font, clip(tr("chart.hourly", hourRange(s.bestHour())), half), left, y, TEXT, false);
+        g.text(font, clip(tr("chart.weekday", s.bestWeekday() == null ? Component.literal("—")
+                        : Component.literal(s.bestWeekday().getDisplayName(TextStyle.FULL, locale()))), half),
+                left + half + 10, y, TEXT, false);
+        y += line;
+        int hourNow = Instant.now().atZone(ZoneId.systemDefault()).getHour();
+        int hourHover = bars(g, left, y, half, histH, s.hourly(), false, hourNow, mx, my);
+        if (hourHover >= 0) {
+            ShopStats.Bucket b = s.hourly()[hourHover];
+            tooltip.add(new Component[]{Component.literal(hourRange(hourHover)),
+                    tr("tooltip.sales", b.sales(), b.quantity()),
+                    tr("tooltip.revenue", ShopText.money(b.revenue(), false))});
         }
+        int today = LocalDate.now().getDayOfWeek().getValue() - 1;
+        int dayHover = bars(g, left + half + 10, y, half, histH, s.weekday(), false, today, mx, my);
+        if (dayHover >= 0) {
+            ShopStats.Bucket b = s.weekday()[dayHover];
+            tooltip.add(new Component[]{Component.literal(DayOfWeek.of(dayHover + 1).getDisplayName(TextStyle.FULL, locale())),
+                    tr("tooltip.sales", b.sales(), b.quantity()),
+                    tr("tooltip.revenue", ShopText.money(b.revenue(), false))});
+        }
+        y += histH + 6;
 
         List<Component> lines = new ArrayList<>();
         if (s.bestBarrel() >= 0 && s.bestBarrel() < data.barrels().size()) {
@@ -407,8 +546,15 @@ public final class ShopScreen extends Screen {
             lines.add(tr("insight.sell_out", ShopText.itemName(urgent.item(), urgent.variant()),
                     duration(ShopStats.hoursUntilSoldOut(data, index, now()))));
         }
-        for (int i = 0; i < Math.min(insights, lines.size()); i++) {
-            g.text(font, clip(lines.get(i), panelWidth), left, y + i * 11, C_MUTED, false);
+        for (int i = 0; i < Math.min(insightLines, lines.size()); i++) {
+            g.text(font, clip(lines.get(i), width), left, y, MUTED, false);
+            y += line;
+        }
+        g.disableScissor();
+        heights.put(Area.OVERVIEW, y - start);
+        drawScrollbar(g, Area.OVERVIEW, mouseX, mouseY);
+        if (!tooltip.isEmpty()) {
+            g.setComponentTooltipForNextFrame(font, List.of(tooltip.getFirst()), mx, my);
         }
     }
 
@@ -418,27 +564,29 @@ public final class ShopScreen extends Screen {
     /** Барный график; возвращает индекс столбика под курсором или -1. */
     private int bars(GuiGraphicsExtractor g, int x, int y, int w, int h, ShopStats.Bucket[] buckets,
                      boolean revenue, int highlight, int mx, int my) {
-        g.fill(x, y, x + w, y + h, C_CARD);
+        surface(g, x, y, w, h, SURFACE, ROW_BORDER);
         double max = 0;
         for (ShopStats.Bucket b : buckets) {
             max = Math.max(max, revenue ? b.revenue() : b.quantity());
         }
         int n = buckets.length;
+        int innerX = x + 2;
+        int innerW = Math.max(n, w - 4);
         int hovered = -1;
         for (int i = 0; i < n; i++) {
-            int x0 = x + i * w / n;
-            int x1 = x + (i + 1) * w / n - 1;
+            int x0 = innerX + i * innerW / n;
+            int x1 = innerX + (i + 1) * innerW / n - 1;
             double v = revenue ? buckets[i].revenue() : buckets[i].quantity();
-            int bh = max > 0 ? (int) Math.round(v / max * (h - 2)) : 0;
+            int bh = max > 0 ? (int) Math.round(v / max * (h - 4)) : 0;
             if (v > 0) {
                 bh = Math.max(bh, 1);
             }
             boolean over = mx >= x0 && mx <= x1 && my >= y && my < y + h;
             if (over) {
                 hovered = i;
-                g.fill(x0, y, x1, y + h, C_HOVER);
+                g.fill(x0, y + 1, Math.max(x0 + 1, x1), y + h - 1, CHART_HOVER);
             }
-            g.fill(x0, y + h - bh, Math.max(x0 + 1, x1), y + h, i == highlight || over ? C_ACCENT : C_ACCENT_DIM);
+            g.fill(x0, y + h - 2 - bh, Math.max(x0 + 1, x1), y + h - 2, i == highlight || over ? ACCENT : BAR_DIM);
         }
         return hovered;
     }
@@ -466,50 +614,62 @@ public final class ShopScreen extends Screen {
 
     // --- вкладка «Бочки» --------------------------------------------------------------------------
 
-    private int listWidth() {
-        return Math.min(190, panelWidth * 2 / 5);
-    }
-
     private void renderBarrels(GuiGraphicsExtractor g, int mx, int my) {
-        int lw = listWidth();
-        int rows = (contentBottom - contentTop) / ROW;
-        listScroll = Math.clamp(listScroll, 0, Math.max(0, data.barrels().size() - rows));
-        g.enableScissor(left, contentTop, left + lw, contentBottom);
-        for (int i = listScroll; i < data.barrels().size() && i < listScroll + rows + 1; i++) {
+        Rect list = ShopLayout.clip(areaBounds(Area.LIST));
+        heights.put(Area.LIST, data.barrels().size() * ROW - (ROW - 22));
+        int offset = scroll(Area.LIST);
+        int lw = list.width();
+        int left = list.x();
+        int hoverRow = listRowAt(mx, my);
+        g.enableScissor(list.x(), list.y(), list.right(), list.bottom());
+        int first = Math.max(0, offset / ROW);
+        for (int i = first; i < data.barrels().size(); i++) {
+            int y = list.y() - offset + i * ROW;
+            if (y >= list.bottom()) {
+                break;
+            }
             ShopData.Barrel b = data.barrels().get(i);
-            int y = contentTop + (i - listScroll) * ROW;
-            boolean over = mx >= left && mx < left + lw && my >= y && my < y + ROW;
-            g.fill(left, y, left + lw, y + ROW - 2, i == selected ? C_SELECTED : over ? C_HOVER : C_CARD);
-            g.item(ShopText.stack(b.item()), left + 2, y + 2);
-            int textW = lw - 24;
+            boolean isSelected = i == selected;
+            boolean over = i == hoverRow;
+            surface(g, left, y, lw, 22, isSelected || over ? highlightFill(isSelected, over) : SURFACE,
+                    isSelected ? ACCENT : over ? BORDER_HOVER : ROW_BORDER);
+            g.item(ShopText.stack(b.item()), left + 3, y + 3);
+            int textW = lw - 26;
             Component revenue = ShopText.money(b.sales().week().revenue(), false);
-            g.text(font, clip(ShopText.itemName(b.item(), b.variant()), textW), left + 21, y + 2, C_TEXT, false);
+            g.text(font, clip(ShopText.itemName(b.item(), b.variant()), textW - 6), left + 22, y + 3, TEXT, false);
             Component stock = b.soldOut() ? tr("sold_out") : tr("in_stock", b.count());
-            g.text(font, stock, left + 21, y + 11, b.soldOut() ? C_BAD : C_MUTED, false);
-            int rx = left + lw - font.width(revenue) - 3;
-            if (rx > left + 21 + font.width(stock) + 4) {
-                g.text(font, revenue, rx, y + 11, C_ACCENT, false);
+            g.text(font, stock, left + 22, y + 12, b.soldOut() ? BAD : MUTED, false);
+            int rx = left + lw - font.width(revenue) - 5;
+            if (rx > left + 22 + font.width(stock) + 4) {
+                g.text(font, revenue, rx, y + 12, ACCENT_TEXT, false);
             }
             if (b.competition().cheaper() > 0 && !b.soldOut()) {
-                g.fill(left + lw - 4, y + 2, left + lw - 2, y + 8, C_BAD);
+                g.fill(left + lw - 5, y + 3, left + lw - 3, y + 9, BAD);
             }
         }
         g.disableScissor();
+        drawScrollbar(g, Area.LIST, mx, my);
 
-        int dx = left + lw + 8;
-        int dw = panelWidth - lw - 8;
-        g.enableScissor(dx, contentTop, dx + dw, contentBottom);
-        int start = contentTop - detailScroll;
-        int end = renderDetails(g, dx, start, dw, mx, my);
+        Rect details = ShopLayout.clip(areaBounds(Area.DETAILS));
+        g.enableScissor(details.x(), details.y(), details.right(), details.bottom());
+        int start = details.y() - scroll(Area.DETAILS);
+        boolean hoverable = inside(details, mx, my);
+        int end = renderDetails(g, details.x(), start, details.width(),
+                hoverable ? mx : Integer.MIN_VALUE, hoverable ? my : Integer.MIN_VALUE);
         g.disableScissor();
-        detailHeight = end - start;
-        int view = contentBottom - contentTop;
-        if (detailHeight > view) {
-            int thumb = Math.max(12, view * view / detailHeight);
-            int ty = contentTop + (view - thumb) * detailScroll / (detailHeight - view);
-            g.fill(dx + dw + 2, contentTop, dx + dw + 4, contentBottom, 0x30FFFFFF);
-            g.fill(dx + dw + 2, ty, dx + dw + 4, ty + thumb, 0xA0FFFFFF);
+        heights.put(Area.DETAILS, end - start);
+        drawScrollbar(g, Area.DETAILS, mx, my);
+    }
+
+    /** Индекс строки списка бочек под курсором (без зазоров) или -1. */
+    private int listRowAt(double mx, double my) {
+        Rect list = ShopLayout.clip(areaBounds(Area.LIST));
+        if (data == null || !list.contains(mx, my)) {
+            return -1;
         }
+        int local = (int) (my - list.y()) + scroll(Area.LIST);
+        int index = local / ROW;
+        return index < data.barrels().size() && local % ROW < 22 ? index : -1;
     }
 
     /** Подробности бочки; возвращает нижнюю границу содержимого. */
@@ -519,26 +679,27 @@ public final class ShopScreen extends Screen {
             return y;
         }
         long now = now();
+        int line = font.lineHeight + 2;
         g.item(ShopText.stack(b.item()), x, y);
-        g.text(font, clip(ShopText.itemName(b.item(), b.variant()), w - 20), x + 20, y, C_TEXT, true);
-        g.text(font, Component.empty().append(ShopText.coords(b.x(), b.y(), b.z())).append(" · ")
-                .append(tr("updated", ShopText.ago(b.lastSeen()))), x + 20, y + 9, C_MUTED, false);
-        y += 22;
+        g.text(font, clip(ShopText.itemName(b.item(), b.variant()), w - 20), x + 20, y, TEXT, false);
+        g.text(font, clip(Component.empty().append(ShopText.coords(b.x(), b.y(), b.z())).append(" · ")
+                .append(tr("updated", ShopText.ago(b.lastSeen()))), w - 20), x + 20, y + font.lineHeight + 1, MUTED, false);
+        y += 24;
 
         if (b.soldOut()) {
-            g.text(font, tr("detail.sold_out"), x, y, C_BAD, false);
+            g.text(font, clip(tr("detail.sold_out"), w), x, y, BAD, false);
         } else {
             int stacks = b.maxStack() > 0 ? b.count() / b.maxStack() : 0;
-            g.text(font, stacks > 0 ? tr("detail.stock_stacks", b.count(), stacks) : tr("detail.stock", b.count()),
-                    x, y, C_TEXT, false);
+            g.text(font, clip(stacks > 0 ? tr("detail.stock_stacks", b.count(), stacks) : tr("detail.stock", b.count()), w),
+                    x, y, TEXT, false);
         }
-        y += 11;
+        y += line;
         MutableComponent priceLine = tr("detail.price", ShopText.price(b.price()));
         if (b.payment() != null) {
             priceLine.append(" · ").append(tr("detail.payment", ShopText.money(b.payment(), false)));
         }
-        g.text(font, clip(priceLine, w), x, y, C_MUTED, false);
-        y += 14;
+        g.text(font, clip(priceLine, w), x, y, MUTED, false);
+        y += line + 4;
 
         // Превью содержимого: 3 ряда по 9 ячеек, как в самой бочке.
         if (b.slots() != null) {
@@ -546,7 +707,7 @@ public final class ShopScreen extends Screen {
             for (int i = 0; i < 27; i++) {
                 int cx = x + (i % 9) * CELL;
                 int cy = y + (i / 9) * CELL;
-                g.fill(cx, cy, cx + CELL - 1, cy + CELL - 1, C_CARD);
+                g.fill(cx, cy, cx + CELL - 1, cy + CELL - 1, SURFACE);
             }
             for (ShopData.Slot slot : b.slots()) {
                 if (slot.slot() >= 27) {
@@ -557,22 +718,21 @@ public final class ShopScreen extends Screen {
                 ItemStack stack = ShopText.stack(slot.item(), slot.count());
                 g.item(stack, cx + 1, cy + 1);
                 g.itemDecorations(font, stack, cx + 1, cy + 1);
-                if (mx >= cx && mx < cx + CELL && my >= cy && my < cy + CELL && my >= contentTop && my < contentBottom) {
+                if (mx >= cx && mx < cx + CELL && my >= cy && my < cy + CELL) {
                     hovered = stack;
                 }
             }
             if (!hovered.isEmpty()) {
                 g.setTooltipForNextFrame(font, hovered, mx, my);
             }
-            y += 3 * CELL + 6;
+            y += 3 * CELL + 8;
         } else {
-            g.text(font, tr("detail.no_preview"), x, y, C_MUTED, false);
-            y += 14;
+            g.text(font, clip(tr("detail.no_preview"), w), x, y, MUTED, false);
+            y += line + 4;
         }
 
         // Продажи
-        g.text(font, tr("detail.sales"), x, y, C_TEXT, false);
-        y += 11;
+        y = sectionTitle(g, x, y, w, tr("detail.sales"));
         y = windowLine(g, x, y, w, "window.day", b.sales().day());
         y = windowLine(g, x, y, w, "window.week", b.sales().week());
         y = windowLine(g, x, y, w, "window.month", b.sales().month());
@@ -583,119 +743,129 @@ public final class ShopScreen extends Screen {
         if (hours != null) {
             pace.append(" · ").append(tr("detail.forecast", duration(hours)));
         }
-        g.text(font, clip(pace, w), x, y, C_MUTED, false);
-        y += 15;
+        g.text(font, clip(pace, w), x, y, MUTED, false);
+        y += line + 6;
 
         // Конкуренция
         ShopData.Competition c = b.competition();
-        g.text(font, tr("detail.competition"), x, y, C_TEXT, false);
-        y += 11;
+        y = sectionTitle(g, x, y, w, tr("detail.competition"));
         if (c.offers() == 0) {
-            g.text(font, clip(tr("detail.no_competitors"), w), x, y, C_GOOD, false);
-            y += 11;
+            g.text(font, clip(tr("detail.no_competitors"), w), x, y, GOOD, false);
+            y += line;
         } else {
             MutableComponent rank = c.rank() != null ? tr("detail.rank", c.rank(), c.offers() + 1)
                     : tr("detail.offers", c.offers());
             if (c.median() != null) {
                 rank.append(" · ").append(tr("detail.median", ShopText.price(c.median())));
             }
-            g.text(font, clip(rank, w), x, y, C_MUTED, false);
-            y += 11;
+            g.text(font, clip(rank, w), x, y, MUTED, false);
+            y += line;
             if (c.cheaper() > 0 && c.cheapest() != null) {
                 ShopData.Cheapest best = c.cheapest();
                 g.text(font, clip(tr("detail.cheaper", c.cheaper(), ShopText.price(best.price()),
-                        ShopText.coords(best.x(), best.y(), best.z())), w), x, y, C_BAD, false);
-                y += 11;
+                        ShopText.coords(best.x(), best.y(), best.z())), w), x, y, BAD, false);
+                y += line;
                 if (b.price() != null && best.price() > 0) {
                     double diff = (b.price() - best.price()) * 100.0 / best.price();
-                    g.text(font, clip(tr("detail.price_gap", fmt(diff)), w), x, y, C_MUTED, false);
-                    y += 11;
+                    g.text(font, clip(tr("detail.price_gap", fmt(diff)), w), x, y, MUTED, false);
+                    y += line;
                 }
                 if (c.undercutSince() != null) {
-                    g.text(font, clip(tr("detail.undercut_since", ShopText.ago(c.undercutSince())), w), x, y, C_WARN, false);
-                    y += 11;
+                    g.text(font, clip(tr("detail.undercut_since", ShopText.ago(c.undercutSince())), w), x, y, WARN, false);
+                    y += line;
                     ShopStats.UndercutImpact impact = ShopStats.undercutImpact(data, index, now);
                     if (impact != null) {
                         Double change = impact.changePercent();
-                        Component line = change == null
+                        Component text = change == null
                                 ? tr("detail.impact.no_before", fmt(impact.afterPerDay()))
                                 : tr("detail.impact", fmt(impact.beforePerDay()), fmt(impact.afterPerDay()), signed(change));
-                        g.text(font, clip(line, w), x, y,
-                                change == null ? C_MUTED : change < -10 ? C_BAD : change > 10 ? C_GOOD : C_MUTED, false);
+                        g.text(font, clip(text, w), x, y,
+                                change == null ? MUTED : change < -10 ? BAD : change > 10 ? GOOD : MUTED, false);
                     } else {
-                        g.text(font, clip(tr("detail.impact.too_early"), w), x, y, C_MUTED, false);
+                        g.text(font, clip(tr("detail.impact.too_early"), w), x, y, MUTED, false);
                     }
-                    y += 11;
+                    y += line;
                 }
             } else if (c.rank() != null) {
-                g.text(font, clip(tr("detail.best_price"), w), x, y, C_GOOD, false);
-                y += 11;
+                g.text(font, clip(tr("detail.best_price"), w), x, y, GOOD, false);
+                y += line;
             }
         }
-        y += 4;
+        y += 6;
 
         // Таблички
         for (List<String> sign : b.signs()) {
             String text = String.join(" ", sign.stream().filter(l -> !l.isBlank()).toList());
-            g.text(font, clip(Component.literal("✎ " + text), w), x, y, C_MUTED, false);
-            y += 10;
+            g.text(font, clip(Component.literal("✎ " + text), w), x, y, MUTED, false);
+            y += line;
         }
         return y + 4;
     }
 
+    /** Подзаголовок раздела с разделительной линией, как в окне предмета. */
+    private int sectionTitle(GuiGraphicsExtractor g, int x, int y, int w, Component title) {
+        g.text(font, clip(title, w), x, y, TEXT, false);
+        g.fill(x, y + font.lineHeight + 2, x + w, y + font.lineHeight + 3, ROW_BORDER);
+        return y + font.lineHeight + 6;
+    }
+
     private int windowLine(GuiGraphicsExtractor g, int x, int y, int w, String label, ShopData.Totals t) {
-        MutableComponent line = Component.empty().append(tr(label).withStyle(ChatFormatting.GRAY)).append(": ")
+        MutableComponent line = Component.empty().append(tr(label).withColor(MUTED)).append(": ")
                 .append(tr("window.value", t.quantity(), ShopText.money(t.revenue(), false), t.sales()));
         if (t.buyers() > 0) {
             line.append(" · ").append(tr("window.buyers", t.buyers()));
         }
-        g.text(font, clip(line, w), x + 4, y, t.sales() > 0 ? C_TEXT : C_MUTED, false);
-        return y + 10;
+        g.text(font, clip(line, w - 4), x + 4, y, t.sales() > 0 ? TEXT : MUTED, false);
+        return y + font.lineHeight + 2;
     }
 
     // --- вкладка «История» ------------------------------------------------------------------------
 
     private void renderHistory(GuiGraphicsExtractor g, int mx, int my) {
         if (history == null) {
-            g.text(font, tr(historyLoading ? "loading" : "error"), left, contentTop, C_MUTED, false);
+            drawMessage(g, tr(historyLoading ? "loading" : "error"), historyLoading ? MUTED : ERROR);
             return;
         }
         if (history.isEmpty()) {
-            drawWrapped(g, tr("history.empty"), left + 20, contentTop + 20, panelWidth - 40, C_MUTED);
+            drawMessage(g, tr("history.empty"), MUTED);
             return;
         }
-        int rows = (contentBottom - contentTop) / CELL;
-        historyScroll = Math.clamp(historyScroll, 0, Math.max(0, history.size() - rows));
-        for (int i = historyScroll; i < history.size() && i < historyScroll + rows; i++) {
-            ShopData.Event e = history.get(i);
-            int y = contentTop + (i - historyScroll) * CELL;
-            if ((i & 1) == 0) {
-                g.fill(left, y, left + panelWidth, y + CELL, 0x0CFFFFFF);
+        Rect clip = ShopLayout.clip(layout.content());
+        heights.put(Area.HISTORY, history.size() * HISTORY_ROW);
+        int offset = scroll(Area.HISTORY);
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
+        for (int i = Math.max(0, offset / HISTORY_ROW); i < history.size(); i++) {
+            int y = clip.y() - offset + i * HISTORY_ROW;
+            if (y >= clip.bottom()) {
+                break;
             }
-            g.item(ShopText.stack(e.item()), left + 1, y + 1);
-            int color = e.isSoldOut() ? C_BAD : e.isUndercut() ? C_WARN : C_TEXT;
-            g.text(font, clip(ShopText.event(e, true), panelWidth - 22), left + 21, y + 5, color, false);
+            ShopData.Event e = history.get(i);
+            if ((i & 1) == 0) {
+                g.fill(clip.x(), y, clip.right(), y + HISTORY_ROW, STRIPE);
+            }
+            g.item(ShopText.stack(e.item()), clip.x() + 1, y + 1);
+            int color = e.isSoldOut() ? BAD : e.isUndercut() ? WARN : TEXT;
+            g.text(font, clip(ShopText.event(e, true), clip.width() - 24), clip.x() + 22,
+                    y + (HISTORY_ROW - font.lineHeight + 1) / 2, color, false);
         }
+        g.disableScissor();
+        drawScrollbar(g, Area.HISTORY, mx, my);
     }
 
     // --- ввод -------------------------------------------------------------------------------------
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        int step = (int) -Math.signum(scrollY);
-        if (step != 0 && data != null) {
-            if (tab == Tab.BARRELS) {
-                if (mouseX < left + listWidth()) {
-                    listScroll = Math.max(0, listScroll + step);
-                } else {
-                    int view = contentBottom - contentTop;
-                    detailScroll = Math.clamp(detailScroll + step * 20, 0, Math.max(0, detailHeight - view));
+        if (scrollY != 0) {
+            for (Area area : activeAreas()) {
+                Rect bounds = areaBounds(area);
+                if (bounds.contains(mouseX, mouseY)
+                        && ShopLayout.maxScroll(heights.getOrDefault(area, 0), bounds.height()) > 0) {
+                    int step = minecraft.hasShiftDown() ? bounds.height() : WHEEL_STEP;
+                    scrolls.put(area, scroll(area) - (int) Math.signum(scrollY) * step);
+                    scroll(area);
+                    return true;
                 }
-                return true;
-            }
-            if (tab == Tab.HISTORY) {
-                historyScroll = Math.max(0, historyScroll + step * 3);
-                return true;
             }
         }
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
@@ -703,21 +873,68 @@ public final class ShopScreen extends Screen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        if (super.mouseClicked(event, doubleClick)) {
+        if (finishInput(super.mouseClicked(event, doubleClick))) {
             return true;
         }
-        if (tab == Tab.BARRELS && data != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT
-                && event.x() >= left && event.x() < left + listWidth()
-                && event.y() >= contentTop && event.y() < contentBottom) {
-            int i = listScroll + (int) ((event.y() - contentTop) / ROW);
-            if (i >= 0 && i < data.barrels().size() && i != selected) {
-                selected = i;
-                detailScroll = 0;
-                rebuildWidgets();
+        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+            return false;
+        }
+        for (Area area : activeAreas()) {
+            Rect bounds = areaBounds(area);
+            int content = heights.getOrDefault(area, 0);
+            Rect track = ShopLayout.track(bounds);
+            if (ShopLayout.maxScroll(content, bounds.height()) > 0 && track.contains(event.x(), event.y())) {
+                Rect thumb = ShopLayout.thumb(track, content, scroll(area));
+                dragging = area;
+                dragGrab = event.y() >= thumb.y() && event.y() < thumb.bottom()
+                        ? (int) event.y() - thumb.y() : thumb.height() / 2;
+                scrolls.put(area, ShopLayout.dragScroll(track, content, event.y(), dragGrab));
+                return true;
             }
-            return true;
+        }
+        if (tab == Tab.BARRELS && status == Status.READY) {
+            int index = listRowAt(event.x(), event.y());
+            if (index >= 0) {
+                select(index);
+                return true;
+            }
         }
         return false;
+    }
+
+    @Override
+    public boolean mouseDragged(MouseButtonEvent event, double deltaX, double deltaY) {
+        if (dragging != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            Rect bounds = areaBounds(dragging);
+            scrolls.put(dragging, ShopLayout.dragScroll(ShopLayout.track(bounds),
+                    heights.getOrDefault(dragging, 0), event.y(), dragGrab));
+            return true;
+        }
+        return super.mouseDragged(event, deltaX, deltaY);
+    }
+
+    @Override
+    public boolean mouseReleased(MouseButtonEvent event) {
+        if (dragging != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            dragging = null;
+            return true;
+        }
+        return super.mouseReleased(event);
+    }
+
+    @Override
+    public boolean keyPressed(KeyEvent event) {
+        return finishInput(super.keyPressed(event));
+    }
+
+    private boolean finishInput(boolean handled) {
+        if (pending != null) {
+            Runnable action = pending;
+            pending = null;
+            action.run();
+            return true;
+        }
+        return handled;
     }
 
     @Override
@@ -736,23 +953,12 @@ public final class ShopScreen extends Screen {
         return Component.translatable("ppltrades.shop." + key, args);
     }
 
-    private void tooltip(GuiGraphicsExtractor g, int mx, int my, Component... lines) {
-        g.setComponentTooltipForNextFrame(font, List.of(lines), mx, my);
-    }
-
     private Component clip(Component text, int maxWidth) {
         if (font.width(text) <= maxWidth) {
             return text;
         }
         String plain = font.plainSubstrByWidth(text.getString(), Math.max(0, maxWidth - font.width("…")));
         return Component.literal(plain + "…").withStyle(text.getStyle());
-    }
-
-    private void drawWrapped(GuiGraphicsExtractor g, Component text, int x, int y, int w, int color) {
-        for (var line : font.split(text, w)) {
-            g.text(font, line, x, y, color, false);
-            y += 10;
-        }
     }
 
     private static String fmt(double value) {
