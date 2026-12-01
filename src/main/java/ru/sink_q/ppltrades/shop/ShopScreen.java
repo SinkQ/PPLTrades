@@ -50,7 +50,8 @@ public final class ShopScreen extends Screen {
     private static final int C_SELECTED = 0x502DD4BF;
     private static final int CELL = 18;
     private static final int ROW = 22;
-    private static final ItemStack ICON = new ItemStack(Items.BARREL);
+    /** Создаётся с экраном: класс грузится при запуске мода, когда предметы ещё не готовы. */
+    private final ItemStack icon = new ItemStack(Items.BARREL);
     private static final DateTimeFormatter DAY_FORMAT = DateTimeFormatter.ofPattern("dd.MM");
 
     private enum Tab { OVERVIEW, BARRELS, HISTORY }
@@ -248,7 +249,7 @@ public final class ShopScreen extends Screen {
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
-        g.item(ICON, left, 10);
+        g.item(icon, left, 10);
         g.text(font, title, left + 22, 10, C_TEXT, true);
         g.text(font, subtitle(), left + 22, 20, C_MUTED, false);
         if (notice != null) {
