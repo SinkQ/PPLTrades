@@ -362,16 +362,25 @@ class Database:
             if include_map_previews and page_rows:
                 # Inline PNGs are intentionally fetched separately and only for the returned
                 # page (at most 30 through the public endpoint), never for the look-ahead row.
-                preview_rows = page_rows[:30]
-                marks = ",".join("?" for _ in preview_rows)
-                previews = {
-                    row["id"]: row["map_preview"]
-                    for row in self._conn.execute(
-                        f"SELECT id, map_preview FROM reports WHERE id IN ({marks})",
-                        [row["id"] for row in preview_rows],
-                    ).fetchall()
-                    if row["map_preview"] is not None
-                }
+                #
+                # Which picture to show: the latest report alone is not trusted, otherwise any
+                # account could post a "fresh" report of someone else's barrel with its own image.
+                # Among reports of the barrel's CURRENT state (same item and sign text) the preview
+                # confirmed by the most distinct accounts wins; on a tie, the earliest one.
+                for row in page_rows[:30]:
+                    if row["item"] != "filled_map":
+                        continue
+                    best = self._conn.execute(
+                        "SELECT map_preview, COUNT(DISTINCT uuid) AS n, MIN(id) AS first FROM reports "
+                        "WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
+                        "AND signs_json=? AND ts>=? AND map_preview IS NOT NULL "
+                        "AND uuid NOT IN (SELECT uuid FROM bans) "
+                        "GROUP BY map_preview ORDER BY n DESC, first ASC LIMIT 1",
+                        (row["dimension"], row["world"], row["x"], row["y"], row["z"], row["item"],
+                         row["variant"], row["signs_json"], since),
+                    ).fetchone()
+                    if best is not None:
+                        previews[row["id"]] = best["map_preview"]
 
         listings = []
         for row in page_rows:

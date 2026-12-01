@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
@@ -627,28 +628,61 @@ class PricesCache:
 
 
 class KeyedCache:
-    """Small TTL cache for public read endpoints (history/listings/overview)."""
+    """Small TTL cache for public read endpoints (history/listings/overview).
+
+    Bounded by entry count AND by an approximate byte budget: listings pages with inline map
+    previews weigh up to ~1 MB each and the key includes the cursor, so a count limit alone let
+    anyone fill memory by walking cursors. Stale entries are dropped first, then the oldest.
+    """
 
     MAX_ENTRIES = 2000
+    MAX_BYTES = 32 * 1024 * 1024
+    DEFAULT_SIZE = 4096  # rough weight of an ordinary JSON response
 
-    def __init__(self) -> None:
+    def __init__(self, stale_after: int = 600) -> None:
         self._lock = threading.Lock()
-        self._values: dict[tuple, tuple[float, dict]] = {}
+        self._stale_after = stale_after
+        # insertion order = age; value: (stored at, payload, approximate size in bytes)
+        self._values: OrderedDict[tuple, tuple[float, dict, int]] = OrderedDict()
+        self._bytes = 0
 
     def get(self, key: tuple, max_age: int) -> dict | None:
         with self._lock:
             hit = self._values.get(key)
-            return hit[1] if hit and time.monotonic() - hit[0] < max_age else None
+            if hit is None:
+                return None
+            if time.monotonic() - hit[0] >= max_age:
+                self._drop(key)
+                return None
+            return hit[1]
 
-    def set(self, key: tuple, value: dict) -> None:
+    def set(self, key: tuple, value: dict, size: int | None = None) -> None:
+        size = max(1, size if size is not None else self.DEFAULT_SIZE)
+        if size > self.MAX_BYTES:
+            return  # never cache something bigger than the whole budget
         with self._lock:
-            if len(self._values) >= self.MAX_ENTRIES:
-                self._values.clear()
-            self._values[key] = (time.monotonic(), value)
+            if key in self._values:
+                self._drop(key)
+            now = time.monotonic()
+            # stale entries first: nobody can read them any more
+            while self._values:
+                oldest_key, (stored, _, _) = next(iter(self._values.items()))
+                if now - stored < self._stale_after:
+                    break
+                self._drop(oldest_key)
+            while self._values and (len(self._values) >= self.MAX_ENTRIES or self._bytes + size > self.MAX_BYTES):
+                self._drop(next(iter(self._values)))
+            self._values[key] = (now, value, size)
+            self._bytes += size
+
+    def _drop(self, key: tuple) -> None:
+        _, _, size = self._values.pop(key)
+        self._bytes -= size
 
     def clear(self) -> None:
         with self._lock:
             self._values.clear()
+            self._bytes = 0
 
 
 PUBLIC_PER_MINUTE_PER_IP = 240
@@ -679,7 +713,8 @@ def create_app(
     challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
     limiter = RateLimiter()
     cache = PricesCache()
-    public_cache = KeyedCache()
+    # the longest TTL read through this cache is max(prices_cache_seconds, 300)
+    public_cache = KeyedCache(stale_after=2 * max(settings.prices_cache_seconds, 300))
     avatars = AvatarService()
 
     def purge() -> None:
@@ -1360,7 +1395,9 @@ def create_app(
             "listings": rows,
             "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
         }
-        public_cache.set(cache_key, result)
+        # inline PNG previews dominate the size of such pages: count them in the cache budget
+        preview_bytes = sum(len(row.get("mapPreview", "")) for row in rows)
+        public_cache.set(cache_key, result, KeyedCache.DEFAULT_SIZE + preview_bytes)
         return result
 
     @app.get("/v1/comments")
