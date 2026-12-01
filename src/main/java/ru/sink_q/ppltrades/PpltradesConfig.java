@@ -89,6 +89,8 @@ public final class PpltradesConfig {
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
+    /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
+    public boolean dealHints = true;
 
     // --- сеть ------------------------------------------------------------------------------------
     /** Писать в чат, если сервер цен недоступен. */

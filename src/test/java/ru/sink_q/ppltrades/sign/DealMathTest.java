@@ -1,0 +1,117 @@
+package ru.sink_q.ppltrades.sign;
+
+import ru.sink_q.ppltrades.sign.DealMath.Grade;
+import ru.sink_q.ppltrades.sign.DealMath.Here;
+import ru.sink_q.ppltrades.sign.DealMath.Lot;
+import ru.sink_q.ppltrades.sign.DealMath.Verdict;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Оценка покупки в торговой бочке. */
+public final class DealMathTest {
+    public static void main(String[] args) {
+        overpricedNetherite();
+        cheapestIsAtLeastA();
+        ignoresStaleOwnAndEmpty();
+        weekMedianFallback();
+        fillWalksTheBook();
+        histogramAndStats();
+        System.out.println("DealMathTest: OK");
+    }
+
+    private static Lot lot(double unit, int count, String seller, int x) {
+        return new Lot(unit, count, 1, seller, 600, x, 64, 0);
+    }
+
+    /** Незерит за 50 при рынке 38–48: где-то дешевле, переплата видна. */
+    private static void overpricedNetherite() {
+        List<Lot> lots = List.of(lot(38, 5, "Steve", 1), lot(40, 3, "Alex", 2), lot(42, 10, "Bob", 3),
+                lot(45, 2, "Eve", 4), lot(48, 4, "Ann", 5));
+        Verdict v = DealMath.evaluate(new Here(50, 1, 7, 100, 64, 0), lots, "Me", 44.0);
+        equal(5, v.cheaper(), "all five are cheaper");
+        equal(6, v.rank(), "last place");
+        check(v.grade() == Grade.F || v.grade() == Grade.D, "50 vs median 42 is a bad deal: " + v.grade() + " " + v.score());
+        equal("Steve", v.best().seller(), "cheapest alternative");
+        equal(12.0, v.overpayPerPack(), "overpay per piece");
+        equal(3, v.alternatives().size(), "top three alternatives");
+        check(v.zScore() > 1, "price is well above the log-mean: " + v.zScore());
+        check(v.vsMedian() > 0.15 && v.vsMedian() < 0.25, "about +19% vs median");
+    }
+
+    private static void cheapestIsAtLeastA() {
+        List<Lot> lots = List.of(lot(40, 5, "A", 1), lot(41, 5, "B", 2), lot(60, 5, "C", 3));
+        Verdict v = DealMath.evaluate(new Here(39, 1, 3, 100, 64, 0), lots, "Me", null);
+        equal(0, v.cheaper(), "nobody cheaper");
+        check(v.grade() == Grade.S || v.grade() == Grade.A, "cheapest is S or A: " + v.grade());
+        equal("A", v.nextPricier().seller(), "next pricier");
+        check(v.best() == null && v.overpayPerPack() == 0, "no overpay");
+    }
+
+    private static void ignoresStaleOwnAndEmpty() {
+        List<Lot> lots = new ArrayList<>();
+        lots.add(new Lot(10, 5, 1, "Old", 5 * 86_400, 1, 64, 0));      // устарел
+        lots.add(new Lot(11, 5, 1, "Me/Friend", 60, 2, 64, 0));        // свой
+        lots.add(new Lot(12, 0, 1, "Empty", 60, 3, 64, 0));            // раскуплен
+        lots.add(new Lot(13, 10, 16, "Small", 60, 4, 64, 0));          // меньше партии
+        lots.add(new Lot(14, 5, 1, "Same", 60, 100, 64, 0));           // эта же бочка
+        lots.add(new Lot(20, 5, 1, "Real", 60, 5, 64, 0));
+        Verdict v = DealMath.evaluate(new Here(15, 1, 3, 100, 64, 0), lots, "me", null);
+        equal(1, v.competitors().size(), "only one live competitor");
+        equal("Real", v.competitors().getFirst().seller(), "the real one");
+        check(DealMath.sameSeller("Me/Friend", "friend"), "co-owned sign");
+    }
+
+    private static void weekMedianFallback() {
+        Verdict v = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, 10.0);
+        check(v.hasMarket(), "week median is enough to rate");
+        equal(-0.5, v.vsWeek(), "half the weekly median");
+        equal(Grade.A, v.grade(), "half price is great: " + v.score());
+        Verdict none = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, null);
+        check(!none.hasMarket() && none.grade() == null, "nothing to compare with");
+    }
+
+    /** Выкуп 64 шт: 10 у дешёвого, 16 (две партии по 8) у второго, остальное здесь. */
+    private static void fillWalksTheBook() {
+        List<Lot> sorted = List.of(new Lot(1, 10, 1, "A", 60, 1, 0, 0), new Lot(2, 20, 8, "B", 60, 2, 0, 0));
+        DealMath.Fill f = DealMath.fill(sorted, new Here(3, 4, 64, 9, 0, 0), 64);
+        equal(64, f.qty(), "qty");
+        equal(192.0, f.here(), "here cost");
+        // 10*1 + 16*2 + ceil(38/4)=10 партий*12 = 10 + 32 + 120
+        equal(162.0, f.market(), "market cost");
+        equal(3, f.sellers(), "three barrels");
+        check(DealMath.fill(sorted, new Here(3, 4, 3, 9, 0, 0), 3) == null, "less than a pack");
+        equal(3, DealMath.affordable(40, 12), "affordable packs");
+    }
+
+    private static void histogramAndStats() {
+        List<Lot> lots = new ArrayList<>();
+        for (int i = 1; i <= 20; i++) {
+            lots.add(lot(i, 5, "S" + i, i));
+        }
+        Verdict v = DealMath.evaluate(new Here(5, 1, 3, 100, 64, 0), lots, null, null);
+        int sum = 0;
+        for (int c : v.histogram()) {
+            sum += c;
+        }
+        equal(20, sum, "every lot in a bin");
+        equal(4, v.cheaper(), "four cheaper");
+        equal(1, v.same(), "one tied");
+        equal(10.5, v.median(), "median");
+        check(v.q1() < v.median() && v.median() < v.q3(), "quartiles ordered");
+        equal(0, DealMath.bin(v.histLo(), v.histLo(), v.histHi()), "low edge");
+        equal(DealMath.HISTOGRAM_BINS - 1, DealMath.bin(v.histHi(), v.histLo(), v.histHi()), "high edge");
+    }
+
+    private static void check(boolean ok, String what) {
+        if (!ok) {
+            throw new AssertionError(what);
+        }
+    }
+
+    private static void equal(Object expected, Object actual, String what) {
+        if (expected instanceof Double e && actual instanceof Double a ? Math.abs(e - a) > 1e-9 : !expected.equals(actual)) {
+            throw new AssertionError(what + ": expected " + expected + ", got " + actual);
+        }
+    }
+}

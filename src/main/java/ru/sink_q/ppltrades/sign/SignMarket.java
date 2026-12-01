@@ -114,6 +114,20 @@ final class SignMarket {
         return out;
     }
 
+    /** Лоты для оценки покупки: с координатами, чтобы показать, где дешевле. */
+    static List<DealMath.Lot> dealLots(Data e) {
+        if (e.listings == null) {
+            return List.of();
+        }
+        long now = System.currentTimeMillis() / 1000;
+        List<DealMath.Lot> out = new ArrayList<>(e.listings.size());
+        for (Listing l : e.listings) {
+            out.add(new DealMath.Lot(l.unitPrice(), l.count(), l.packSize(), l.seller(), Math.max(0, now - l.lastSeen()),
+                    l.x(), l.y(), l.z()));
+        }
+        return out;
+    }
+
     private static List<Listing> parseListings(JsonObject json) {
         if (json == null || !(json.get("listings") instanceof JsonArray arr) || arr.size() > MAX_LISTINGS) {
             return null;

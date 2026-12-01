@@ -7,6 +7,9 @@ import net.fabricmc.fabric.api.client.screen.v1.Screens;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen;
+import net.minecraft.client.gui.screens.inventory.ContainerScreen;
+import net.minecraft.world.inventory.MenuType;
+import ru.sink_q.ppltrades.price.BarrelCollector;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.WallSignBlock;
@@ -34,16 +37,42 @@ public final class SignHints {
             if (screen instanceof AbstractSignEditScreen signScreen) {
                 attach(client, signScreen);
             }
+            if (screen instanceof ContainerScreen container && container.getMenu().getType() == MenuType.GENERIC_9x3
+                    && dealActive(client)) {
+                DealPanel.attach(container, BarrelCollector.findTargetBarrel(client));
+            }
         });
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             SignMarket.clear();
             SignNames.invalidate();
+            DealStats.reset();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> SignMarket.clear());
     }
 
     private static boolean active(Minecraft mc) {
         if (!PpltradesConfig.get().signHints || mc.level == null) {
+            return false;
+        }
+        return Boolean.getBoolean("ppltrades.signHintsAnywhere") || PepeLand.isConnected() && PriceApi.isTradingWorld(PepeLand.worldId());
+    }
+
+    /**
+     * Где на экране панель оценки сделки (x, y, ширина, высота) или null: JEI и REI не кладут свои списки
+     * поверх неё.
+     */
+    public static int[] dealPanelArea(Screen screen) {
+        for (var widget : Screens.getWidgets(screen)) {
+            if (widget instanceof DealPanel panel && panel.getWidth() > 0 && panel.getHeight() > 0) {
+                return new int[]{panel.getX(), panel.getY(), panel.getWidth(), panel.getHeight()};
+            }
+        }
+        return null;
+    }
+
+    /** Оценка сделки в открытой торговой бочке: только в торговом мире PepeLand. */
+    private static boolean dealActive(Minecraft mc) {
+        if (!PpltradesConfig.get().dealHints || mc.level == null) {
             return false;
         }
         return Boolean.getBoolean("ppltrades.signHintsAnywhere") || PepeLand.isConnected() && PriceApi.isTradingWorld(PepeLand.worldId());
