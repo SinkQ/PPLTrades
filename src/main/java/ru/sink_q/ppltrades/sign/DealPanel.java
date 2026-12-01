@@ -122,6 +122,8 @@ final class DealPanel extends AbstractWidget {
     private boolean own;
     /** В бочке есть предметы, но не товар с таблички: это декорация. */
     private boolean decor;
+    /** Сколько разных товаров в бочке: «Кораллы» на табличке и пять видов внутри. */
+    private int kinds;
     private DealMath.Verdict verdict;
     private boolean loading;
     private Double weekMedian;
@@ -269,6 +271,7 @@ final class DealPanel extends AbstractWidget {
         maxStack = sample != null ? sample.getMaxStackSize() : SignNames.maxStack(key);
         Integer slotSize = BarrelMemory.uniformSlot(slots.get(key));
         int stock = counts.getOrDefault(key, 0);
+        kinds = counts.size();
         decor = stock == 0 && !counts.isEmpty();
 
         weekMedian = null;
@@ -486,8 +489,33 @@ final class DealPanel extends AbstractWidget {
         if (own) {
             addText(rows, tr("own"), C_INFO, 0, inner);
         }
+        if (kinds >= 2) {
+            addText(rows, tr("mixed", kinds, SignNames.displayName(key)), C_DIM, 1, inner);
+        }
         if (!v.hasMarket()) {
-            addText(rows, tr(loading ? "loading" : "no_market"), C_MUTED, 0, inner);
+            if (loading) {
+                addText(rows, tr("loading"), C_MUTED, 0, inner);
+            } else {
+                // единственный продавец: без оценки, но со статистикой, какая есть
+                addText(rows, tr("only_seller"), C_INFO, 0, inner, 1, 3);
+                if (weekMedian != null) {
+                    addText(rows, tr("week_median_only", price(weekMedian), signedPercent(v.vsWeek())), C_MUTED, 1, inner);
+                }
+                if (history.size() >= 2) {
+                    rows.add(new Row(SPARK_H + 3, 5, p -> drawSparkline(p, inner, v)));
+                }
+                if (v.fill() != null && !own) {
+                    addText(rows, tr("fill_only", PriceAdvisor.quantityText(v.fill().qty(), maxStack),
+                            money(v.fill().here())), C_MUTED, 4, inner);
+                }
+                if (!own) {
+                    addText(rows, walletLine(v), C_MUTED, 7, inner);
+                }
+                Component trendLine = trendAdvice();
+                if (trendLine != null) {
+                    addText(rows, trendLine, C_MUTED, 8, inner);
+                }
+            }
             rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
             return;
         }

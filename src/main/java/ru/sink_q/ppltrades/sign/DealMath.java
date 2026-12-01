@@ -193,15 +193,16 @@ public final class DealMath {
         double score;
         if (n >= 3) {
             score = 100 * (0.6 * beatShare + 0.4 * ratioScore(unit / median));
-        } else if (!Double.isNaN(vsWeek)) {
-            double ratio = ratioScore(unit / weekMedian);
-            score = n == 0 ? 100 * ratio : 100 * (0.5 * ratio + 0.5 * beatShare);
+        } else if (n > 0 && !Double.isNaN(vsWeek)) {
+            score = 100 * (0.5 * ratioScore(unit / weekMedian) + 0.5 * beatShare);
         } else if (n > 0) {
             score = 100 * (0.5 * beatShare + 0.5 * ratioScore(unit / median));
         } else {
+            // других продавцов нет: недельная медиана, скорее всего, посчитана по этой же бочке —
+            // сравнивать цену с ней самой бессмысленно, поэтому без оценки
             score = Double.NaN;
         }
-        Grade grade = Double.isNaN(score) ? null : grade(score, n >= 2 && cheaper == 0);
+        Grade grade = Double.isNaN(score) ? null : grade(score, n >= 1 && cheaper == 0, same == 0);
 
         // гистограмма по логарифму цены: и конкуренты, и эта бочка помещаются на шкалу
         double lo = unit;
@@ -231,11 +232,15 @@ public final class DealMath {
         return PriceAdvisor.clamp((1.6 - ratio) / 1.2, 0, 1);
     }
 
-    static Grade grade(double score, boolean cheapest) {
+    /**
+     * @param cheapest дешевле нигде не купить (ничья тоже считается)
+     * @param alone    и никто не продаёт по той же цене
+     */
+    static Grade grade(double score, boolean cheapest, boolean alone) {
         Grade g = score >= 88 ? Grade.S : score >= 72 ? Grade.A : score >= 58 ? Grade.B
                 : score >= 44 ? Grade.C : score >= 30 ? Grade.D : Grade.F;
-        if (g == Grade.S && !cheapest) {
-            g = Grade.A; // S — только самое дешёвое предложение на рынке
+        if (g == Grade.S && !(cheapest && alone)) {
+            g = Grade.A; // S — только единственное самое дешёвое предложение на рынке
         }
         if (cheapest && g.ordinal() > Grade.A.ordinal()) {
             g = Grade.A; // дешевле нигде нет: лучше этой сделки на ТЗ не найти

@@ -13,6 +13,7 @@ public final class DealMathTest {
     public static void main(String[] args) {
         overpricedNetherite();
         cheapestIsAtLeastA();
+        tieForCheapestIsA();
         ignoresStaleOwnAndEmpty();
         weekMedianFallback();
         fillWalksTheBook();
@@ -48,6 +49,13 @@ public final class DealMathTest {
         check(v.best() == null && v.overpayPerPack() == 0, "no overpay");
     }
 
+    /** Факельник: два продавца по 0.5 — ничья за самую низкую цену, лучше не найти. */
+    private static void tieForCheapestIsA() {
+        Verdict v = DealMath.evaluate(new Here(0.5, 4, 24, 100, 64, 0), List.of(new Lot(0.5, 40, 4, "B", 60, 1, 64, 0)),
+                "Me", 0.5);
+        equal(Grade.A, v.grade(), "tie at the lowest price: " + v.score());
+    }
+
     private static void ignoresStaleOwnAndEmpty() {
         List<Lot> lots = new ArrayList<>();
         lots.add(new Lot(10, 5, 1, "Old", 5 * 86_400, 1, 64, 0));      // устарел
@@ -63,12 +71,13 @@ public final class DealMathTest {
     }
 
     private static void weekMedianFallback() {
-        Verdict v = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, 10.0);
-        check(v.hasMarket(), "week median is enough to rate");
-        equal(-0.5, v.vsWeek(), "half the weekly median");
-        equal(Grade.A, v.grade(), "half price is great: " + v.score());
-        Verdict none = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, null);
-        check(!none.hasMarket() && none.grade() == null, "nothing to compare with");
+        // единственный продавец: недельная медиана — это он сам, оценки нет
+        Verdict alone = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, 10.0);
+        check(!alone.hasMarket() && alone.grade() == null, "no competitors, no rating");
+        equal(-0.5, alone.vsWeek(), "still reports the weekly median");
+        // пара конкурентов: недельная медиана помогает
+        Verdict few = DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(lot(9, 5, "A", 1)), null, 10.0);
+        check(few.hasMarket() && few.grade() != null, "one competitor plus weekly median is enough");
     }
 
     /** Выкуп 64 шт: 10 у дешёвого, 16 (две партии по 8) у второго, остальное здесь. */
