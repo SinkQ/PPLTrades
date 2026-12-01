@@ -1,0 +1,502 @@
+"""Seller dashboard: a player's own trade barrels, detected purchases and notifications.
+
+A barrel belongs to the player whose nickname is written on one of its signs (PepeLand signs carry the
+seller's nickname). The owner's own mod claims it the first time it reports the barrel; from then on every
+observation of that barrel (from any PPLTrades user) is compared with the previous one:
+
+* less of the same product than before, seen by someone else -> a purchase (``sale`` event);
+* nothing left -> also a ``sold_out`` event, so the owner knows to restock;
+* the owner's own observations (restocking, collecting diamonds) only move the baseline.
+
+Revenue is the increase of diamonds in the barrel when both observations carry the payment count, otherwise
+an estimate from the parsed sign price (``estimated``). Purchases made while nobody with the mod looked at the
+barrel are only noticed on the next observation, so an event carries ``since`` (previous observation) and
+``ts`` (when the change was seen). Events stay on the server until the owner's mod acknowledges them, which is
+how purchases made while the owner was offline reach them on their next login.
+
+Competition: every priced observation of another barrel with the same product is compared with the owners'
+prices. A cheaper offer creates an ``undercut`` event once per competitor (again only if it drops further), and
+``shop_undercuts`` remembers since when that competitor has been cheaper, so the dashboard can compare the sales
+rate before and after being undercut.
+
+Buyers stay anonymous: a purchase seen by the buyer's own mod (open -> close) stores only a keyed hash of the
+buyer, and the API returns per-response sequence numbers, which are enough for unique/returning buyer counts.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from typing import Any
+
+from .db import Database
+from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS shop_barrels (
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    owner_uuid TEXT NOT NULL,
+    owner_name TEXT NOT NULL,
+    item TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL,
+    max_stack INTEGER NOT NULL DEFAULT 64,
+    payment INTEGER NULL,
+    price_per_item REAL NULL,
+    signs_json TEXT NOT NULL,
+    slots_json TEXT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    PRIMARY KEY (world, dimension, x, y, z)
+);
+CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
+CREATE TABLE IF NOT EXISTS shop_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_uuid TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    since INTEGER NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'sold_out', 'undercut')),
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    quantity INTEGER NOT NULL DEFAULT 0,
+    revenue REAL NULL,
+    estimated INTEGER NOT NULL DEFAULT 0 CHECK (estimated IN (0, 1)),
+    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+    -- keyed hash of the buyer (never returned), only for purchases seen by the buyer's own mod
+    buyer TEXT NULL,
+    -- undercut: the competitor's price per item, the owner's price and where the competitor is
+    price REAL NULL,
+    my_price REAL NULL,
+    cx INTEGER NULL,
+    cy INTEGER NULL,
+    cz INTEGER NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shop_events_owner_id ON shop_events(owner_uuid, id);
+CREATE INDEX IF NOT EXISTS idx_shop_events_owner_ts ON shop_events(owner_uuid, ts);
+CREATE TABLE IF NOT EXISTS shop_undercuts (
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    cdimension TEXT NOT NULL,
+    cx INTEGER NOT NULL,
+    cy INTEGER NOT NULL,
+    cz INTEGER NOT NULL,
+    price REAL NOT NULL,
+    first_seen INTEGER NOT NULL,
+    PRIMARY KEY (world, dimension, x, y, z, cdimension, cx, cy, cz)
+);
+CREATE INDEX IF NOT EXISTS idx_shop_undercuts_competitor ON shop_undercuts(world, cdimension, cx, cy, cz);
+"""
+
+MAX_BARRELS_PER_OWNER = 200
+MAX_EVENTS_PER_OWNER = 2000
+EVENT_RETENTION_SECONDS = 90 * 86400
+# Observations a client kept in its offline queue longer than this are too old to compare: the next
+# fresh observation is compared with the old baseline instead, so nothing is lost.
+MAX_OBSERVATION_AGE = 3600
+WINDOWS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
+HISTORY_SECONDS = 30 * 86400
+MAX_HISTORY_ROWS = 5000
+# Listings seen within this period count as current competitors.
+COMPETITION_SECONDS = 7 * 86400
+# Prices are floats per item: ignore differences below this relative tolerance.
+PRICE_EPSILON = 1e-6
+_NAME_CHARS = "A-Za-z0-9_"
+
+
+def sign_mentions(signs: list[list[str]], name: str) -> bool:
+    """The nickname stands on a sign as a whole word (case-insensitive)."""
+    if not name:
+        return False
+    pattern = re.compile(rf"(?<![{_NAME_CHARS}]){re.escape(name)}(?![{_NAME_CHARS}])", re.IGNORECASE)
+    return any(pattern.search(line) for sign in signs for line in sign)
+
+
+def _key(item: str, variant: str) -> str:
+    return f"{item}@{variant}" if variant else item
+
+
+def _sold_out(item: str, variant: str) -> bool:
+    return item == EMPTY_ITEM or variant == SOLD_OUT_VARIANT
+
+
+def _revenue(sold: int, price: float | None, old_payment: int | None, new_payment: int | None,
+             ) -> tuple[float | None, bool]:
+    if old_payment is not None and new_payment is not None and new_payment > old_payment:
+        return float(new_payment - old_payment), False
+    if price is not None and price > 0:
+        return round(sold * price, 2), True
+    return None, False
+
+
+class ShopStore:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        with db._lock:
+            db._conn.executescript(SCHEMA)
+
+    # --- ingest -----------------------------------------------------------------
+
+    def observe(self, rows: list[dict[str, Any]]) -> int:
+        """Compare report rows (already resolved, in arrival order) with the owners' barrels.
+
+        Returns the number of new events."""
+
+        def run(conn: sqlite3.Connection) -> int:
+            created = 0
+            for row in rows:
+                created += self._observe_one(conn, row)
+                created += self._competition(conn, row)
+            return created
+
+        return self.db._tx(run, immediate=True)
+
+    def _observe_one(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
+        place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
+        signs = json.loads(r["signs_json"])
+        ts = r.get("observed_at") or r["ts"]
+        if r["ts"] - ts > MAX_OBSERVATION_AGE or r["variant"] == UNRESOLVED_VARIANT:
+            return 0  # the product is unknown: nothing to compare
+        prev = conn.execute(
+            "SELECT * FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+        ).fetchone()
+        reporter_owns_sign = sign_mentions(signs, r["name"])
+
+        if prev is not None and ts < prev["last_seen"]:
+            return 0  # a stale queued observation must not rewind the state
+        if prev is not None and prev["owner_uuid"] != r["uuid"] and not sign_mentions(signs, prev["owner_name"]):
+            # The signs no longer name the owner: the barrel was given away or rebuilt.
+            conn.execute("DELETE FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place)
+            prev = None
+        if prev is None:
+            if not reporter_owns_sign:
+                return 0  # nobody tracks this barrel
+            owned = conn.execute(
+                "SELECT COUNT(*) FROM shop_barrels WHERE owner_uuid=?", (r["uuid"],),
+            ).fetchone()[0]
+            if owned >= MAX_BARRELS_PER_OWNER:
+                return 0
+            self._store(conn, place, r, signs, ts, created_at=ts)
+            return 0
+
+        if prev["owner_uuid"] == r["uuid"]:
+            # The owner restocks, collects diamonds or changes the signs: just a new baseline.
+            self._store(conn, place, r, signs, ts, created_at=prev["created_at"], owner_name=r["name"])
+            return 0
+
+        events = 0
+        same_product = (r["item"], r["variant"]) == (prev["item"], prev["variant"])
+        sold_out_now = _sold_out(r["item"], r["variant"])
+        was_stocked = not _sold_out(prev["item"], prev["variant"]) and prev["count"] > 0
+        sold = 0
+        if was_stocked and sold_out_now:
+            sold = prev["count"]
+        elif was_stocked and same_product and r["count"] < prev["count"]:
+            sold = prev["count"] - r["count"]
+        if sold > 0:
+            price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
+            revenue, estimated = _revenue(sold, price, prev["payment"], r.get("payment"))
+            # Only a close-time state proves that this reporter took the items during their own visit.
+            buyer = r.get("buyer") if r.get("phase") == "close" else None
+            self._event(conn, prev, "sale", ts, prev["last_seen"], sold, revenue, estimated, buyer=buyer)
+            events += 1
+        if was_stocked and sold_out_now:
+            self._event(conn, prev, "sold_out", ts, prev["last_seen"], 0, None, False)
+            events += 1
+        # Someone else's observation updates what the barrel holds; the owner stays the same.
+        self._store(conn, place, r, signs, ts, created_at=prev["created_at"],
+                    owner_uuid=prev["owner_uuid"], owner_name=prev["owner_name"],
+                    keep_payment=prev["payment"] if r.get("payment") is None else None,
+                    keep_slots=prev["slots_json"] if r.get("slots_json") is None else None,
+                    keep_item=(prev["item"], prev["variant"], prev["max_stack"], prev["price_per_item"])
+                    if sold_out_now else None)
+        return events
+
+    @staticmethod
+    def _store(conn: sqlite3.Connection, place: tuple, r: dict[str, Any], signs: list, ts: int, *,
+               created_at: int, owner_uuid: str | None = None, owner_name: str | None = None,
+               keep_payment: int | None = None, keep_slots: str | None = None,
+               keep_item: tuple | None = None) -> None:
+        item, variant, max_stack, price = r["item"], r["variant"], r["max_stack"], r.get("price_per_item")
+        count = r["count"]
+        if _sold_out(item, variant):
+            count = 0
+            # Remember what was sold here, so the dashboard still says "netherite: sold out".
+            if keep_item is not None:
+                item, variant, max_stack, price = keep_item
+            elif item == EMPTY_ITEM:
+                existing = conn.execute(
+                    "SELECT item, variant, max_stack, price_per_item FROM shop_barrels "
+                    "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+                ).fetchone()
+                if existing is not None:
+                    item, variant, max_stack, price = tuple(existing)
+            variant = variant if variant != SOLD_OUT_VARIANT else ""
+        payment = r.get("payment") if r.get("payment") is not None else keep_payment
+        slots = r.get("slots_json") if r.get("slots_json") is not None else keep_slots
+        conn.execute(
+            "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
+            "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
+            "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
+            "slots_json=excluded.slots_json, last_seen=excluded.last_seen",
+            (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
+             payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts),
+        )
+
+    def _competition(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
+        """Compare a priced observation with every tracked barrel selling the same product."""
+        world = r.get("world", "")
+        competitor = (world, r["dimension"], r["x"], r["y"], r["z"])
+        ts = r.get("observed_at") or r["ts"]
+        if r["ts"] - ts > MAX_OBSERVATION_AGE:
+            return 0
+        price = r.get("price_per_item")
+        priced = price is not None and price > 0 and not _sold_out(r["item"], r["variant"]) \
+            and r["variant"] != UNRESOLVED_VARIANT
+        own = conn.execute(
+            "SELECT owner_uuid, price_per_item, count FROM shop_barrels "
+            "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", competitor,
+        ).fetchone()
+        if own is not None:
+            # A tracked barrel changed: forget competitors that are no longer cheaper than its price.
+            if own["count"] <= 0 or own["price_per_item"] is None:
+                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=?",
+                             competitor)
+            else:
+                conn.execute(
+                    "DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? AND price>=?",
+                    (*competitor, own["price_per_item"] * (1 - PRICE_EPSILON)),
+                )
+        if not priced:
+            conn.execute("DELETE FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=?",
+                         competitor)
+            return 0
+        mine = conn.execute(
+            "SELECT * FROM shop_barrels WHERE world=? AND item=? AND variant=? AND count>0 "
+            "AND price_per_item IS NOT NULL AND owner_uuid<>? AND NOT (dimension=? AND x=? AND y=? AND z=?)",
+            (world, r["item"], r["variant"], own["owner_uuid"] if own is not None else "",
+             r["dimension"], r["x"], r["y"], r["z"]),
+        ).fetchall()
+        events = 0
+        for barrel in mine:
+            key = (world, barrel["dimension"], barrel["x"], barrel["y"], barrel["z"],
+                   r["dimension"], r["x"], r["y"], r["z"])
+            if price >= barrel["price_per_item"] * (1 - PRICE_EPSILON):
+                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
+                             "AND cdimension=? AND cx=? AND cy=? AND cz=?", key)
+                continue
+            known = conn.execute(
+                "SELECT price FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
+                "AND cdimension=? AND cx=? AND cy=? AND cz=?", key,
+            ).fetchone()
+            if known is not None and price >= known["price"] * (1 - PRICE_EPSILON):
+                continue  # already reported at this (or a lower) price
+            conn.execute(
+                "INSERT INTO shop_undercuts (world, dimension, x, y, z, cdimension, cx, cy, cz, price, first_seen) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z, cdimension, cx, cy, cz) "
+                "DO UPDATE SET price=excluded.price",
+                (*key, price, ts),
+            )
+            self._event(conn, barrel, "undercut", ts, None, 0, None, False,
+                        price=price, my_price=barrel["price_per_item"], competitor=(r["x"], r["y"], r["z"]))
+            events += 1
+        return events
+
+    @staticmethod
+    def _event(conn: sqlite3.Connection, barrel: sqlite3.Row, kind: str, ts: int, since: int | None,
+               quantity: int, revenue: float | None, estimated: bool, *, buyer: str | None = None,
+               price: float | None = None, my_price: float | None = None,
+               competitor: tuple[int, int, int] | None = None) -> None:
+        cx, cy, cz = competitor or (None, None, None)
+        conn.execute(
+            "INSERT INTO shop_events (owner_uuid, ts, since, kind, world, dimension, x, y, z, item, variant, "
+            "quantity, revenue, estimated, buyer, price, my_price, cx, cy, cz) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (barrel["owner_uuid"], ts, since, kind, barrel["world"], barrel["dimension"], barrel["x"],
+             barrel["y"], barrel["z"], barrel["item"], barrel["variant"], quantity, revenue, int(estimated),
+             buyer, price, my_price, cx, cy, cz),
+        )
+        excess = conn.execute(
+            "SELECT id FROM shop_events WHERE owner_uuid=? ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (barrel["owner_uuid"], MAX_EVENTS_PER_OWNER),
+        ).fetchone()
+        if excess is not None:
+            conn.execute("DELETE FROM shop_events WHERE owner_uuid=? AND id<=?", (barrel["owner_uuid"], excess[0]))
+
+    # --- owner API ----------------------------------------------------------------
+
+    def overview(self, uuid: str, now: int | None = None) -> dict:
+        now = int(time.time()) if now is None else now
+
+        def run(conn: sqlite3.Connection) -> dict:
+            barrels = conn.execute(
+                "SELECT * FROM shop_barrels WHERE owner_uuid=? ORDER BY item, variant, world, dimension, x, y, z",
+                (uuid,),
+            ).fetchall()
+            sales = conn.execute(
+                "SELECT world, dimension, x, y, z, ts, quantity, revenue, estimated, buyer FROM shop_events "
+                "WHERE owner_uuid=? AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
+                (uuid, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
+            ).fetchall()
+            undercuts = conn.execute(
+                "SELECT u.* FROM shop_undercuts u JOIN shop_barrels b ON b.world=u.world AND "
+                "b.dimension=u.dimension AND b.x=u.x AND b.y=u.y AND b.z=u.z WHERE b.owner_uuid=?",
+                (uuid,),
+            ).fetchall()
+            unread = conn.execute(
+                "SELECT COUNT(*) FROM shop_events WHERE owner_uuid=? AND delivered=0", (uuid,),
+            ).fetchone()[0]
+            first_sale = conn.execute(
+                "SELECT MIN(ts) FROM shop_events WHERE owner_uuid=? AND kind='sale'", (uuid,),
+            ).fetchone()[0]
+            return {"barrels": barrels, "sales": sales[::-1], "undercuts": undercuts, "unread": unread,
+                    "firstSale": first_sale}
+
+        data = self.db._tx(run)
+        places = [(b["world"], b["dimension"], b["x"], b["y"], b["z"]) for b in data["barrels"]]
+        index = {place: i for i, place in enumerate(places)}
+
+        # Buyers become per-response numbers: enough to count unique and returning buyers, no identity.
+        buyer_numbers: dict[str, int] = {}
+        history = []
+        for s in data["sales"]:
+            buyer = None
+            if s["buyer"] is not None:
+                buyer = buyer_numbers.setdefault(s["buyer"], len(buyer_numbers) + 1)
+            history.append({
+                "ts": s["ts"], "barrel": index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1),
+                "quantity": s["quantity"], "revenue": s["revenue"], "estimated": bool(s["estimated"]),
+                "buyer": buyer,
+            })
+
+        def window_stats(rows: list[dict]) -> dict:
+            out = {}
+            for name, span in WINDOWS.items():
+                recent = [h for h in rows if h["ts"] >= now - span]
+                known = [h["buyer"] for h in recent if h["buyer"] is not None]
+                out[name] = {
+                    "quantity": sum(h["quantity"] for h in recent),
+                    "revenue": round(sum(h["revenue"] or 0.0 for h in recent), 2),
+                    "sales": len(recent),
+                    "buyers": len(set(known)),
+                    "anonymousSales": len(recent) - len(known),
+                }
+            return out
+
+        undercut_since: dict[tuple, dict[tuple, sqlite3.Row]] = {}
+        for u in data["undercuts"]:
+            undercut_since.setdefault((u["world"], u["dimension"], u["x"], u["y"], u["z"]), {})[
+                (u["cdimension"], u["cx"], u["cy"], u["cz"])] = u
+
+        own_places = set(places)
+        listings_cache: dict[tuple[str, str], list[dict]] = {}
+        barrels = []
+        for i, b in enumerate(data["barrels"]):
+            place = places[i]
+            entry = {
+                "world": b["world"], "dimension": b["dimension"], "x": b["x"], "y": b["y"], "z": b["z"],
+                "item": b["item"], "variant": b["variant"], "key": _key(b["item"], b["variant"]),
+                "count": b["count"], "maxStack": b["max_stack"], "payment": b["payment"],
+                "price": b["price_per_item"], "signs": json.loads(b["signs_json"]),
+                "slots": json.loads(b["slots_json"]) if b["slots_json"] else None,
+                "soldOut": b["count"] <= 0, "lastSeen": b["last_seen"], "since": b["created_at"],
+                "sales": window_stats([h for h in history if h["barrel"] == i]),
+            }
+            pair = (b["item"], b["variant"])
+            if pair not in listings_cache:
+                listings_cache[pair] = self._listings(b["item"], b["variant"], now)
+            entry["competition"] = self._competition_summary(
+                b, listings_cache[pair], own_places, undercut_since.get(place, {}))
+            barrels.append(entry)
+        return {"generatedAt": now, "barrels": barrels, "totals": window_stats(history), "history": history,
+                "firstSale": data["firstSale"], "unread": data["unread"]}
+
+    def _listings(self, item: str, variant: str, now: int) -> list[dict]:
+        try:
+            listings, _ = self.db.latest_listings(item, variant, now - COMPETITION_SECONDS, 200)
+        except sqlite3.Error:
+            return []
+        return listings
+
+    @staticmethod
+    def _competition_summary(barrel: sqlite3.Row, listings: list[dict], own_places: set,
+                             undercuts: dict[tuple, sqlite3.Row]) -> dict:
+        others = [l for l in listings
+                  if (l.get("world", ""), l["dimension"], l["x"], l["y"], l["z"]) not in own_places
+                  and l.get("price") is not None]
+        prices = sorted(l["price"] for l in others)
+        mine = barrel["price_per_item"]
+        result: dict[str, Any] = {"offers": len(others), "cheaper": 0, "rank": None, "cheapest": None,
+                                  "median": None, "undercutSince": None}
+        if prices:
+            mid = len(prices) // 2
+            result["median"] = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
+            best = min(others, key=lambda l: l["price"])
+            result["cheapest"] = {"price": best["price"], "x": best["x"], "y": best["y"], "z": best["z"],
+                                  "count": best.get("count"), "lastSeen": best.get("lastSeen")}
+        if mine is not None:
+            cheaper = [l for l in others if l["price"] < mine * (1 - PRICE_EPSILON)]
+            result["cheaper"] = len(cheaper)
+            result["rank"] = len(cheaper) + 1
+            since = []
+            for l in cheaper:
+                known = undercuts.get((l["dimension"], l["x"], l["y"], l["z"]))
+                since.append(known["first_seen"] if known is not None else l.get("lastSeen"))
+            since = [t for t in since if t is not None]
+            result["undercutSince"] = min(since) if since else None
+        return result
+
+    def events(self, uuid: str, *, after: int, limit: int, unread_only: bool) -> list[dict]:
+        sql = "SELECT * FROM shop_events WHERE owner_uuid=? AND id>?"
+        if unread_only:
+            sql += " AND delivered=0"
+        sql += " ORDER BY id DESC LIMIT ?" if not unread_only else " ORDER BY id LIMIT ?"
+        with self.db._lock:
+            rows = self.db._conn.execute(sql, (uuid, after, limit)).fetchall()
+        return [{
+            "id": row["id"], "ts": row["ts"], "since": row["since"], "kind": row["kind"],
+            "world": row["world"], "dimension": row["dimension"], "x": row["x"], "y": row["y"], "z": row["z"],
+            "item": row["item"], "variant": row["variant"], "key": _key(row["item"], row["variant"]),
+            "quantity": row["quantity"], "revenue": row["revenue"], "estimated": bool(row["estimated"]),
+            "delivered": bool(row["delivered"]),
+            **({"price": row["price"], "myPrice": row["my_price"],
+                "competitor": {"x": row["cx"], "y": row["cy"], "z": row["cz"]}} if row["kind"] == "undercut" else {}),
+        } for row in rows]
+
+    def ack(self, uuid: str, up_to: int) -> int:
+        return self.db._tx(lambda conn: conn.execute(
+            "UPDATE shop_events SET delivered=1 WHERE owner_uuid=? AND id<=? AND delivered=0", (uuid, up_to),
+        ).rowcount)
+
+    def remove(self, uuid: str, place: tuple[str, str, int, int, int]) -> bool:
+        def run(conn: sqlite3.Connection) -> bool:
+            removed = conn.execute(
+                "DELETE FROM shop_barrels WHERE owner_uuid=? AND world=? AND dimension=? AND x=? AND y=? AND z=?",
+                (uuid, *place),
+            ).rowcount > 0
+            if removed:
+                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=?",
+                             place)
+            return removed
+
+        return self.db._tx(run)
+
+    def purge(self, now: int | None = None) -> int:
+        cutoff = (int(time.time()) if now is None else now) - EVENT_RETENTION_SECONDS
+        return self.db._tx(lambda conn: conn.execute("DELETE FROM shop_events WHERE ts<?", (cutoff,)).rowcount)

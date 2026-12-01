@@ -21,7 +21,11 @@ final class SiteLoginCommand {
             var login = ClientCommands.literal("login");
             login.then(ClientCommands.argument("code", StringArgumentType.word())
                     .executes(context -> begin(StringArgumentType.getString(context, "code"))));
-            dispatcher.register(ClientCommands.literal("ppltrades").then(login));
+            var barrels = ClientCommands.literal("barrels").executes(context -> {
+                ru.sink_q.ppltrades.shop.ShopScreen.requestOpen();
+                return 1;
+            });
+            dispatcher.register(ClientCommands.literal("ppltrades").then(login).then(barrels));
         });
     }
 

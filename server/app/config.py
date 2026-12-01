@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 
 PRICES_PER_MINUTE_PER_IP = 120
+SHOP_PER_MINUTE_PER_ACCOUNT = 60
 CHALLENGE_TTL_SECONDS = 120
 MAX_BODY_BYTES = 64 * 1024
 SITE_LOGIN_ORIGIN = "https://ppltrades.pages.dev"

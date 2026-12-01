@@ -66,8 +66,21 @@ final class ApiTransport {
     private ApiTransport() {
     }
 
+    /**
+     * Локальный бэкенд для разработки (JVM-флаг {@code -Dppltrades.localBackend=true}, {@code gradlew runClient
+     * -PlocalBackend}): все запросы мода, кроме самого Mojang, идут только на {@link #PREVIEW_BASE}.
+     */
+    private static final boolean LOCAL_BACKEND = Boolean.getBoolean("ppltrades.localBackend");
+
+    public static boolean localBackend() {
+        return LOCAL_BACKEND;
+    }
+
     /** Основной адрес, затем зеркала (без повторов). */
     static List<String> baseUrls() {
+        if (LOCAL_BACKEND) {
+            return List.of(PREVIEW_BASE);
+        }
         var urls = new LinkedHashSet<String>();
         String primary = PpltradesConfig.activeApiUrl();
         if (!PpltradesConfig.isSecureApiUrl(primary)) {

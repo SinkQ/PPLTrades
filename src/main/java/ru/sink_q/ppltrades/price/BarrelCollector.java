@@ -59,7 +59,8 @@ public final class BarrelCollector {
     private record Pending(ChestMenu menu, BlockPos barrelPos, Level level, int[] ticks) {
     }
 
-    private record Watched(ChestMenu menu, BlockPos barrelPos, Level level) {
+    /** @param opened отчёт при открытии без служебных полей: при закрытии отправляем, только если что-то изменилось */
+    private record Watched(ChestMenu menu, BlockPos barrelPos, Level level, String opened) {
     }
 
     private BarrelCollector() {
@@ -100,17 +101,16 @@ public final class BarrelCollector {
         JsonObject report = buildReport(p.level(), p.barrelPos(), p.menu().getContainer());
         if (report != null) {
             PriceApi.enqueue(report);
-            if (!report.has("empty")) {
-                watched = new Watched(p.menu(), p.barrelPos(), p.level());
-            }
+            watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report));
         }
     }
 
     /**
      * Отчёт отправляется при открытии, поэтому выкуп всего товара за один заход иначе не виден до
-     * следующего открытия бочки (issue #1). При закрытии смотрим последнее содержимое меню: если товара
-     * не осталось, отправляем «распродано». Сервер записывает отчёты по порядку, поэтому даже в одной
-     * пачке с отчётом об открытии последним считается пустой.
+     * следующего открытия бочки (issue #1). При закрытии смотрим последнее содержимое меню и, если оно
+     * изменилось, отправляем его с {@code phase=close}: пустая бочка — «распродано» для статистики, а
+     * любое изменение — покупка (или пополнение владельцем) для панели «Мои бочки» продавца. Сервер
+     * записывает отчёты по порядку, поэтому даже в одной пачке с отчётом об открытии последним считается этот.
      */
     private static void tickWatched(Minecraft mc) {
         Watched w = watched;
@@ -122,7 +122,8 @@ public final class BarrelCollector {
             return; // вышли из мира: содержимое бочки неизвестно
         }
         JsonObject report = buildReport(w.level(), w.barrelPos(), w.menu().getContainer());
-        if (report != null && report.has("empty")) {
+        if (report != null && !stateOf(report).equals(w.opened())) {
+            report.addProperty("phase", "close");
             PriceApi.enqueue(report);
         }
     }
@@ -140,6 +141,47 @@ public final class BarrelCollector {
             state = mc.level.getBlockState(pos);
         }
         return state.getBlock() instanceof BarrelBlock ? pos : null;
+    }
+
+    /** Содержимое отчёта без времени наблюдения и превью карты: для сравнения открытия и закрытия. */
+    private static String stateOf(JsonObject report) {
+        JsonObject copy = report.deepCopy();
+        copy.remove("observedAtMs");
+        copy.remove("mapPreview");
+        copy.remove("phase");
+        return copy.toString();
+    }
+
+    /** Алмазы в бочке (блок = 9): оплата покупателей, по её росту считается выручка продавца. */
+    private static int payment(Container container) {
+        int diamonds = 0;
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.is(Items.DIAMOND)) {
+                diamonds += stack.getCount();
+            } else if (stack.is(Items.DIAMOND_BLOCK)) {
+                diamonds += stack.getCount() * 9;
+            }
+        }
+        return diamonds;
+    }
+
+    /** Раскладка ячеек для превью бочки у продавца: только ванильные предметы. */
+    private static JsonArray slots(Container container) {
+        JsonArray slots = new JsonArray();
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            String path = stack.isEmpty() ? null : TradeCategories.itemPath(stack);
+            if (path == null) {
+                continue;
+            }
+            JsonObject slot = new JsonObject();
+            slot.addProperty("slot", i);
+            slot.addProperty("item", path);
+            slot.addProperty("count", stack.getCount());
+            slots.add(slot);
+        }
+        return slots;
     }
 
     private static JsonObject buildReport(Level level, BlockPos barrel, Container container) {
@@ -178,6 +220,9 @@ public final class BarrelCollector {
         report.addProperty("y", barrel.getY());
         report.addProperty("z", barrel.getZ());
         report.add("signs", signs);
+        report.addProperty("observedAtMs", System.currentTimeMillis());
+        report.addProperty("payment", payment(container));
+        report.add("slots", slots(container));
         if (counts.isEmpty()) {
             if (hasOther) {
                 return null; // только предметы модов: сервер о них не знает, но бочка не пустая

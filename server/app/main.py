@@ -44,6 +44,7 @@ from .market import key_analysis, market_stats
 from .matching import EMPTY_ITEM, resolve_offer
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
 from .ratelimit import RateLimiter
+from .shop import ShopStore
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
 from .stats import HISTORY_RANGES, WINDOWS, compute_stats, history, history_updates
@@ -94,6 +95,24 @@ class CandidateIn(BaseModel):
         return v
 
 
+class SlotIn(BaseModel):
+    """One occupied barrel slot (only used for the owner's barrel preview)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    slot: int = Field(ge=0, le=53)
+    item: str
+    count: int = Field(ge=1, le=99)
+
+    @field_validator("item")
+    @classmethod
+    def _item(cls, v: str) -> str:
+        v = v.removeprefix("minecraft:")
+        if not ITEM_RE.match(v):
+            raise ValueError("invalid item")
+        return v
+
+
 class ReportIn(BaseModel):
     dimension: str = Field(max_length=64)
     x: int = Field(ge=-30_000_000, le=30_000_000)
@@ -114,6 +133,12 @@ class ReportIn(BaseModel):
     mapPreview: Any = None
     # world id = hashed seed in hex (all PepeLand worlds are "minecraft:overworld"); '' from old mods
     world: str = Field(default="", pattern=r"^[0-9a-f]{0,16}$")
+    # Seller dashboard (optional, newer mods): diamonds in the barrel (blocks count as 9), the slot layout,
+    # whether the state was read when the barrel was opened or closed, and how many seconds ago.
+    payment: int | None = Field(default=None, ge=0, le=54 * 99 * 9)
+    slots: list[SlotIn] | None = Field(default=None, max_length=54)
+    phase: str = Field(default="open", pattern=r"^(open|close)$")
+    age: int = Field(default=0, ge=0, le=60 * 86400)
 
     @model_validator(mode="after")
     def _empty_or_stocked(self) -> "ReportIn":
@@ -164,6 +189,22 @@ class ReportsIn(BaseModel):
     modVersion: str = Field(max_length=32)
     server: str = Field(max_length=255)
     reports: list[ReportIn] = Field(min_length=1, max_length=50)
+
+
+class ShopAckIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    upTo: int = Field(ge=0, le=2**63 - 1)
+
+
+class ShopBarrelIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    world: str = Field(default="", pattern=r"^[0-9a-f]{0,16}$")
+    dimension: str = Field(max_length=64, pattern=r"^[a-z0-9_.-]+:[a-z0-9_./-]+$")
+    x: int = Field(ge=-30_000_000, le=30_000_000)
+    y: int = Field(ge=-2048, le=2048)
+    z: int = Field(ge=-30_000_000, le=30_000_000)
 
 
 class VerifyIn(BaseModel):
@@ -607,6 +648,7 @@ def create_app(
     db = Database(settings.db_path, settings.trading_worlds)
     site_logins = SiteLoginStore(db, settings.secret)
     portfolio_store = PortfolioStore(db)
+    shop_store = ShopStore(db)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
     vault_store = VaultStore(db) if local_site else None
     spot_store = SpotStore(db) if vault_store is not None else None
@@ -620,6 +662,7 @@ def create_app(
     def purge() -> None:
         cutoff = int(time.time()) - settings.retention_days * 86400
         deleted = db.purge_older_than(cutoff)
+        shop_store.purge()
         if deleted:
             cache.invalidate()
             public_cache.clear()
@@ -653,6 +696,7 @@ def create_app(
     app.state.db = db
     app.state.avatars = avatars
     app.state.site_logins = site_logins
+    app.state.shop = shop_store
     app.state.vault = vault_store
     app.state.spot = spot_store
 
@@ -884,12 +928,17 @@ def create_app(
         ):
             raise HTTPException(429, "rate limit exceeded")
         now = int(time.time())
+        # Seller statistics count unique buyers by this keyed hash; it is never returned by the API.
+        buyer_hash = hmac.new(settings.secret.encode(), b"shop-buyer\0" + ident.uuid.encode(),
+                              hashlib.sha256).hexdigest()[:32]
         rows: list[dict[str, Any]] = []
+        kept: list[ReportIn] = []
         ignored = 0
         for r in body.reports:
             if settings.trading_worlds and r.world and r.world not in settings.trading_worlds:
                 ignored += 1  # barrel outside the trading world: not stored at all
                 continue
+            kept.append(r)
             candidates = [c.model_dump(exclude_none=True) for c in r.candidates]
             item, variant, count, max_stack, price, error = resolve_offer(
                 candidates, r.signs,
@@ -907,9 +956,17 @@ def create_app(
                 "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
                 "price_per_item": price, "parse_error": error,
                 "mod_version": body.modVersion,
+                "observed_at": now - r.age, "payment": r.payment, "phase": r.phase,
+                "buyer": buyer_hash,
+                "slots_json": json.dumps([s.model_dump() for s in r.slots], separators=(",", ":"))
+                if r.slots is not None else None,
             })
-        accepted, duplicates, unparsed = db.insert_reports(rows, settings.duplicate_window_seconds) \
-            if rows else (0, 0, 0)
+        # Close-time states only feed the seller dashboard: price statistics keep one observation per visit.
+        public_rows = [row for row, r in zip(rows, kept) if r.phase == "open" or row["item"] == EMPTY_ITEM]
+        accepted, duplicates, unparsed = db.insert_reports(public_rows, settings.duplicate_window_seconds) \
+            if public_rows else (0, 0, 0)
+        if rows:
+            shop_store.observe(rows)
         return {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed, "ignored": ignored}
 
     def price_snapshot() -> dict:
@@ -934,6 +991,34 @@ def create_app(
     def prices(request: Request) -> dict:
         rate_limit("prices", client_ip(request), config.PRICES_PER_MINUTE_PER_IP, 60)
         return price_snapshot()
+
+    # --- seller dashboard (the mod's "My barrels") -------------------------------
+
+    def shop_limit(ident: Annotated[Identity, Depends(require_identity)]) -> Identity:
+        rate_limit("shop", ident.uuid, config.SHOP_PER_MINUTE_PER_ACCOUNT, 60)
+        return ident
+
+    @app.get("/v1/shop")
+    def shop_overview(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.overview(ident.uuid)
+
+    @app.get("/v1/shop/events")
+    def shop_events(
+        ident: Annotated[Identity, Depends(shop_limit)],
+        after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        unread: bool = False,
+    ) -> dict:
+        return {"events": shop_store.events(ident.uuid, after=after, limit=limit, unread_only=unread)}
+
+    @app.post("/v1/shop/events/ack")
+    def shop_ack(body: ShopAckIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return {"acked": shop_store.ack(ident.uuid, body.upTo)}
+
+    @app.post("/v1/shop/barrels/remove")
+    def shop_remove(body: ShopBarrelIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        place = (body.world, body.dimension, body.x, body.y, body.z)
+        return {"removed": shop_store.remove(ident.uuid, place)}
 
     # --- private website portfolio -------------------------------------------
 

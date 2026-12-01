@@ -64,6 +64,16 @@ dependencies {
     }
 }
 
+if (project.hasProperty('localBackend')) { // gradlew runClient -PlocalBackend -> every API request to http://127.0.0.1:8788
+    loom {
+        runs {
+            client {
+                property 'ppltrades.localBackend', 'true'
+            }
+        }
+    }
+}
+
 if (project.hasProperty('commentsPreview')) { // gradlew runClient -PcommentsPreview -> comments via http://127.0.0.1:8788
     loom {
         runs {
@@ -156,6 +166,12 @@ tasks.register('testCraftPurchasePlanner', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.compat.litematica.CraftPurchasePlannerTest'
 }
 
+tasks.register('testShopStats', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.shop.ShopStatsTest'
+}
+
 tasks.register('testPrivateJsonFiles', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -206,7 +222,7 @@ tasks.named('test') {
     dependsOn 'testSignSearchMasks', 'testConfigScreenValues', 'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
             'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',
-            'testSignHintLogic'
+            'testSignHintLogic', 'testShopStats'
 }
 
 jar {
