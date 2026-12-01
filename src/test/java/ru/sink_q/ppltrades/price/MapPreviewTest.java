@@ -19,6 +19,9 @@ public final class MapPreviewTest {
     }
 
     static void run() throws Exception {
+        if (new PpltradesConfig().uploadMapPreviews) {
+            throw new AssertionError("Public map uploads must require enabling the setting");
+        }
         testPreviewEncoding();
         testBatchPreviewTrimming();
         testDisabledPreviewStripping();
@@ -57,7 +60,15 @@ public final class MapPreviewTest {
             reports.add(report);
         }
 
-        String body = PriceApi.serializeBatchBody("test", "server", reports);
+        PpltradesConfig config = PpltradesConfig.get();
+        boolean oldUploadMapPreviews = config.uploadMapPreviews;
+        String body;
+        try {
+            config.uploadMapPreviews = true;
+            body = PriceApi.serializeBatchBody("test", "server", reports);
+        } finally {
+            config.uploadMapPreviews = oldUploadMapPreviews;
+        }
         if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 65_536) {
             throw new AssertionError("Serialized report batch exceeds the HTTP body limit");
         }

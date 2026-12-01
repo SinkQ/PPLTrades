@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.annotations.SerializedName;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import net.fabricmc.loader.api.FabricLoader;
@@ -53,7 +54,8 @@ public final class PpltradesConfig {
     /** Если товар выкупили, пока бочка была открыта, при закрытии сообщить, что она распродана. */
     public boolean reportSoldOutOnClose = true;
     /** Upload locked map images with filled-map shop reports. */
-    public boolean uploadMapPreviews = true;
+    @SerializedName("uploadPublicMapPreviews") // The release default did not record explicit consent.
+    public boolean uploadMapPreviews = false;
     /** Показывать цены в подсказке при зажатом Shift. */
     public boolean showPrices = true;
     /** Дополнительные названия на табличках: {"minecraft:redstone_block": ["ред блок"]}. */

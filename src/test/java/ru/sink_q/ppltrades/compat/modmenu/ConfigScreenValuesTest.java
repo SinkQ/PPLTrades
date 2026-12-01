@@ -90,10 +90,14 @@ public final class ConfigScreenValuesTest {
         if (draft.dirty()) {
             throw new AssertionError("Restoring the saved service address should leave a clean draft");
         }
+        if (draft.defaultValue(MAP_PREVIEWS)) {
+            throw new AssertionError("Public map preview uploads must be off by default");
+        }
+        draft.set(MAP_PREVIEWS, true);
         draft.set(SEND_REPORTS, false);
         if (draft.editable(REPORT_BUYOUT) || draft.editable(MAP_PREVIEWS)
                 || !draft.value(REPORT_BUYOUT) || !draft.value(MAP_PREVIEWS)
-                || draft.changed(REPORT_BUYOUT) || draft.changed(MAP_PREVIEWS)) {
+                || draft.changed(REPORT_BUYOUT) || !draft.changed(MAP_PREVIEWS) || config.uploadMapPreviews) {
             throw new AssertionError("Uploads should gate the report control without altering its saved preference");
         }
         draft.set(SEND_REPORTS, true);
@@ -102,7 +106,7 @@ public final class ConfigScreenValuesTest {
             throw new AssertionError("Re-enabling uploads should restore the report control");
         }
         draft.set(MAP_PREVIEWS, false);
-        if (!draft.changed(MAP_PREVIEWS) || draft.value(MAP_PREVIEWS) || !config.uploadMapPreviews) {
+        if (draft.changed(MAP_PREVIEWS) || draft.value(MAP_PREVIEWS) || config.uploadMapPreviews) {
             throw new AssertionError("Map preview preference was not isolated in the collection draft");
         }
         verifyPreview(draft, config);
