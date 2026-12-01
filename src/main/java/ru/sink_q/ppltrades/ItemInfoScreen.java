@@ -67,7 +67,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private record Listing(net.minecraft.core.BlockPos pos, double price, int count, int maxStack, String sign,
-                           String seller, long lastSeen) {
+                           String seller, long lastSeen, int packSize) {
         String coords() {
             return pos.getX() + " " + pos.getY() + " " + pos.getZ();
         }
@@ -81,8 +81,14 @@ public final class ItemInfoScreen extends Screen {
     private final String key;
     private final ItemCommentsPane comments;
     private final Button[] ranges = new Button[Range.values().length];
-    private Button lotsTab, commentsTab;
+    private Button lotsTab, commentsTab, sellTab, copyButton;
     private boolean commentsOpen;
+    /** Вкладка «Продать»: рекомендуемая цена с ползунком, как на табличке бочки. */
+    private boolean sellOpen;
+    private double sellSlider = ru.sink_q.ppltrades.sign.PriceAdvisor.OPTIMAL_AT;
+    private int[] sellTrack;
+    private boolean sellDragging;
+    private ru.sink_q.ppltrades.sign.PriceAdvisor.Quote sellQuote;
     private boolean chartVisible = true;
     private Range range = Range.WEEK;
     private boolean perStack;
@@ -130,12 +136,30 @@ public final class ItemInfoScreen extends Screen {
         }
         lotsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.lots"), b -> {
             commentsOpen = false;
+            sellOpen = false;
             layoutLowerPane();
         }).bounds(left, 0, 70, 16).build());
         commentsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.tab"), b -> {
             commentsOpen = true;
+            sellOpen = false;
             layoutLowerPane();
         }).bounds(left + 74, 0, 106, 16).build());
+        sellTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.sell.tab"), b -> {
+            commentsOpen = false;
+            sellOpen = true;
+            layoutLowerPane();
+        }).bounds(left + 184, 0, 80, 16)
+                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.sell.tab.tooltip"))).build());
+        copyButton = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.sell.copy"), b -> {
+            if (sellQuote != null) {
+                String line = ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(sellQuote, stack.getMaxStackSize());
+                minecraft.keyboardHandler.setClipboard(line);
+                if (minecraft.player != null) {
+                    minecraft.player.sendOverlayMessage(Component.translatable("ppltrades.info.sell.copied", line));
+                }
+            }
+        }).bounds(left + WIDTH - 80, 0, 80, 16)
+                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.sell.copy.tooltip"))).build());
         comments.init(font, this::addRenderableWidget);
         layoutLowerPane();
 
@@ -188,8 +212,12 @@ public final class ItemInfoScreen extends Screen {
         int tabsY = chartVisible ? chartTop + 90 : chartTop - 2;
         lotsTab.setY(tabsY);
         commentsTab.setY(tabsY);
-        lotsTab.active = commentsOpen;
+        sellTab.setY(tabsY);
+        lotsTab.active = commentsOpen || sellOpen;
         commentsTab.active = !commentsOpen;
+        sellTab.active = !sellOpen;
+        copyButton.visible = sellOpen;
+        copyButton.setY(tabsY + 21 + 40);
         for (Button button : ranges) {
             button.visible = chartVisible;
         }
@@ -260,6 +288,13 @@ public final class ItemInfoScreen extends Screen {
         });
     }
 
+    /** Партия на табличке лота (64 для «1 ст - 3 алм») или 0, если сервер её не распознал. */
+    private static int packSize(JsonObject l) {
+        JsonElement e = l.get("packSize");
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber()
+                && e.getAsDouble() >= 1 && e.getAsDouble() <= 100_000 ? e.getAsInt() : 0;
+    }
+
     private void loadListings() {
         if (key == null) {
             listingsFailed = true;
@@ -327,7 +362,7 @@ public final class ItemInfoScreen extends Screen {
                         }
                     }
                     out.add(new Listing(new net.minecraft.core.BlockPos(x, y, z), price, count, maxStack,
-                            String.join(" / ", lines), seller, lastSeen));
+                            String.join(" / ", lines), seller, lastSeen, packSize(l)));
                 } catch (RuntimeException ignored) {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
@@ -367,6 +402,8 @@ public final class ItemInfoScreen extends Screen {
         }
         if (commentsOpen) {
             comments.draw(g, mouseX, mouseY);
+        } else if (sellOpen) {
+            drawSell(g);
         } else {
             drawListings(g, mouseX, mouseY);
         }
@@ -419,6 +456,146 @@ public final class ItemInfoScreen extends Screen {
             }
             g.text(font, Component.translatable("ppltrades.tooltip.price.listings", cur.n()), x + 5, lotsY, C_MUTED, false);
         }
+    }
+
+    // --- вкладка «Продать» -------------------------------------------------------------------------
+
+    private ru.sink_q.ppltrades.sign.PriceAdvisor.Anchors sellAnchors() {
+        if (key == null || listings == null) {
+            return null;
+        }
+        long now = System.currentTimeMillis() / 1000;
+        List<ru.sink_q.ppltrades.sign.PriceAdvisor.Lot> lots = new ArrayList<>(listings.size());
+        for (Listing l : listings) {
+            lots.add(new ru.sink_q.ppltrades.sign.PriceAdvisor.Lot(l.price(), l.count(), Math.max(0, now - l.lastSeen()),
+                    l.seller().isEmpty() ? null : l.seller(), false, l.packSize()));
+        }
+        return ru.sink_q.ppltrades.sign.PriceAdvisor.anchors(
+                new ru.sink_q.ppltrades.sign.PriceAdvisor.Market(lots, weekMedian(), weekTrend()),
+                minecraft.getUser().getName());
+    }
+
+    private Double weekMedian() {
+        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
+        PriceStats.Trend week = prices == null ? null : prices.get(PriceStats.Window.WEEK);
+        return week == null || week.current() == null ? null : week.current().median();
+    }
+
+    private Double weekTrend() {
+        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
+        PriceStats.Trend week = prices == null ? null : prices.get(PriceStats.Window.WEEK);
+        if (week == null || week.current() == null || week.previous() == null || week.previous().median() <= 0) {
+            return null;
+        }
+        return week.current().median() / week.previous().median() - 1;
+    }
+
+    private void drawSell(GuiGraphicsExtractor g) {
+        int y = listTop;
+        int bottom = panelBottom() - 2;
+        int maxStack = stack.getMaxStackSize();
+        g.text(font, Component.translatable("ppltrades.info.sell.title"), left, y, C_TEXT, false);
+        var anchors = sellAnchors();
+        sellQuote = null;
+        sellTrack = null;
+        if (anchors == null) {
+            copyButton.active = false;
+            g.text(font, Component.translatable(listings == null && !listingsFailed ? "ppltrades.info.loading"
+                    : "ppltrades.info.sell.no_data"), left, y + 14, C_MUTED, false);
+            return;
+        }
+        Component basis = Component.translatable(anchors.fromListings() ? "ppltrades.info.sell.basis.lots"
+                : "ppltrades.info.sell.basis.stats", anchors.active().size());
+        g.text(font, basis, left + font.width(Component.translatable("ppltrades.info.sell.title")) + 8, y, C_MUTED, false);
+
+        sellTrack = ru.sink_q.ppltrades.sign.PriceSlider.draw(g, font, left, y + 13, WIDTH, sellSlider, anchors, null,
+                sellDragging);
+        sellQuote = ru.sink_q.ppltrades.sign.PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
+        copyButton.active = sellQuote != null;
+        if (sellQuote == null) {
+            return;
+        }
+        Double median = weekMedian();
+        var speed = ru.sink_q.ppltrades.sign.PriceAdvisor.position(anchors, sellQuote.unit(), median).speed();
+        int ly = y + 40;
+        Component line = Component.literal(ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(sellQuote, maxStack))
+                .withStyle(ChatFormatting.BOLD);
+        g.text(font, line, left, ly + 4, 0xFF55DD77, true);
+        g.text(font, ru.sink_q.ppltrades.sign.PriceSlider.speed(speed), left + font.width(line) + 10, ly + 4,
+                ru.sink_q.ppltrades.sign.PriceSlider.speedColor(speed), false);
+        ly += 18;
+        if (ly + 9 > bottom) {
+            return;
+        }
+        g.text(font, ru.sink_q.ppltrades.sign.PriceSlider.position(anchors, sellQuote.unit(), median), left, ly, C_MUTED, false);
+        ly += 11;
+        Component why = ru.sink_q.ppltrades.sign.PriceSlider.why(anchors, maxStack);
+        if (!why.getString().isEmpty() && ly + 9 <= bottom) {
+            g.text(font, why, left, ly, C_MUTED, false);
+            ly += 11;
+        }
+        ly += 3;
+
+        // три рекомендованные точки
+        String[] keys = {"ppltrades.sign.fast", "ppltrades.sign.optimal", "ppltrades.sign.max"};
+        double[] at = {ru.sink_q.ppltrades.sign.PriceAdvisor.FAST_AT, ru.sink_q.ppltrades.sign.PriceAdvisor.OPTIMAL_AT,
+                ru.sink_q.ppltrades.sign.PriceAdvisor.MAX_AT};
+        if (ly + 20 <= bottom) {
+            int colW = WIDTH / 3;
+            for (int i = 0; i < 3; i++) {
+                var q = ru.sink_q.ppltrades.sign.PriceSlider.quote(anchors, at[i], maxStack, null, 0);
+                int x = left + i * colW;
+                g.text(font, Component.translatable(keys[i]), x, ly, C_MUTED, false);
+                if (q != null) {
+                    g.text(font, ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(q, maxStack), x, ly + 10, C_TEXT, false);
+                }
+            }
+            ly += 26;
+        }
+
+        // сколько выручит то, что лежит в инвентаре
+        int have = 0;
+        if (minecraft.player != null) {
+            var inv = minecraft.player.getInventory();
+            for (int i = 0; i < inv.getContainerSize(); i++) {
+                ItemStack s = inv.getItem(i);
+                if (!s.isEmpty() && key.equals(ItemVariants.priceKey(s))) {
+                    have += s.getCount();
+                }
+            }
+        }
+        if (have > 0 && ly + 9 <= bottom) {
+            g.text(font, Component.translatable("ppltrades.info.sell.inventory", have,
+                    Math.round(have * sellQuote.unit())), left, ly, C_TEXT, false);
+            ly += 12;
+        }
+        if (ly + 9 <= bottom) {
+            for (var part : font.split(Component.translatable("ppltrades.info.sell.tip"), WIDTH)) {
+                if (ly + 9 > bottom) {
+                    break;
+                }
+                g.text(font, part, left, ly, C_MUTED, false);
+                ly += 10;
+            }
+        }
+    }
+
+    @Override
+    public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent event, double dx, double dy) {
+        if (sellDragging && sellTrack != null) {
+            sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.valueAt(sellTrack, event.x());
+            return true;
+        }
+        return super.mouseDragged(event, dx, dy);
+    }
+
+    @Override
+    public boolean mouseReleased(net.minecraft.client.input.MouseButtonEvent event) {
+        if (sellDragging) {
+            sellDragging = false;
+            return true;
+        }
+        return super.mouseReleased(event);
     }
 
     private MutableComponent priceText(double perItem, int quantity) {
@@ -583,7 +760,11 @@ public final class ItemInfoScreen extends Screen {
         if (commentsOpen && comments.mouseScrolled(mouseX, mouseY, scrollY)) {
             return true;
         }
-        if (!commentsOpen && listings != null && mouseY >= listTop && mouseY < panelBottom()) {
+        if (sellOpen && sellTrack != null && mouseY >= listTop && mouseY < panelBottom()) {
+            sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.scroll(sellSlider, scrollY);
+            return true;
+        }
+        if (!commentsOpen && !sellOpen && listings != null && mouseY >= listTop && mouseY < panelBottom()) {
             listScroll -= (int) Math.signum(scrollY) * 3;
             return true;
         }
@@ -598,6 +779,14 @@ public final class ItemInfoScreen extends Screen {
         }
         if (commentsOpen) {
             return comments.mouseClicked(event, this);
+        }
+        if (sellOpen) {
+            if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && ru.sink_q.ppltrades.sign.PriceSlider.contains(sellTrack, event.x(), event.y())) {
+                sellDragging = true;
+                sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.valueAt(sellTrack, event.x());
+                return true;
+            }
+            return false;
         }
         if (listings != null) {
             int first = listTop + 12 + ROW;

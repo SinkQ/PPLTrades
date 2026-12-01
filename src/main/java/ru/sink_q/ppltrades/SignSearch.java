@@ -24,6 +24,11 @@ import ru.sink_q.ppltrades.mixin.CreativeModeInventoryScreenAccessor;
 
 /** Поиск предмета под курсором по табличкам модом Pochatok (клавиша N). */
 public final class SignSearch {
+    /** Торговые названия из поиска по табличкам: их же используют подсказки при редактировании таблички. */
+    public static java.util.Map<String, java.util.List<String>> tradeNames() {
+        return SignSearchMask.builtInNames();
+    }
+
     private static final String POCHATOK_ID = "pochatok";
     private static final String SEARCH_COMMAND = "signsearchmask";
     private static final boolean JEI_LOADED = FabricLoader.getInstance().isModLoaded("jei");

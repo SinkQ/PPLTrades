@@ -168,6 +168,12 @@ tasks.register('testQueueJson', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.price.QueueJsonTest'
 }
 
+tasks.register('testSignHintLogic', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.sign.SignHintLogicTest'
+}
+
 tasks.register('signSearchCoverage', JavaExec) {
     group = 'verification'
     description = 'Audits local/test-only sign search coverage against a JSONL export.'
@@ -193,7 +199,7 @@ tasks.named('test') {
     failOnNoDiscoveredTests = false
     dependsOn 'testSignSearchMasks', 'testConfigScreenValues', 'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testMaterialQuote', 'testPurchasePlan',
-            'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson'
+            'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson', 'testSignHintLogic'
 }
 
 jar {
