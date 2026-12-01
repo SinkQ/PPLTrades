@@ -7,7 +7,9 @@ import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.util.List;
 import java.util.Locale;
+import java.util.function.ToIntFunction;
 
 /** Presentation only: received prices and calculations remain in diamonds. */
 public final class PriceDisplay {
@@ -35,6 +37,23 @@ public final class PriceDisplay {
             case BLOCKS -> Component.literal(decimal(diamonds / DIAMONDS_PER_BLOCK));
             case MIXED -> mixed(diamonds);
         };
+    }
+
+    /** Give narrow tables a break between the two denominations rather than inside a number. */
+    static List<Component> tableLines(double diamonds, PriceCurrency currency, int width,
+                                      ToIntFunction<Component> measure) {
+        Component full = format(diamonds, currency);
+        if (currency != PriceCurrency.MIXED || !Double.isFinite(diamonds) || diamonds < 0
+                || measure.applyAsInt(full) <= width) {
+            return List.of(full);
+        }
+        var amount = split(diamonds);
+        if (amount.blocks().signum() == 0 || amount.remainder().signum() == 0) {
+            return List.of(full);
+        }
+        return List.of(Component.translatable("ppltrades.price.mixed.blocks", amount.blocks().toPlainString()),
+                Component.literal("+ ").append(Component.translatable("ppltrades.price.mixed.diamonds",
+                        amount.remainder().toPlainString())));
     }
 
     public static MutableComponent withUnit(double diamonds, PriceCurrency currency) {

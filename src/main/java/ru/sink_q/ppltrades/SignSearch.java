@@ -13,8 +13,10 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import ru.sink_q.ppltrades.compat.jei.PpltradesJeiPlugin;
@@ -31,6 +33,8 @@ public final class SignSearch {
 
     private static final String POCHATOK_ID = "pochatok";
     private static final String SEARCH_COMMAND = "signsearchmask";
+    private static final int BRAND_ACCENT = 0x2DD4BF;
+    private static final int SEARCH_ITEM_COLOR = 0xC6D8E5;
     private static final boolean JEI_LOADED = FabricLoader.getInstance().isModLoaded("jei");
     private static final boolean REI_LOADED = FabricLoader.getInstance().isModLoaded("roughlyenoughitems");
 
@@ -92,24 +96,24 @@ public final class SignSearch {
         }
     }
 
-    /** Запустить поиск предмета по табличкам (Pochatok). Можно вызывать и из окна предмета. */
-    public static void search(ItemStack stack) {
+    /** Запустить поиск по табличкам (Pochatok). Возвращает true, если команда была отправлена. */
+    public static boolean search(ItemStack stack) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) {
-            return;
+            return false;
         }
 
         if (!FabricLoader.getInstance().isModLoaded(POCHATOK_ID)) {
             mc.player.sendOverlayMessage(Component.translatable("ppltrades.message.no_pochatok")
                     .withStyle(ChatFormatting.RED));
-            return;
+            return false;
         }
 
         var dispatcher = ClientCommands.getActiveDispatcher();
         if (dispatcher == null || dispatcher.getRoot().getChild(SEARCH_COMMAND) == null) {
             mc.player.sendOverlayMessage(Component.translatable("ppltrades.message.no_signsearchmask")
                     .withStyle(ChatFormatting.RED));
-            return;
+            return false;
         }
 
         var id = BuiltInRegistries.ITEM.getKey(stack.getItem());
@@ -119,47 +123,38 @@ public final class SignSearch {
         String mask = SignSearchMask.build(vanillaPath, entry == null ? null : entry.mask(), itemName.getString(),
                 PpltradesConfig.get().signSearchAliases.get(id.toString()));
         if (mask == null) {
-            return;
+            return false;
         }
 
         // Клиентская команда Pochatok; Fabric перехватывает её и не отправляет на сервер.
         mc.player.connection.sendCommand(SEARCH_COMMAND + " " + mask);
-        // Pochatok выполняет команду сразу и пишет маску над хотбаром. Это дублирует уведомление справа
-        // сверху, поэтому стираем строку: Pochatok только что сам заменил ею прежнее сообщение.
+        // Pochatok сразу пишет маску над хотбаром. Убираем эту строку перед сообщением в чате.
         mc.gui.hud.setOverlayMessage(Component.empty(), false);
-        showSearchToast(mc, PpltradesConfig.get().searchOverlay, itemName, mask);
+        Component message = searchMessage(PpltradesConfig.get().searchOverlay, itemName, mask);
+        if (message != null) {
+            mc.player.sendSystemMessage(message);
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.AMETHYST_BLOCK_RESONATE, 1.0F, 0.5F));
+        }
+        return true;
     }
 
-    /** Одно уведомление на поиск: новый поиск обновляет его, а не складывает в очередь. */
-    private static final net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId SEARCH_TOAST =
-            new net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId(6000L);
-
-    /**
-     * Уведомление в правом верхнем углу (на тёмной плашке, читается поверх любого фона):
-     * заголовок «Поиск по табличкам», ниже — название предмета и/или реальный фильтр (regex для Pochatok).
-     */
-    static void showSearchToast(Minecraft mc, PpltradesConfig.SearchOverlay mode, Component itemName, String mask) {
-        Component title;
-        Component body;
-        switch (mode) {
-            case OFF -> {
-                return;
-            }
-            case ITEM_NAME -> {
-                title = Component.translatable("ppltrades.message.searching_signs.title");
-                body = itemName.copy().withStyle(ChatFormatting.WHITE);
-            }
-            case FILTER -> {
-                title = Component.translatable("ppltrades.message.searching_signs.title");
-                body = Component.literal(mask).withStyle(ChatFormatting.YELLOW);
-            }
-            default -> { // BOTH
-                title = Component.translatable("ppltrades.message.searching_signs", itemName);
-                body = Component.literal(mask).withStyle(ChatFormatting.YELLOW);
-            }
+    static Component searchMessage(PpltradesConfig.SearchOverlay mode, Component itemName, String mask) {
+        var body = switch (mode) {
+            case OFF -> null;
+            case ITEM_NAME -> Component.translatable("ppltrades.message.searching_signs",
+                    itemName.copy().withColor(SEARCH_ITEM_COLOR));
+            case FILTER -> Component.translatable("ppltrades.message.searching_signs",
+                    Component.literal(mask).withStyle(ChatFormatting.GOLD));
+            case BOTH -> Component.translatable("ppltrades.message.searching_signs.both",
+                    itemName.copy().withColor(SEARCH_ITEM_COLOR), Component.literal(mask).withStyle(ChatFormatting.GOLD));
+        };
+        if (body == null) {
+            return null;
         }
-        net.minecraft.client.gui.components.toasts.SystemToast.addOrUpdate(mc.gui.toastManager(), SEARCH_TOAST,
-                title, body);
+        return Component.empty()
+                .append(Component.literal("[PPLTrades]").withColor(BRAND_ACCENT))
+                .append(" ")
+                .append(body.withStyle(ChatFormatting.WHITE));
     }
 
     /** Предмет под курсором: слот контейнера, затем JEI и REI (список, закладки, окно рецептов). */

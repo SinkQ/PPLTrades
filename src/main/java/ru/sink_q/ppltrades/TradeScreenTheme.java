@@ -1,0 +1,162 @@
+package ru.sink_q.ppltrades;
+
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+
+public final class TradeScreenTheme {
+    public static final int PANEL = 0xEB0B0B0C;
+    public static final int SURFACE = 0xFF161618;
+    public static final int SIDEBAR = 0x281C1C1F;
+    public static final int BORDER = 0xFF303035;
+    public static final int BORDER_HOVER = 0xFF57575F;
+    public static final int ROW_BORDER = 0xFF252529;
+    public static final int TEXT = 0xFFEDEDEF;
+    public static final int MUTED = 0xFFA8A8B1;
+    public static final int DISABLED_TEXT = 0xFF85858F;
+    public static final int ACCENT = 0xFF2DD4BF;
+    public static final int ACCENT_TEXT = 0xFF5EEAD4;
+    public static final int ACCENT_INK = 0xFF04201C;
+    public static final int FOCUS = 0xFF70E8D8;
+    public static final int ERROR = 0xFFFF9E9E;
+    public static final int WARNING_BORDER = 0xFF76515A;
+    public static final int SCROLL_THUMB = 0xFF777780;
+    public static final int CONTROL_HEIGHT = 20;
+    public static final int HEADER_HEIGHT = 36;
+
+    private static final int FIELD = 0xFF101012;
+    private static final int HEADER_SHADE = 0x50101012;
+    private static final int CONTROL = 0xFF1C1C1F;
+    private static final int HOVER = 0xFF26262A;
+
+    public enum ButtonStyle { STANDARD, PRIMARY, NAV, RESET, CLOSE, DANGER, OPTION }
+
+    public record ButtonColors(int fill, int border, int text) {
+    }
+
+    private TradeScreenTheme() {
+    }
+
+    static int highlightFill(boolean selected, boolean hovered) {
+        if (selected) {
+            return hovered ? 0xFF1C3A34 : 0xFF142B27;
+        }
+        return hovered ? HOVER : CONTROL;
+    }
+
+    public static ButtonColors buttonColors(ButtonStyle style, boolean selected, boolean hovered,
+                                            boolean active, boolean dimmed) {
+        int fill = switch (style) {
+            case PRIMARY -> hovered ? ACCENT_TEXT : ACCENT;
+            case NAV -> selected ? (hovered ? ACCENT_TEXT : ACCENT) : hovered ? HOVER : 0x001C1C1F;
+            case RESET -> hovered ? HOVER : 0x401C1C1F;
+            case CLOSE -> hovered ? 0xFF38242B : CONTROL;
+            case DANGER -> hovered ? 0xFF3A2930 : 0xFF2A2227;
+            case OPTION -> hovered ? HOVER : SURFACE;
+            case STANDARD -> highlightFill(selected, hovered);
+        };
+        if (!active) {
+            fill = dimmed ? 0xFF151519 : 0xFF19191E;
+        }
+        int text = !active ? (dimmed ? DISABLED_TEXT : 0xFF92929A) : switch (style) {
+            case PRIMARY -> ACCENT_INK;
+            case NAV -> selected ? ACCENT_INK : hovered ? TEXT : MUTED;
+            case RESET -> hovered ? TEXT : MUTED;
+            case CLOSE -> hovered ? 0xFFFFB4BF : TEXT;
+            case DANGER -> 0xFFF1CACF;
+            default -> selected ? ACCENT_TEXT : TEXT;
+        };
+        int border = switch (style) {
+            case NAV -> selected ? ACCENT : fill;
+            case DANGER -> WARNING_BORDER;
+            case PRIMARY -> active ? ACCENT : BORDER;
+            case RESET -> hovered ? BORDER_HOVER : ROW_BORDER;
+            case CLOSE -> hovered ? WARNING_BORDER : BORDER;
+            default -> hovered ? BORDER_HOVER : BORDER;
+        };
+        return new ButtonColors(fill, dimmed ? 0xFF29292E : border, text);
+    }
+
+    public static void panel(GuiGraphicsExtractor g, int x, int y, int w, int h, int bodyTop) {
+        surface(g, x, y, w, h, PANEL, BORDER);
+        g.fill(x + 1, y + 2, x + w - 1, bodyTop - 1, HEADER_SHADE);
+        g.fill(x + 1, bodyTop - 1, x + w - 1, bodyTop, BORDER);
+    }
+
+    public static void paintButton(GuiGraphicsExtractor g, int x, int y, int w, int h,
+                                   ButtonStyle style, ButtonColors colors, boolean keyboardFocus) {
+        if (style == ButtonStyle.OPTION) {
+            g.fill(x, y, x + w, y + h, colors.fill());
+            if (keyboardFocus) {
+                g.outline(x, y, w, h, FOCUS);
+            }
+        } else {
+            surface(g, x, y, w, h, colors.fill(), keyboardFocus ? FOCUS : colors.border());
+            if (keyboardFocus) {
+                roundedOutline(g, x - 2, y - 2, w + 4, h + 4, FOCUS);
+            }
+        }
+    }
+
+    public static void closeIcon(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+        int size = 8;
+        int left = x + (w - size) / 2;
+        int top = y + (h - size) / 2;
+        for (int i = 0; i < size - 1; i++) {
+            int opposite = size - 2 - i;
+            g.fill(left + i, top + i, left + i + 2, top + i + 2, color);
+            g.fill(left + opposite, top + i, left + opposite + 2, top + i + 2, color);
+        }
+    }
+
+    public static void toggle(GuiGraphicsExtractor g, int x, int y, boolean selected, boolean active) {
+        roundedFill(g, x, y, 16, 8, active && selected ? ACCENT : 0xFF62626C);
+        roundedFill(g, x + (selected ? 10 : 2), y + 2, 4, 4, active && selected ? ACCENT_INK : TEXT);
+    }
+
+    public static void field(GuiGraphicsExtractor g, int x, int y, int w, int h, boolean focused, boolean hovered) {
+        surface(g, x, y, w, h, FIELD, focused ? FOCUS : hovered ? BORDER_HOVER : BORDER);
+    }
+
+    public static void scrollbar(GuiGraphicsExtractor g, int x, int top, int bottom, int thumbTop, int thumbHeight,
+                                 boolean hovered) {
+        g.fill(x, top, x + 2, bottom, ROW_BORDER);
+        g.fill(x, thumbTop, x + 2, thumbTop + thumbHeight, hovered ? FOCUS : SCROLL_THUMB);
+    }
+
+    public static void surface(GuiGraphicsExtractor g, int x, int y, int w, int h, int fill, int border) {
+        roundedFill(g, x, y, w, h, fill);
+        if ((border >>> 24) != 0) {
+            roundedOutline(g, x, y, w, h, border);
+        }
+    }
+
+    private static void roundedFill(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+        if ((color >>> 24) == 0) {
+            return;
+        }
+        if (w < 5 || h < 5) {
+            g.fill(x, y, x + w, y + h, color);
+            return;
+        }
+        // Disjoint strips keep the opacity uniform across translucent panels.
+        g.fill(x + 2, y, x + w - 2, y + 1, color);
+        g.fill(x + 1, y + 1, x + w - 1, y + 2, color);
+        g.fill(x, y + 2, x + w, y + h - 2, color);
+        g.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, color);
+        g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+    }
+
+    private static void roundedOutline(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+        if (w < 5 || h < 5) {
+            g.outline(x, y, w, h, color);
+            return;
+        }
+        g.fill(x + 2, y, x + w - 2, y + 1, color);
+        g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+        g.fill(x, y + 2, x + 1, y + h - 2, color);
+        g.fill(x + w - 1, y + 2, x + w, y + h - 2, color);
+        g.fill(x + 1, y + 1, x + 2, y + 2, color);
+        g.fill(x + w - 2, y + 1, x + w - 1, y + 2, color);
+        g.fill(x + 1, y + h - 2, x + 2, y + h - 1, color);
+        g.fill(x + w - 2, y + h - 2, x + w - 1, y + h - 1, color);
+    }
+}

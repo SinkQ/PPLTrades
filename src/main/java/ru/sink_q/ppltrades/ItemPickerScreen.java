@@ -1,275 +1,430 @@
 package ru.sink_q.ppltrades;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import net.minecraft.ChatFormatting;
-import net.minecraft.client.Minecraft;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
-import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.item.CreativeModeTabs;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.enchantment.Enchantment;
-import net.minecraft.world.item.enchantment.ItemEnchantments;
+import ru.sink_q.ppltrades.ItemPickerCatalog.Category;
+import ru.sink_q.ppltrades.ItemPickerCatalog.Entry;
+import ru.sink_q.ppltrades.ItemPickerLayout.Grid;
+import ru.sink_q.ppltrades.ItemPickerLayout.Rect;
+import ru.sink_q.ppltrades.ItemPickerLayout.Results;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-/**
- * Список всех предметов с поиском — для тех, у кого нет JEI/REI. Оформлен как окно предмета (I):
- * та же панель, заголовок и ряд кнопок внизу. Клик открывает окно предмета, правый клик ищет по табличкам.
- * Варианты (книги с чарами, зелья) берутся из вкладки поиска творческого режима, у каждой свои цены.
- */
+import static ru.sink_q.ppltrades.TradeScreenTheme.*;
+
 public final class ItemPickerScreen extends Screen {
-    // размеры и цвета — как в ItemInfoScreen
-    private static final int WIDTH = 380;
-    private static final int CELL = 18;
-    private static final int C_TEXT = 0xFFE6E6E6;
-    private static final int C_MUTED = 0xFF8A8A8A;
-    private static final int C_ACCENT = 0xFF2DD4BF;
-    private static final int C_PANEL = 0xC0101012;
-    private static final int C_BORDER = 0xFF2A2A2E;
-    private static final int C_CELL = 0x18FFFFFF;
-    private static final int C_HOVER = 0x402DD4BF;
-    private static final ItemStack ICON = new ItemStack(Items.SPYGLASS);
+    private static final ItemPickerCatalog.CategoryIcons CATEGORY_ICONS = new ItemPickerCatalog.CategoryIcons();
+    private static final ItemPickerHistory HISTORY = new ItemPickerHistory(
+            FabricLoader.getInstance().getConfigDir().resolve("ppltrades-recent-items.json"));
+    private static final int ICON_SIZE = 11;
+    private static final int ICON_STEP = 4;
+    private static final int LABEL_INSET = 26;
 
-    // Запрос и фильтр сохраняются между открытиями, как поиск в творческом инвентаре.
     private static String lastQuery = "";
     private static boolean lastPricedOnly;
 
-    private record Entry(ItemStack stack, String haystack, String priceKey) {
-    }
-
     private final Screen parent;
-    private List<Entry> all;
+    private final List<PickerButton> categoryButtons = new ArrayList<>();
+    private Category category = Category.ALL;
+    private List<Entry> catalog;
     private List<Entry> shown = List.of();
-    private EditBox search;
+    private List<ItemStack> recent = List.of();
+    private Map<Category, List<ItemStack>> icons;
+    private Set<String> priceKeys = Set.of();
+
+    private ItemPickerLayout layout;
+    private TradeEditBox search;
+    private PickerButton clear;
+    private PickerButton price;
+    private PickerButton toggle;
+    private boolean categoryMenuOpen;
+    private Runnable pending;
     private int scroll;
-    private int left, gridLeft, gridTop, columns, rows;
-    private ItemStack hovered = ItemStack.EMPTY;
+    private int dragOffset = -1;
+    private Component count;
+    private boolean stackedHeading;
+    private int headingHeight;
 
     public ItemPickerScreen(Screen parent) {
-        super(Component.translatable("ppltrades.picker.title"));
+        super(text("title"));
         this.parent = parent;
-    }
-
-    /** Нижняя граница панели (под ней ряд кнопок), как в окне предмета. */
-    private int panelBottom() {
-        return height - 32;
     }
 
     @Override
     protected void init() {
-        left = (width - WIDTH) / 2;
-        int top = 12;
-        search = new EditBox(font, left, top + 26, WIDTH, 16, Component.translatable("ppltrades.picker.search"));
-        search.setHint(Component.translatable("ppltrades.picker.search").withStyle(ChatFormatting.DARK_GRAY));
+        layout = ItemPickerLayout.forScreen(width, height, font.lineHeight);
+        categoryMenuOpen = false;
+        dragOffset = -1;
+        categoryButtons.clear();
+        if (catalog == null || catalog.isEmpty()) {
+            catalog = buildCatalog();
+            icons = CATEGORY_ICONS.get(catalog, new Random());
+        }
+        recent = HISTORY.items(registryContext());
+        priceKeys = PriceApi.priceKeys();
+        refilter(false);
+
+        Component closeLabel = Component.translatable("ppltrades.config.close");
+        addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
+        Rect field = layout.search();
+        Component searchLabel = text("search");
+        search = new TradeEditBox(font, field.x(), field.y(), field.width(), field.height(), searchLabel);
+        search.setHint(searchLabel.copy().withColor(MUTED));
         search.setMaxLength(64);
         search.setValue(lastQuery);
-        search.setResponder(q -> {
-            lastQuery = q;
-            scroll = 0;
-            refilter();
+        search.setResponder(query -> {
+            lastQuery = query;
+            refilter(true);
         });
         addRenderableWidget(search);
-        setInitialFocus(search);
-
-        columns = WIDTH / CELL;
-        gridLeft = left + (WIDTH - columns * CELL) / 2;
-        gridTop = top + 50;
-        rows = Math.max(1, (panelBottom() - 16 - gridTop) / CELL);
-
-        int by = height - 26;
-        int gap = 6;
-        int bw = (WIDTH - 2 * gap) / 3;
-        addRenderableWidget(Button.builder(pricedLabel(), b -> {
-            lastPricedOnly = !lastPricedOnly;
-            b.setMessage(pricedLabel());
-            scroll = 0;
-            refilter();
-        }).bounds(left, by, bw, 20)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.picker.filter.tooltip"))).build());
-        addRenderableWidget(Button.builder(Component.translatable("ppltrades.picker.clear"), b -> {
+        clear = addButton(layout.clear(), text("clear"), Control.CLEAR, null, () -> {
             search.setValue("");
-            setFocused(search);
-        }).bounds(left + bw + gap, by, bw, 20).build());
-        addRenderableWidget(Button.builder(Component.translatable("gui.back"), b -> onClose())
-                .bounds(left + 2 * (bw + gap), by, WIDTH - 2 * (bw + gap), 20).build());
+            setInitialFocus(search);
+        });
+        clear.setTooltip(Tooltip.create(text("clear")));
+        price = addButton(layout.price(), text("priced"), Control.PRICE, null, () -> {
+            lastPricedOnly = !lastPricedOnly;
+            refilter(true);
+        });
+        price.setTooltip(Tooltip.create(text("filter.tooltip")));
 
-        if (all == null) {
-            all = buildEntries();
+        toggle = layout.compact()
+                ? addButton(layout.categoryToggle(), category.label(), Control.TOGGLE, null, () -> showCategoryMenu(true))
+                : null;
+        if (toggle != null) {
+            toggle.setTooltip(Tooltip.create(category.label()));
         }
-        refilter();
+        Category[] categories = Category.values();
+        for (int i = 0; i < categories.length; i++) {
+            Category target = categories[i];
+            PickerButton button = addButton(layout.categories().get(i), target.label(), Control.CATEGORY, target,
+                    () -> selectCategory(target));
+            button.setTooltip(Tooltip.create(target.label()));
+            button.visible = !layout.compact();
+            categoryButtons.add(button);
+        }
+        setInitialFocus(search);
     }
 
-    private static Component pricedLabel() {
-        return Component.translatable(lastPricedOnly ? "ppltrades.picker.priced" : "ppltrades.picker.all");
+    private PickerButton addButton(Rect bounds, Component label, Control control, Category target, Runnable action) {
+        return addRenderableWidget(new PickerButton(bounds, label, control, target, () -> pending = action));
     }
 
-    /** Все предметы с вариантами из вкладки поиска творческого режима; без мира — по одному на предмет. */
-    private static List<Entry> buildEntries() {
-        Minecraft mc = Minecraft.getInstance();
-        Collection<ItemStack> stacks = null;
-        if (mc.level != null) {
+    private void selectCategory(Category target) {
+        if (category != target) {
+            category = target;
+            refilter(true);
+        }
+        if (categoryMenuOpen) {
+            toggle.setMessage(category.label());
+            toggle.setTooltip(Tooltip.create(category.label()));
+            showCategoryMenu(false);
+        }
+    }
+
+    private void showCategoryMenu(boolean open) {
+        categoryMenuOpen = open;
+        search.visible = !open;
+        clear.visible = !open;
+        price.visible = !open;
+        toggle.visible = !open;
+        for (PickerButton button : categoryButtons) {
+            button.visible = open;
+        }
+        setInitialFocus(open ? categoryButtons.get(category.ordinal()) : toggle);
+    }
+
+    private HolderLookup.Provider registryContext() {
+        if (minecraft.level != null) {
+            return minecraft.level.registryAccess();
+        }
+        var connection = minecraft.getConnection();
+        return connection == null ? null : connection.registryAccess();
+    }
+
+    private List<Entry> buildCatalog() {
+        if (minecraft.level != null) {
             try {
-                CreativeModeTabs.tryRebuildTabContents(mc.level.enabledFeatures(), false, mc.level.registryAccess());
-                stacks = CreativeModeTabs.searchTab().getDisplayItems();
-            } catch (RuntimeException e) {
-                Ppltrades.LOGGER.warn("Не удалось получить предметы творческого режима", e);
-            }
-        }
-        if (stacks == null || stacks.isEmpty()) {
-            stacks = BuiltInRegistries.ITEM.stream().filter(i -> i != Items.AIR).map(ItemStack::new).toList();
-        }
-        List<Entry> out = new ArrayList<>(stacks.size());
-        for (ItemStack stack : stacks) {
-            StringBuilder text = new StringBuilder(stack.getHoverName().getString()).append('\n')
-                    .append(BuiltInRegistries.ITEM.getKey(stack.getItem()));
-            ItemEnchantments enchants = stack.get(DataComponents.STORED_ENCHANTMENTS);
-            if (enchants != null) {
-                for (var e : enchants.entrySet()) {
-                    text.append('\n').append(Enchantment.getFullname(e.getKey(), e.getIntValue()).getString());
+                var features = minecraft.level.enabledFeatures();
+                CreativeModeTabs.tryRebuildTabContents(features, false, minecraft.level.registryAccess());
+                Collection<ItemStack> creative = CreativeModeTabs.searchTab().getDisplayItems();
+                if (!creative.isEmpty()) {
+                    List<ItemStack> stacks = new ArrayList<>(creative);
+                    Set<Item> listed = creative.stream().map(ItemStack::getItem).collect(Collectors.toSet());
+                    availableItems()
+                            .filter(item -> item.isEnabled(features) && !listed.contains(item))
+                            .filter(item -> !"minecraft".equals(BuiltInRegistries.ITEM.getKey(item).getNamespace()))
+                            .map(Item::getDefaultInstance).forEach(stacks::add);
+                    return ItemPickerCatalog.entries(stacks);
                 }
+            } catch (RuntimeException failure) {
+                Ppltrades.LOGGER.warn("Не удалось получить предметы творческого режима", failure);
             }
-            out.add(new Entry(stack, text.toString().toLowerCase(Locale.ROOT), ItemVariants.priceKey(stack)));
         }
-        return out;
+        return ItemPickerCatalog.entries(availableItems()
+                .filter(item -> item != Items.AIR).map(Item::getDefaultInstance).toList());
     }
 
-    private void refilter() {
-        String[] words = lastQuery.toLowerCase(Locale.ROOT).trim().split("\\s+");
-        List<Entry> result = new ArrayList<>();
-        outer:
-        for (Entry e : all) {
-            if (lastPricedOnly && !hasPrices(e)) {
-                continue;
+    private static Stream<Item> availableItems() {
+        // Before registry synchronization, some item holders may not yet have their default components.
+        return BuiltInRegistries.ITEM.listElements()
+                .filter(Holder.Reference::areComponentsBound).map(Holder.Reference::value);
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        Set<String> snapshot = PriceApi.priceKeys();
+        if (snapshot != priceKeys) {
+            boolean changed = !snapshot.equals(priceKeys);
+            priceKeys = snapshot;
+            if (changed) {
+                refilter(false);
             }
-            for (String w : words) {
-                if (!w.isEmpty() && !e.haystack().contains(w)) {
-                    continue outer;
-                }
-            }
-            result.add(e);
         }
-        shown = result;
-        scroll = Math.min(scroll, maxScroll());
+        List<ItemStack> history = HISTORY.items(registryContext());
+        if (history != recent) {
+            recent = history;
+            scroll = results().scroll();
+        }
     }
 
-    private static boolean hasPrices(Entry e) {
-        return e.priceKey() != null && PriceApi.getPrices(e.priceKey()) != null;
+    private void refilter(boolean resetScroll) {
+        shown = ItemPickerCatalog.filter(catalog, category, lastQuery, lastPricedOnly, priceKeys);
+        count = Component.translatable("ppltrades.picker.subtitle", shown.size(), catalog.size());
+        stackedHeading = font.width(category.label()) + font.width(count) + 16 > layout.contentWidth();
+        headingHeight = (stackedHeading ? 2 : 1) * font.lineHeight + 8;
+        scroll = results(resetScroll ? 0 : scroll).scroll();
     }
 
-    private int maxScroll() {
-        int totalRows = (shown.size() + columns - 1) / columns;
-        return Math.max(0, totalRows - rows);
+    private Results results() {
+        return results(scroll);
     }
 
-    // --- отрисовка --------------------------------------------------------------------------------
+    private Results results(int offset) {
+        return layout.positionResults(recent.size(), shown.size(), font.lineHeight, headingHeight, offset);
+    }
 
-    /** Панель рисуется вместе с фоном — до кнопок, иначе полупрозрачная заливка их затемняет. */
     @Override
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-        super.extractBackground(g, mouseX, mouseY, partialTick);
-        g.fill(left - 6, 6, left + WIDTH + 6, panelBottom(), C_PANEL);
-        g.outline(left - 6, 6, WIDTH + 12, panelBottom() - 6, C_BORDER);
+        if (minecraft.level == null) {
+            super.extractBackground(g, mouseX, mouseY, partialTick);
+        }
+        Rect bounds = layout.panel();
+        panel(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), layout.bodyTop());
+        if (!categoryMenuOpen) {
+            Rect viewport = layout.results();
+            if (layout.stacked()) {
+                g.fill(viewport.x(), viewport.y() - 1, viewport.right(), viewport.y(), ROW_BORDER);
+            } else {
+                g.fill(bounds.x() + 1, viewport.y(), viewport.x() - 1, viewport.bottom(), SIDEBAR);
+                g.fill(viewport.x() - 1, viewport.y(), viewport.x(), viewport.bottom(), ROW_BORDER);
+            }
+        }
     }
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
-        int top = 12;
-        g.item(ICON, left, top);
-        g.text(font, title, left + 22, top, C_TEXT, true);
-        g.text(font, Component.translatable("ppltrades.picker.subtitle", shown.size(), all.size()),
-                left + 22, top + 10, C_MUTED, false);
+        Rect close = layout.close();
+        g.text(font, title, close.right() + 8, close.y() + (close.height() - font.lineHeight) / 2, TEXT, false);
+        if (categoryMenuOpen || layout.results().height() == 0) {
+            return;
+        }
 
-        hovered = ItemStack.EMPTY;
+        Results position = results();
+        Rect clip = position.clip();
+        int x = position.textX();
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
+        g.text(font, text("recent"), x, position.historyTitleY(), TEXT, false);
+        if (recent.isEmpty()) {
+            g.text(font, text("recent.empty"), x, position.history().y(), MUTED, false);
+        } else {
+            drawGrid(g, position.history(), clip, recent::get,
+                    i -> hasPrice(ItemVariants.priceKey(recent.get(i))), mouseX, mouseY);
+        }
+
+        int y = position.categoryTitleY();
+        surface(g, x, y, layout.contentWidth(), headingHeight, SURFACE, ROW_BORDER);
+        int labelWidth = stackedHeading ? layout.contentWidth() - 12
+                : layout.contentWidth() - font.width(count) - 16;
+        String heading = fit(category.label(), Math.max(1, labelWidth));
+        g.text(font, heading, x + 6, y + 4, TEXT, false);
+        g.text(font, count, x + layout.contentWidth() - font.width(count) - 6,
+                y + 4 + (stackedHeading ? font.lineHeight : 0), MUTED, false);
         if (shown.isEmpty()) {
-            g.centeredText(font, Component.translatable("ppltrades.picker.empty"), left + WIDTH / 2, gridTop + 24, C_MUTED);
+            g.text(font, text("empty"), x, position.items().y(), MUTED, false);
+        } else {
+            drawGrid(g, position.items(), clip, i -> shown.get(i).stack(),
+                    i -> shown.get(i).hasPrice(priceKeys), mouseX, mouseY);
         }
-        int first = scroll * columns;
-        int last = Math.min(shown.size(), first + rows * columns);
-        for (int i = first; i < last; i++) {
-            Entry e = shown.get(i);
-            int x = gridLeft + ((i - first) % columns) * CELL;
-            int y = gridTop + ((i - first) / columns) * CELL;
-            boolean over = mouseX >= x && mouseX < x + CELL && mouseY >= y && mouseY < y + CELL;
-            g.fill(x + 1, y + 1, x + CELL - 1, y + CELL - 1, over ? C_HOVER : C_CELL);
-            if (over) {
-                hovered = e.stack();
-            }
-            g.item(e.stack(), x + 1, y + 1);
-            if (hasPrices(e)) {
-                g.fill(x + CELL - 4, y + 2, x + CELL - 2, y + 4, C_ACCENT); // есть цены
-            }
-        }
+        g.disableScissor();
 
-        // полоса прокрутки справа от сетки
-        int max = maxScroll();
-        if (max > 0) {
-            int trackTop = gridTop, trackBottom = gridTop + rows * CELL;
-            int thumb = Math.max(12, (trackBottom - trackTop) * rows / (rows + max));
-            int ty = trackTop + (trackBottom - trackTop - thumb) * scroll / max;
-            int sx = left + WIDTH + 2;
-            g.fill(sx, trackTop, sx + 2, trackBottom, 0x30FFFFFF);
-            g.fill(sx, ty, sx + 2, ty + thumb, 0xA0FFFFFF);
+        if (position.maxScroll() > 0) {
+            Rect track = position.track();
+            Rect thumb = position.thumb();
+            scrollbar(g, thumb.x(), track.y(), track.bottom(), thumb.y(), thumb.height(),
+                    dragOffset >= 0 || track.contains(mouseX, mouseY));
         }
-
-        g.text(font, Component.translatable("ppltrades.picker.hint"), left, panelBottom() - 12, C_MUTED, false);
+        ItemStack hovered = stackAt(position, mouseX, mouseY);
         if (!hovered.isEmpty()) {
             g.setTooltipForNextFrame(font, hovered, mouseX, mouseY);
         }
     }
 
-    // --- ввод -------------------------------------------------------------------------------------
+    private void drawGrid(GuiGraphicsExtractor g, Grid grid, Rect clip, IntFunction<ItemStack> stackAt,
+                          IntPredicate priced, int mouseX, int mouseY) {
+        int hover = grid.hit(clip, mouseX, mouseY);
+        for (int i = grid.firstVisible(clip); i < grid.endVisible(clip); i++) {
+            Rect cell = grid.cell(i);
+            boolean hovered = i == hover;
+            boolean hasPrice = priced.test(i);
+            fill(g, cell, hasPrice || hovered ? highlightFill(hasPrice, hovered) : SURFACE);
+            g.item(stackAt.apply(i), cell.x() + (cell.width() - 16) / 2, cell.y() + (cell.height() - 16) / 2);
+        }
+    }
+
+    private boolean hasPrice(String key) {
+        return key != null && priceKeys.contains(key);
+    }
+
+    private ItemStack stackAt(Results position, double x, double y) {
+        int historyIndex = position.history().hit(position.clip(), x, y);
+        if (historyIndex >= 0) {
+            return recent.get(historyIndex);
+        }
+        int itemIndex = position.items().hit(position.clip(), x, y);
+        return itemIndex >= 0 ? shown.get(itemIndex).stack() : ItemStack.EMPTY;
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (finishInput(super.mouseClicked(event, doubleClick))) {
+            return true;
+        }
+        if (categoryMenuOpen) {
+            if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+                showCategoryMenu(false);
+            }
+            return true;
+        }
+        Results position = results();
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT
+                && position.maxScroll() > 0 && position.track().contains(event.x(), event.y())) {
+            dragOffset = event.y() >= position.thumb().y() && event.y() < position.thumb().bottom()
+                    ? (int) event.y() - position.thumb().y() : position.thumb().height() / 2;
+            dragThumb(position, event.y());
+            return true;
+        }
+        ItemStack stack = stackAt(position, event.x(), event.y());
+        if (stack.isEmpty()) {
+            return false;
+        }
+        var context = registryContext();
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            HISTORY.record(stack, context);
+            recent = HISTORY.items(context);
+            if (scroll > 0) {
+                // Keep the same result row in view if opening the card enlarged the history section.
+                int previousItemsY = position.items().y() + position.scroll();
+                scroll = results(scroll + results(0).items().y() - previousItemsY).scroll();
+            }
+            minecraft.gui.setScreen(new ItemInfoScreen(this, stack.copy()));
+            return true;
+        }
+        if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
+            if (SignSearch.search(stack)) {
+                HISTORY.record(stack, context);
+                if (minecraft.gui.screen() == this) {
+                    onClose();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        if (scrollY != 0 && maxScroll() > 0) {
-            int step = Minecraft.getInstance().hasShiftDown() ? rows : 1;
-            scroll = Math.clamp(scroll - (int) Math.signum(scrollY) * step, 0, maxScroll());
+        Results position = results();
+        if (!categoryMenuOpen && layout.results().contains(mouseX, mouseY)
+                && scrollY != 0 && position.maxScroll() > 0) {
+            int step = minecraft.hasShiftDown() ? layout.results().height() : ItemPickerLayout.PITCH;
+            scroll = Math.clamp(scroll - (int) Math.signum(scrollY) * step, 0, position.maxScroll());
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
     }
 
     @Override
-    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        if (super.mouseClicked(event, doubleClick)) {
+    public boolean mouseDragged(MouseButtonEvent event, double deltaX, double deltaY) {
+        if (dragOffset >= 0 && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            dragThumb(results(), event.y());
             return true;
         }
-        ItemStack stack = stackAt(event.x(), event.y());
-        if (stack.isEmpty()) {
-            return false;
-        }
-        // В 26.3 кнопки нумеруются с 1 (левая = 1, правая = 3), а не как в GLFW: только константы.
-        if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) { // поиск по табличкам, назад в игру к подсветке
-            onClose();
-            SignSearch.search(stack);
-        } else if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-            minecraft.gui.setScreen(new ItemInfoScreen(this, stack.copy()));
-        }
-        return true;
+        return super.mouseDragged(event, deltaX, deltaY);
     }
 
-    private ItemStack stackAt(double mx, double my) {
-        int col = (int) Math.floor((mx - gridLeft) / CELL);
-        int row = (int) Math.floor((my - gridTop) / CELL);
-        if (col < 0 || col >= columns || row < 0 || row >= rows) {
-            return ItemStack.EMPTY;
+    @Override
+    public boolean mouseReleased(MouseButtonEvent event) {
+        if (dragOffset >= 0 && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            dragOffset = -1;
+            return true;
         }
-        int i = (scroll + row) * columns + col;
-        return i < shown.size() ? shown.get(i).stack() : ItemStack.EMPTY;
+        return super.mouseReleased(event);
+    }
+
+    private void dragThumb(Results position, double y) {
+        int travel = position.track().height() - position.thumb().height();
+        if (travel > 0) {
+            double fraction = (y - dragOffset - position.track().y()) / travel;
+            scroll = (int) Math.round(Math.clamp(fraction, 0, 1) * position.maxScroll());
+        }
+    }
+
+    @Override
+    public boolean keyPressed(KeyEvent event) {
+        if (categoryMenuOpen && event.key() == InputConstants.KEY_ESCAPE) {
+            showCategoryMenu(false);
+            return true;
+        }
+        return finishInput(super.keyPressed(event));
+    }
+
+    private boolean finishInput(boolean handled) {
+        if (pending != null) {
+            Runnable action = pending;
+            pending = null;
+            action.run();
+            return true;
+        }
+        return handled;
     }
 
     @Override
@@ -280,5 +435,122 @@ public final class ItemPickerScreen extends Screen {
     @Override
     public boolean isPauseScreen() {
         return false;
+    }
+
+    private String fit(Component label, int availableWidth) {
+        if (font.width(label) <= availableWidth) {
+            return label.getString();
+        }
+        return font.plainSubstrByWidth(label.getString(), Math.max(0, availableWidth - font.width("…"))) + "…";
+    }
+
+    private static Component text(String key) {
+        return Component.translatable("ppltrades.picker." + key);
+    }
+
+    private static void fill(GuiGraphicsExtractor g, Rect rect, int color) {
+        g.fill(rect.x(), rect.y(), rect.right(), rect.bottom(), color);
+    }
+
+    private enum Control {
+        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY
+    }
+
+    private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
+    }
+
+    private CategoryLabel layoutCategoryLabel(Category target, Component label, Rect bounds) {
+        int available = Math.max(1, bounds.width() - LABEL_INSET - 3);
+        List<FormattedCharSequence> lines = font.split(label, available);
+        if (lines.size() > 2 || !wordsFit(label, available)) {
+            label = target.shortLabel();
+            lines = font.split(label, available);
+        }
+        if (lines.size() > 2 || !wordsFit(label, available) || lines.size() * font.lineHeight > bounds.height() - 2) {
+            float scale = Math.min(available / (float) Math.max(1, font.width(label)),
+                    (bounds.height() - 2) / (float) font.lineHeight);
+            return new CategoryLabel(List.of(label.getVisualOrderText()), Math.min(1f, scale));
+        }
+        return new CategoryLabel(lines, 1f);
+    }
+
+    private boolean wordsFit(Component label, int width) {
+        for (String word : label.getString().split(" ")) {
+            if (font.width(word) > width) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private final class PickerButton extends Button {
+        private final Control control;
+        private final Category target;
+        private final CategoryLabel categoryLabel;
+
+        PickerButton(Rect bounds, Component label, Control control, Category target, Runnable action) {
+            super(bounds.x(), bounds.y(), bounds.width(), bounds.height(), label, ignored -> action.run(), DEFAULT_NARRATION);
+            this.control = control;
+            this.target = target;
+            this.categoryLabel = target == null ? null : layoutCategoryLabel(target, label, bounds);
+        }
+
+        @Override
+        protected void extractContents(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
+            boolean selected = control == Control.PRICE ? lastPricedOnly : target != null && target == category;
+            ButtonStyle style = switch (control) {
+                case CLOSE -> ButtonStyle.CLOSE;
+                case CLEAR -> ButtonStyle.RESET;
+                case CATEGORY, TOGGLE -> ButtonStyle.NAV;
+                case PRICE -> ButtonStyle.STANDARD;
+            };
+            boolean marked = control == Control.TOGGLE || selected;
+            var colors = buttonColors(style, marked, isHovered(), active, false);
+            paintButton(g, getX(), getY(), getWidth(), getHeight(), style, colors,
+                    active && isFocused() && minecraft.getLastInputType().isKeyboard());
+            int color = colors.text();
+            int y = getY() + (getHeight() - font.lineHeight + 1) / 2;
+            switch (control) {
+                case CLOSE, CLEAR -> closeIcon(g, getX(), getY(), getWidth(), getHeight(), color);
+                case PRICE -> {
+                    toggle(g, getX() + 6, getY() + (getHeight() - 8) / 2, selected, active);
+                    g.text(font, fit(getMessage(), getWidth() - 31), getX() + 27, y, color, false);
+                }
+                case TOGGLE -> {
+                    int available = getWidth() - 22;
+                    Component label = font.width(getMessage()) <= available ? getMessage() : category.shortLabel();
+                    g.text(font, fit(label, available), getX() + 7, y, color, false);
+                    for (int dx = -3; dx <= 3; dx++) {
+                        g.fill(getRight() - 10 + dx, y + 5 - Math.abs(dx),
+                                getRight() - 9 + dx, y + 6 - Math.abs(dx), color);
+                    }
+                }
+                case CATEGORY -> drawCategory(g, color);
+            }
+        }
+
+        private void drawCategory(GuiGraphicsExtractor g, int color) {
+            g.enableScissor(getX() + 3, getY() + 1, getRight() - 1, getBottom() - 1);
+            List<ItemStack> examples = icons.get(target);
+            for (int i = 0; i < examples.size(); i++) {
+                g.pose().pushMatrix();
+                g.pose().translate(getX() + 4 + i * ICON_STEP, getY() + (getHeight() - ICON_SIZE) / 2);
+                g.pose().scale(ICON_SIZE / 16f);
+                g.item(examples.get(i), 0, 0);
+                g.pose().popMatrix();
+            }
+
+            float textHeight = categoryLabel.lines().size() * font.lineHeight * categoryLabel.scale();
+            g.pose().pushMatrix();
+            g.pose().translate(getX() + LABEL_INSET, getY() + Math.round((getHeight() - textHeight) / 2));
+            g.pose().scale(categoryLabel.scale());
+            int y = 0;
+            for (FormattedCharSequence line : categoryLabel.lines()) {
+                g.text(font, line, 0, y, color, false);
+                y += font.lineHeight;
+            }
+            g.pose().popMatrix();
+            g.disableScissor();
+        }
     }
 }

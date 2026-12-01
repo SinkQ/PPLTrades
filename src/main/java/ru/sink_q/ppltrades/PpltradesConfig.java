@@ -85,7 +85,7 @@ public final class PpltradesConfig {
     public TrendMode trend = TrendMode.FULL;
 
     // --- поиск по табличкам ----------------------------------------------------------------------
-    /** Что писать над хотбаром после запуска поиска по табличкам. */
+    /** Что писать в чат после запуска поиска по табличкам. */
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
