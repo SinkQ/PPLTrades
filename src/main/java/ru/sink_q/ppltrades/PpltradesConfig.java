@@ -91,6 +91,10 @@ public final class PpltradesConfig {
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
     public boolean dealHints = true;
+    /** Сдвиг панели оценки сделки от места по умолчанию (перетаскивание мышью) и её масштаб (колесо). */
+    public int dealPanelX = 0;
+    public int dealPanelY = 0;
+    public double dealPanelScale = 1.0;
 
     // --- сеть ------------------------------------------------------------------------------------
     /** Писать в чат, если сервер цен недоступен. */

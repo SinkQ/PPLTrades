@@ -1,6 +1,8 @@
 package ru.sink_q.ppltrades.sign;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenMouseEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -53,6 +55,8 @@ final class DealPanel extends AbstractWidget {
     private static final int HIST_H = 26;
     private static final int SPARK_H = 24;
     private static final int CHEST_WIDTH = 176;
+    /** С какой уверенностью название с таблички считается распознанным (как в подсказке к табличке). */
+    private static final double MIN_NAME_CONFIDENCE = 0.55;
 
     private static final int C_BG = 0xE0101418;
     private static final int C_BORDER = 0xFF3C4650;
@@ -67,6 +71,16 @@ final class DealPanel extends AbstractWidget {
 
     /** Свёрнута ли панель: запоминается до перезапуска игры. */
     private static boolean collapsed;
+
+    static final double MIN_SCALE = 0.5;
+    static final double MAX_SCALE = 2.0;
+    private static final int DRAG_THRESHOLD = 3;
+    /** Место и размер, которые выбрал игрок (сдвиг от места по умолчанию); общие для всех бочек. */
+    private static int offsetX;
+    private static int offsetY;
+    private static double scale = 1;
+    private static boolean loaded;
+    private static boolean dirty;
 
     private enum Status { WAITING, NO_ITEM, NO_PRICE, READY }
 
@@ -115,8 +129,17 @@ final class DealPanel extends AbstractWidget {
 
     // --- отрисовка ---
     private GuiGraphicsExtractor g;
+    /** Курсор в координатах панели (с учётом масштаба) и на экране — для подсказок. */
     private int mouseX;
     private int mouseY;
+    private int realMouseX;
+    private int realMouseY;
+    private boolean pressed;
+    private boolean moved;
+    private double pressX;
+    private double pressY;
+    private int startOffsetX;
+    private int startOffsetY;
     private Rect headerRect;
     private final List<AltHit> altHits = new ArrayList<>();
     private boolean compact;
@@ -136,7 +159,21 @@ final class DealPanel extends AbstractWidget {
         if (barrel == null || widgets.stream().anyMatch(w -> w instanceof DealPanel)) {
             return;
         }
-        widgets.add(new DealPanel(screen, barrel));
+        if (!loaded) {
+            loaded = true;
+            var config = ru.sink_q.ppltrades.PpltradesConfig.get();
+            offsetX = config.dealPanelX;
+            offsetY = config.dealPanelY;
+            double s = config.dealPanelScale;
+            scale = Double.isFinite(s) ? Math.max(MIN_SCALE, Math.min(MAX_SCALE, s)) : 1;
+        }
+        DealPanel panel = new DealPanel(screen, barrel);
+        widgets.add(panel);
+        ScreenMouseEvents.allowMouseClick(screen).register((s, event) -> !panel.panelPress(event));
+        ScreenMouseEvents.allowMouseDrag(screen).register((s, event, dx, dy) -> !panel.panelDrag(event));
+        ScreenMouseEvents.allowMouseRelease(screen).register((s, event) -> !panel.panelRelease(event));
+        ScreenMouseEvents.allowMouseScroll(screen).register((s, mx, my, h, v) -> !panel.panelScroll(mx, my, v));
+        ScreenEvents.remove(screen).register(s -> panel.panelClosed());
     }
 
     // =============================================================================================
@@ -204,33 +241,32 @@ final class DealPanel extends AbstractWidget {
         own = DealMath.sameSeller(seller, player);
         offerText = offer == null ? null : lines.get(offer.line()).substring(offer.start(), offer.end()).strip();
 
-        if (counts.isEmpty()) {
+        // Товар — тот, что написан на табличке. Содержимое бочки бывает декорацией (золотое яблоко
+        // «нет в наличии», заполнитель для красоты), поэтому на него смотрим, только если название
+        // не распознано, и при равных шансах предпочитаем то, что действительно лежит в бочке.
+        String chosen = null;
+        if (!parts.name().isEmpty()) {
+            List<ItemNameIndex.Match> found = SignNames.index().search(parts.name(), false,
+                    k -> SignNames.popularity(k) + (counts.containsKey(k) ? 0.25 : 0), 6);
+            if (!found.isEmpty() && found.getFirst().score() >= MIN_NAME_CONFIDENCE) {
+                chosen = found.getFirst().key();
+            }
+        }
+        if (chosen == null && !counts.isEmpty()) {
+            chosen = counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
+        }
+        if (chosen == null) {
             status = Status.NO_ITEM;
             key = null;
             verdict = null;
             return;
         }
-        // товар: тот из бочки, о котором написано на табличке; иначе — которого больше всего
-        String chosen = null;
-        if (!parts.name().isEmpty()) {
-            for (ItemNameIndex.Match m : SignNames.index().search(parts.name(), false, SignNames::popularity, 6)) {
-                if (counts.containsKey(m.key()) && m.score() >= 0.4) {
-                    chosen = m.key();
-                    break;
-                }
-            }
-        }
-        if (chosen == null) {
-            chosen = counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
-        }
-        if (!chosen.equals(key)) {
-            key = chosen;
-        }
+        key = chosen;
         ItemStack sample = samples.get(key);
-        icon = sample.copyWithCount(1);
-        maxStack = sample.getMaxStackSize();
+        icon = sample != null ? sample.copyWithCount(1) : SignNames.icon(key);
+        maxStack = sample != null ? sample.getMaxStackSize() : SignNames.maxStack(key);
         Integer slotSize = BarrelMemory.uniformSlot(slots.get(key));
-        int stock = counts.get(key);
+        int stock = counts.getOrDefault(key, 0);
 
         weekMedian = null;
         trend = null;
@@ -259,7 +295,9 @@ final class DealPanel extends AbstractWidget {
         verdict = DealMath.evaluate(here, SignMarket.dealLots(entry), player, weekMedian);
         status = Status.READY;
         if (!loading && !own) {
-            DealStats.record(barrelPos.toShortString() + "|" + key + "|" + here.unit(), key, verdict);
+            if (stock >= pack) {
+                DealStats.record(barrelPos.toShortString() + "|" + key + "|" + here.unit(), key, verdict);
+            }
         }
     }
 
@@ -310,9 +348,18 @@ final class DealPanel extends AbstractWidget {
     // Раскладка
     // =============================================================================================
 
-    private Rect place() {
+    /**
+     * @param area  где панель рисуется в своих координатах (до масштаба)
+     * @param x     левый верхний угол на экране
+     * @param y     с учётом сдвига игрока
+     */
+    private record Placement(Rect area, int x, int y) {
+    }
+
+    private Placement place() {
         int sw = screen.width;
         int sh = screen.height;
+        double s = scale;
         int chestH = 114 + menu.getRowCount() * 18;
         int left = (sw - CHEST_WIDTH) / 2;
         int top = (sh - chestH) / 2;
@@ -320,28 +367,38 @@ final class DealPanel extends AbstractWidget {
         int rightSpace = sw - (left + CHEST_WIDTH) - 10;
         compact = false;
         int w;
-        int x;
+        int h;
+        double ax;
+        double ay;
         if (leftSpace >= MIN_WIDTH) {
+            // слева от бочки: растёт влево, чтобы не наползать на окно
             w = Math.min(MAX_WIDTH, leftSpace);
-            x = left - 6 - w;
+            h = measure(w, (int) ((sh - 8) / s));
+            ax = left - 6 - w * s;
+            ay = Math.max(4, Math.min(top, sh - 4 - h * s));
         } else if (rightSpace >= MIN_WIDTH) {
             w = Math.min(MAX_WIDTH, rightSpace);
-            x = left + CHEST_WIDTH + 6;
+            h = measure(w, (int) ((sh - 8) / s));
+            ax = left + CHEST_WIDTH + 6;
+            ay = Math.max(4, Math.min(top, sh - 4 - h * s));
         } else {
             compact = true;
             w = CHEST_WIDTH;
-            int h = measure(w, top - 6);
-            if (h <= 0 || top - 4 - h < 2) {
-                return null;
-            }
-            return new Rect(left, top - 4 - h, w, h);
+            h = measure(w, offsetX == 0 && offsetY == 0 ? (int) ((top - 6) / s) : (int) ((sh - 8) / s));
+            ax = left + (CHEST_WIDTH - w * s) / 2;
+            ay = top - 4 - h * s;
         }
-        int h = measure(w, sh - 8);
         if (h <= 0) {
             return null;
         }
-        int y = Math.max(4, Math.min(top, sh - 4 - h));
-        return new Rect(x, y, w, h);
+        // сдвиг, который выбрал игрок; панель не уходит за край экрана
+        int pw = (int) Math.ceil(w * s);
+        int ph = (int) Math.ceil(h * s);
+        int x = (int) Math.round(ax) + offsetX;
+        int y = (int) Math.round(ay) + offsetY;
+        x = pw >= sw ? 0 : Math.max(0, Math.min(sw - pw, x));
+        y = ph >= sh ? 0 : Math.max(0, Math.min(sh - ph, y));
+        return new Placement(new Rect(0, 0, w, h), x, y);
     }
 
     private int measure(int w, int maxH) {
@@ -409,6 +466,11 @@ final class DealPanel extends AbstractWidget {
         DealMath.Verdict v = verdict;
         if (own) {
             rows.add(new Row(LINE, 0, p -> text(p, clip(tr("own"), inner), C_INFO)));
+        }
+        if (v.here().stock() < v.here().pack()) {
+            // на табличке одно, а в бочке этого нет: декорация или раскупили
+            Component out = v.here().stock() == 0 ? tr("out_of_stock") : tr("short_stock", v.here().stock());
+            rows.add(new Row(LINE * 2, 0, p -> wrap(p, out, inner, C_WARN, 2)));
         }
         if (!v.hasMarket()) {
             Component msg = tr(loading ? "loading" : "no_market");
@@ -799,52 +861,153 @@ final class DealPanel extends AbstractWidget {
     protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mx, int my, float partialTick) {
         refresh();
         g = graphics;
-        mouseX = mx;
-        mouseY = my;
+        realMouseX = mx;
+        realMouseY = my;
         headerRect = null;
         altHits.clear();
-        Rect r = status == Status.WAITING ? null : place();
-        if (r == null) {
+        Placement pl = status == Status.WAITING ? null : place();
+        if (pl == null) {
             setSize(0, 0);
             g = null;
             return;
         }
-        setX(r.x());
-        setY(r.y());
-        setSize(r.w(), r.h());
-        g.fill(r.x(), r.y(), r.right(), r.bottom(), C_BG);
+        Rect r = pl.area();
+        float s = (float) scale;
+        setX(pl.x());
+        setY(pl.y());
+        setSize((int) Math.ceil(r.w() * s), (int) Math.ceil(r.h() * s));
+        // всё ниже рисуется в координатах панели: (0, 0) — её угол, масштаб применяет pose
+        mouseX = (int) Math.floor((mx - pl.x()) / scale);
+        mouseY = (int) Math.floor((my - pl.y()) / scale);
+        g.pose().pushMatrix();
+        g.pose().translate(pl.x(), pl.y());
+        g.pose().scale(s, s);
+        g.fill(0, 0, r.w(), r.h(), C_BG);
         int border = verdict != null && verdict.hasMarket() && !compact ? (gradeColor(verdict.grade()) & 0x00FFFFFF) | 0x90000000
                 : C_BORDER;
-        g.outline(r.x(), r.y(), r.w(), r.h(), border);
-        int[] cursor = {r.x() + PAD, r.y() + PAD};
-        for (Row row : fit(rows(r.w()), compact ? r.h() : screen.height - 8)) {
+        if (pressed && moved) {
+            border = 0xFFFFFFFF;
+        }
+        g.outline(0, 0, r.w(), r.h(), border);
+        int[] cursor = {PAD, PAD};
+        int maxH = compact && offsetX == 0 && offsetY == 0 ? r.h() : (int) ((screen.height - 8) / scale);
+        for (Row row : fit(rows(r.w()), maxH)) {
             row.draw().accept(new int[]{cursor[0], cursor[1]});
             cursor[1] += row.height();
+        }
+        g.pose().popMatrix();
+        if (headerRect != null && headerRect.contains(mouseX, mouseY) && !pressed) {
+            tooltip(tr("controls.move").withColor(C_MUTED), tr("controls.zoom", Math.round(scale * 100)).withColor(C_MUTED),
+                    tr("controls.reset").withColor(C_MUTED), tr("controls.collapse").withColor(C_MUTED));
         }
         g = null;
     }
 
-    @Override
-    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT || !isMouseOver(event.x(), event.y())) {
+    // --- мышь: события Fabric приходят раньше, чем окно бочки успеет взять или выбросить предмет ---
+
+    /** @return true, если нажатие на панели (тогда инвентарь его не получает) */
+    boolean panelPress(MouseButtonEvent event) {
+        if (!isMouseOver(event.x(), event.y())) {
             return false;
         }
+        if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
+            offsetX = 0;
+            offsetY = 0;
+            scale = 1;
+            dirty = true;
+            playDownSound(Minecraft.getInstance().getSoundManager());
+        } else if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            pressed = true;
+            moved = false;
+            pressX = event.x();
+            pressY = event.y();
+            startOffsetX = offsetX;
+            startOffsetY = offsetY;
+        }
+        return true;
+    }
+
+    boolean panelDrag(MouseButtonEvent event) {
+        if (!pressed) {
+            return false;
+        }
+        double dx = event.x() - pressX;
+        double dy = event.y() - pressY;
+        if (!moved && dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD) {
+            moved = true;
+        }
+        if (moved) {
+            offsetX = startOffsetX + (int) Math.round(dx);
+            offsetY = startOffsetY + (int) Math.round(dy);
+        }
+        return true;
+    }
+
+    boolean panelRelease(MouseButtonEvent event) {
+        if (!pressed) {
+            return false;
+        }
+        pressed = false;
+        if (moved) {
+            dirty = true;
+            // если панель упёрлась в край, запоминаем то место, где её видно
+            Placement pl = place();
+            if (pl != null) {
+                offsetX += pl.x() - getX();
+                offsetY += pl.y() - getY();
+            }
+            return true;
+        }
+        click((pressX - getX()) / scale, (pressY - getY()) / scale);
+        return true;
+    }
+
+    boolean panelScroll(double mx, double my, double amount) {
+        if (amount == 0 || !isMouseOver(mx, my)) {
+            return false;
+        }
+        double next = Math.round(scale * Math.pow(1.1, Math.signum(amount)) * 20) / 20.0;
+        scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, next));
+        dirty = true;
+        return true;
+    }
+
+    /** Клик без перетаскивания: в координатах панели. */
+    private void click(double x, double y) {
         for (AltHit hit : altHits) {
-            if (hit.rect().contains(event.x(), event.y())) {
+            if (hit.rect().contains(x, y)) {
                 DealMath.Lot lot = hit.lot();
                 BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()));
                 flash = tr("highlighted", sellerName(lot), lot.x(), lot.y(), lot.z());
                 flashUntil = System.currentTimeMillis() + 3000;
                 playDownSound(Minecraft.getInstance().getSoundManager());
-                return true;
+                return;
             }
         }
-        if (headerRect != null && headerRect.contains(event.x(), event.y())) {
+        if (headerRect != null && headerRect.contains(x, y)) {
             collapsed = !collapsed;
             playDownSound(Minecraft.getInstance().getSoundManager());
-            return true;
         }
-        return true; // клик по панели не должен выбрасывать предмет из курсора
+    }
+
+    /** Окно бочки закрыто: сохраняем место и размер панели, если их меняли. */
+    void panelClosed() {
+        if (!dirty) {
+            return;
+        }
+        dirty = false;
+        int x = offsetX;
+        int y = offsetY;
+        double s = scale;
+        try {
+            ru.sink_q.ppltrades.PpltradesConfig.applyChanges(c -> {
+                c.dealPanelX = x;
+                c.dealPanelY = y;
+                c.dealPanelScale = s;
+            });
+        } catch (java.io.IOException e) {
+            ru.sink_q.ppltrades.Ppltrades.LOGGER.warn("Не удалось сохранить место панели оценки сделки");
+        }
     }
 
     @Override
@@ -871,7 +1034,7 @@ final class DealPanel extends AbstractWidget {
     // =============================================================================================
 
     private void tooltip(Component... lines) {
-        g.setComponentTooltipForNextFrame(font, List.of(lines), mouseX, mouseY);
+        g.setComponentTooltipForNextFrame(font, List.of(lines), realMouseX, realMouseY);
     }
 
     private void text(int[] p, Component c, int color) {
