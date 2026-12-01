@@ -55,6 +55,8 @@ final class ConfigDraft {
             c -> c.collectPrices, (c, v) -> c.collectPrices = v);
     static final Setting<Boolean> REPORT_BUYOUT = toggle(Tab.COLLECTION, "", "report_sold_out_on_close",
             c -> c.reportSoldOutOnClose, (c, v) -> c.reportSoldOutOnClose = v);
+    static final Setting<Boolean> MAP_PREVIEWS = toggle(Tab.COLLECTION, "", "map_previews",
+            c -> c.uploadMapPreviews, (c, v) -> c.uploadMapPreviews = v);
     static final Setting<String> ADDRESS = new Setting<>(Tab.CONNECTION, "addresses", "api_url",
             c -> c.apiUrl, (c, v) -> c.apiUrl = normalizeApiUrl(v));
     static final Setting<String> PROXY = new Setting<>(Tab.CONNECTION, "route", "proxy",
@@ -98,6 +100,7 @@ final class ConfigDraft {
                     LitematicaHighlightMode.values(), c -> c.litematicaHighlightMode, (c, v) -> c.litematicaHighlightMode = v),
             SEND_REPORTS,
             REPORT_BUYOUT,
+            MAP_PREVIEWS,
             ADDRESS, MIRRORS, PROXY,
             toggle(Tab.CONNECTION, "chat", "notify_unreachable", c -> c.notifyUnreachable, (c, v) -> c.notifyUnreachable = v),
             toggle(Tab.CONNECTION, "chat", "notify_updates", c -> c.notifyUpdates, (c, v) -> c.notifyUpdates = v));
@@ -140,7 +143,7 @@ final class ConfigDraft {
     }
 
     boolean editable(Setting<?> setting) {
-        return setting != REPORT_BUYOUT || value(SEND_REPORTS);
+        return (setting != REPORT_BUYOUT && setting != MAP_PREVIEWS) || value(SEND_REPORTS);
     }
 
     boolean dirty() {

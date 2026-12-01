@@ -16,8 +16,9 @@ import java.util.List;
  * <ul>
  *     <li>чародейская книга — набор чар с уровнями: {@code sharpness=1} или {@code mending=1,unbreaking=3};</li>
  *     <li>зелья и стрелы с эффектом — тип зелья: {@code strong_swiftness}.</li>
+ *     <li>непустой мешок только с картами — {@code map_art}.</li>
  * </ul>
- * Ключ цены: {@code enchanted_book@sharpness=1}; без варианта — просто id.
+ * Ключ цены: {@code enchanted_book@sharpness=1} или {@code bundle@map_art}; без варианта — просто id.
  */
 public final class ItemVariants {
     private ItemVariants() {
@@ -25,6 +26,9 @@ public final class ItemVariants {
 
     /** Вариант предмета или null, если для этого предмета варианты не различаются. */
     public static String variant(ItemStack stack) {
+        if (TradeCategories.isMapBundle(stack)) {
+            return "map_art";
+        }
         ItemEnchantments stored = stack.get(DataComponents.STORED_ENCHANTMENTS);
         if (stored != null && !stored.isEmpty()) {
             List<String> parts = new ArrayList<>();
@@ -41,7 +45,7 @@ public final class ItemVariants {
 
     /** Ключ цены для ванильного предмета ({@code enchanted_book@sharpness=1}) или null для предметов модов. */
     public static String priceKey(ItemStack stack) {
-        String path = TradeCategories.itemPath(stack);
+        String path = TradeCategories.marketItemPath(stack);
         if (path == null) {
             return null;
         }

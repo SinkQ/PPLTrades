@@ -2,7 +2,9 @@ package ru.sink_q.ppltrades.compat.modmenu;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.ComponentPath;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
@@ -37,34 +39,37 @@ import java.util.function.UnaryOperator;
 import static ru.sink_q.ppltrades.compat.modmenu.ConfigDraft.*;
 
 public final class PpltradesConfigScreen extends Screen {
-    private static final int PANEL = 0xFF121216;
-    private static final int SURFACE = 0xFF1B1C22;
-    static final int BORDER = 0xFF35353B;
-    private static final int TEXT = 0xFFE6E6E6;
-    private static final int MUTED = 0xFFAAAAAF;
-    private static final int DISABLED_TITLE = 0xFF777780;
-    private static final int DISABLED_TEXT = 0xFF686871;
-    private static final int DISABLED_BORDER = 0xFF292930;
+    // Neutral surfaces match the website; teal is reserved for actions and state.
+    // The shell remains translucent without sacrificing contrast over a bright world.
+    private static final int PANEL = 0xEB0B0B0C;
+    private static final int SURFACE = 0xFF161618;
+    static final int BORDER = 0xFF303035;
+    static final int BORDER_HOVER = 0xFF57575F;
+    static final int ROW_BORDER = 0xFF252529;
+    private static final int TEXT = 0xFFEDEDEF;
+    private static final int MUTED = 0xFFA8A8B1;
+    private static final int DISABLED_TITLE = 0xFF9898A2;
+    private static final int DISABLED_TEXT = 0xFF85858F;
+    private static final int DISABLED_BORDER = 0xFF29292E;
     private static final int ACCENT = 0xFF2DD4BF;
-    static final int FOCUS = 0xFFFFEDA5;
+    private static final int ACCENT_TEXT = 0xFF5EEAD4;
+    static final int FOCUS = 0xFF70E8D8;
     private static final int ERROR = 0xFFFF9E9E;
     private static final int NOTE = 0xFFFFD27F;
-    private static final int WARNING_SURFACE = 0xFF201C23;
-    private static final int WARNING_BORDER = 0xFF64404B;
-    private static final int PRIMARY_FILL = 0xFF185955;
-    private static final int PRIMARY_HOVER = 0xFF216964;
-    private static final int PRIMARY_BORDER = 0xFF2E9086;
-    private static final int WHITE = 0xFFFFFFFF;
+    private static final int WARNING_SURFACE = 0xFF1C171B;
+    private static final int WARNING_BORDER = 0xFF76515A;
+    private static final int PRIMARY_HOVER = 0xFF5EEAD4;
+    private static final int ACCENT_INK = 0xFF04201C;
     private static final int BUTTON_HEIGHT = 20;
     private static final int TITLE_LINE_SPACING = 4;
-    private static final int CLOSE_SIZE = 13;
-    private static final int HEADER_HEIGHT = 30;
-    private static final int STACKED_HEADER_HEIGHT = 73;
+    private static final int CLOSE_SIZE = BUTTON_HEIGHT;
+    private static final int HEADER_HEIGHT = 36;
+    private static final int STACKED_HEADER_HEIGHT = 64;
     private static final int GAP = 8;
     private static final int INSET = 12;
-    private static final int SIDEBAR_INSET = 5;
+    private static final int SIDEBAR_INSET = 8;
     private static final int PREVIEW = 206;
-    private static final int PREVIEW_TEXT_TOP = 30;
+    private static final int PREVIEW_TEXT_TOP = 36;
     private static final int PREVIEW_NOTE_GAP = 8;
     private static final int MAX_WIDTH = 656;
     private static final int MAX_HEIGHT = 340;
@@ -96,8 +101,11 @@ public final class PpltradesConfigScreen extends Screen {
             int right = left + panelWidth;
             int top = (height - panelHeight) / 2;
             boolean narrow = panelWidth < 590 || panelHeight < 205;
-            boolean sidePreview = prices && !narrow;
-            int sidebarButtonWidth = narrow ? 0 : Math.min(tabLabelWidth + 14, panelWidth / 4);
+            int sidebarButtonWidth = narrow ? 0 : Math.min(tabLabelWidth + 20, panelWidth / 4);
+            // A preview should never squeeze the actual settings into a sliver.
+            int settingsWidth = panelWidth - sidebarButtonWidth - 2 * SIDEBAR_INSET - 2
+                    - INSET - PREVIEW - GAP;
+            boolean sidePreview = prices && !narrow && settingsWidth >= 260;
             int listRight = sidePreview ? right - INSET - PREVIEW - GAP : right - 1;
             return new Layout(left, right, top, top + panelHeight,
                     top + (narrow ? STACKED_HEADER_HEIGHT : HEADER_HEIGHT),
@@ -126,7 +134,52 @@ public final class PpltradesConfigScreen extends Screen {
         }
     }
 
-    private enum ButtonStyle { STANDARD, PRIMARY, CLOSE, DANGER, OPTION }
+    record ControlBounds(int x, int y, int width) {
+        int right() {
+            return x + width;
+        }
+    }
+
+    record HeaderLayout(ControlBounds close, ControlBounds search, ControlBounds apply,
+                        ControlBounds tabs, int titleWidth) {
+        static HeaderLayout forLayout(Layout layout, int applyLabelWidth, int tabLabelWidth) {
+            int left = layout.left() + INSET;
+            int right = layout.right() - INSET;
+            int innerWidth = right - left;
+            int y = layout.top() + (HEADER_HEIGHT - BUTTON_HEIGHT) / 2;
+            int applyWidth = Math.min(applyLabelWidth + 20, innerWidth / 3);
+            ControlBounds close = new ControlBounds(left, y, CLOSE_SIZE);
+            ControlBounds apply = new ControlBounds(right - applyWidth, y, applyWidth);
+            ControlBounds tabs = null;
+            ControlBounds search;
+            if (layout.narrow()) {
+                int secondY = layout.top() + HEADER_HEIGHT;
+                int tabWidth = Math.min(tabLabelWidth + PICKER_PADDING, (innerWidth - GAP) / 2);
+                tabs = new ControlBounds(left, secondY, tabWidth);
+                search = new ControlBounds(tabs.right() + GAP, secondY, innerWidth - tabWidth - GAP);
+            } else {
+                int searchWidth = Math.min(208, innerWidth / 3);
+                search = new ControlBounds(apply.x() - GAP - searchWidth, y, searchWidth);
+            }
+            int titleRight = (layout.narrow() ? apply.x() : search.x()) - GAP;
+            return new HeaderLayout(close, search, apply, tabs, Math.max(1, titleRight - close.right() - GAP));
+        }
+    }
+
+    record SettingLayout(int controlX, int controlWidth, int resetX, int resetWidth, int titleWidth, boolean inline) {
+        static SettingLayout forRow(int left, int width, int titleWidth, int preferredControlWidth, int resetWidth) {
+            resetWidth = Math.min(resetWidth, Math.max(20, (width - GAP) / 2));
+            int controlWidth = Math.min(preferredControlWidth, Math.max(20, width - resetWidth - GAP));
+            int resetX = left + width - resetWidth;
+            int controlX = resetX - GAP - controlWidth;
+            int availableTitleWidth = controlX - left - GAP;
+            boolean inline = titleWidth <= availableTitleWidth;
+            return new SettingLayout(controlX, controlWidth, resetX, resetWidth,
+                    inline ? availableTitleWidth : width, inline);
+        }
+    }
+
+    private enum ButtonStyle { STANDARD, PRIMARY, NAV, RESET, CLOSE, DANGER, OPTION }
 
     private final Screen parent;
     private final ConfigDraft draft;
@@ -141,6 +194,7 @@ public final class PpltradesConfigScreen extends Screen {
     private String query = "";
     private boolean previewOpen;
     private Layout layout;
+    private HeaderLayout header;
     private double settingsScroll;
     private SettingsList list;
     private SettingsList sidePreview;
@@ -172,7 +226,7 @@ public final class PpltradesConfigScreen extends Screen {
         updatePreview();
 
         buildHeader();
-        buildNavigation(tabLabelWidth);
+        buildNavigation();
         list = addRenderableWidget(new SettingsList(font, layout.listLeft(), layout.bodyTop(),
                 layout.listRight() - layout.listLeft(), Math.max(1, layout.bodyBottom() - layout.bodyTop()), title));
         sidePreview = null;
@@ -184,30 +238,26 @@ public final class PpltradesConfigScreen extends Screen {
             int cardX = columnLeft + (columnWidth - cardWidth) / 2;
             int viewportHeight = layout.bodyBottom() - layout.bodyTop();
             sidePreview = addRenderableWidget(new SettingsList(font, columnLeft, layout.bodyTop(),
-                    columnWidth, viewportHeight, text("preview"), 0, 8, 8, true));
-            sidePreview.paint(() -> previewHeight(cardWidth), (g, x, y, w) -> {
-                int offset = Math.max(0, (viewportHeight - 16 - previewHeight(cardWidth)) / 2);
-                drawPreview(g, cardX, y + offset, cardWidth);
-            });
+                    columnWidth, viewportHeight, text("preview"), 0, 12, 8, true));
+            sidePreview.paint(() -> previewHeight(cardWidth), (g, x, y, w) -> drawPreview(g, cardX, y, cardWidth));
             sidePreview.relayout();
         }
         buildSettings(settingsScroll);
     }
 
     private void buildHeader() {
+        Component applyLabel = text("apply");
+        int tabLabelWidth = Arrays.stream(Tab.values()).mapToInt(target -> font.width(text(target.key)))
+                .max().orElseThrow();
+        header = HeaderLayout.forLayout(layout, font.width(applyLabel), tabLabelWidth);
         Component closeLabel = text("close");
-        closeButton = addRenderableWidget(button(layout.left() + INSET, layout.top() + (HEADER_HEIGHT - CLOSE_SIZE) / 2,
-                CLOSE_SIZE,
+        closeButton = addRenderableWidget(button(header.close().x(), header.close().y(), header.close().width(),
                 closeLabel, ButtonStyle.CLOSE, this::onClose));
         closeButton.setTooltip(Tooltip.create(closeLabel));
 
-        Component applyLabel = text("apply");
-        int applyWidth = font.width(applyLabel) + 20;
-        int actionY = layout.top() + (layout.narrow() ? 24 : (HEADER_HEIGHT - BUTTON_HEIGHT) / 2);
-        int applyX = layout.narrow() ? layout.left() + INSET : layout.right() - INSET - 208 - GAP - applyWidth;
-        applyButton = addRenderableWidget(button(applyX, actionY, applyWidth, applyLabel, true, () -> apply(false)));
-        int searchX = applyButton.getRight() + GAP;
-        search = edit(searchX, actionY, layout.right() - searchX - INSET,
+        applyButton = addRenderableWidget(button(header.apply().x(), header.apply().y(), header.apply().width(),
+                applyLabel, true, () -> apply(false)));
+        search = edit(header.search().x(), header.search().y(), header.search().width(),
                 text("search"), query, 160, value -> {
                     query = value;
                     buildSettings(0);
@@ -215,23 +265,24 @@ public final class PpltradesConfigScreen extends Screen {
         addRenderableWidget(search);
     }
 
-    private void buildNavigation(int tabLabelWidth) {
+    private void buildNavigation() {
         if (layout.narrow()) {
-            int pickerWidth = Math.min(tabLabelWidth + PICKER_PADDING, layout.right() - layout.left() - 2 * INSET);
-            tabButton = addRenderableWidget(button(layout.left() + INSET, layout.bodyTop() - 24,
-                    pickerWidth, text(tab.key), false, this::openTabDropdown));
+            tabButton = addRenderableWidget(button(header.tabs().x(), header.tabs().y(),
+                    header.tabs().width(), text(tab.key), ButtonStyle.NAV, this::openTabDropdown));
             tabButton.dropdown = true;
+            tabButton.selected = true;
+            tabButton.setTooltip(Tooltip.create(text(tab.key)));
         } else {
-            int y = layout.bodyTop() + 8;
+            int y = layout.bodyTop() + 12;
             for (Tab target : Tab.values()) {
-                MenuButton button = button(layout.sidebarButtonX(), y, layout.sidebarButtonWidth(), text(target.key), false,
-                        () -> showTab(target));
+                MenuButton button = button(layout.sidebarButtonX(), y, layout.sidebarButtonWidth(), text(target.key),
+                        ButtonStyle.NAV, () -> showTab(target));
                 button.selected = tab == target;
                 if (button.selected) {
                     tabButton = button;
                 }
                 addRenderableWidget(button);
-                y += BUTTON_HEIGHT + 5;
+                y += BUTTON_HEIGHT + GAP;
             }
         }
     }
@@ -248,7 +299,7 @@ public final class PpltradesConfigScreen extends Screen {
             list.label(text("sign_search.description"), MUTED);
             list.space(5);
         }
-        if (!searching && tab == Tab.PRICES && layout.narrow()) {
+        if (!searching && tab == Tab.PRICES && !layout.sidePreview()) {
             list.controls(25, button(list.left(), 0, list.innerWidth(),
                     text(previewOpen ? "hide_preview" : "show_preview"), false, () -> {
                         previewOpen = !previewOpen;
@@ -283,11 +334,19 @@ public final class PpltradesConfigScreen extends Screen {
                     list.space(9);
                 }
                 if (!group.isEmpty()) {
-                    Component section = searching ? text(setting.tab().key) : text("group." + group);
-                    list.paint(() -> 24, (g, x, y, w) -> {
-                        g.fill(x, y, x + w, y + 17, SURFACE);
-                        g.fill(x, y, x + 2, y + 17, BORDER);
-                        g.text(font, section, x + 8, y + 4, TEXT, false);
+                    Component section = (searching ? text(setting.tab().key) : text("group." + group))
+                            .copy().withStyle(ChatFormatting.BOLD);
+                    list.paint(() -> font.split(section, Math.max(1, list.innerWidth())).size() * 11 + 10,
+                            (g, x, y, w) -> {
+                        int lineY = y + 2;
+                        for (var line : font.split(section, Math.max(1, w))) {
+                            g.text(font, line, x, lineY, MUTED, false);
+                            lineY += 11;
+                        }
+                        int ruleX = x + font.width(section) + GAP;
+                        if (ruleX < x + w) {
+                            g.fill(ruleX, y + 6, x + w, y + 7, ROW_BORDER);
+                        }
                     });
                 }
             } else {
@@ -313,7 +372,7 @@ public final class PpltradesConfigScreen extends Screen {
     }
 
     private <T> void buildSetting(Setting<T> setting) {
-        int inset = setting == REPORT_BUYOUT ? 12 : 0;
+        int inset = setting == REPORT_BUYOUT || setting == MAP_PREVIEWS ? 12 : 0;
         int x = list.left() + inset;
         int rowWidth = list.innerWidth() - inset;
         int reset = resetWidth();
@@ -348,15 +407,12 @@ public final class PpltradesConfigScreen extends Screen {
 
         boolean toggle = setting.choices().getFirst() instanceof Boolean;
         int labelWidth = setting.choices().stream().map(setting.label()).mapToInt(font::width).max().orElseThrow();
-        int controlWidth = Math.min(rowWidth - reset - GAP, labelWidth + (toggle ? 20 : PICKER_PADDING));
-        int actionsWidth = controlWidth + GAP + reset;
-        int titleWidth = font.width(setting.title());
-        boolean inline = titleWidth + 2 * GAP + actionsWidth <= rowWidth;
-        int controlX = inline ? x + titleWidth + 2 * GAP : x;
-        if (!inline) {
+        int preferredWidth = Math.max(toggle ? 60 : 112, labelWidth + (toggle ? 32 : PICKER_PADDING));
+        SettingLayout row = SettingLayout.forRow(x, rowWidth, font.width(setting.title()), preferredWidth, reset);
+        if (!row.inline()) {
             addSettingTitle(setting, inset);
         }
-        MenuButton control = button(controlX, 0, controlWidth, setting.title(), false, () -> {
+        MenuButton control = button(row.controlX(), 0, row.controlWidth(), setting.title(), false, () -> {
             if (toggle) {
                 int current = setting.choices().indexOf(draft.value(setting));
                 update(setting, setting.choices().get(1 - current));
@@ -364,6 +420,7 @@ public final class PpltradesConfigScreen extends Screen {
                 openChoices(setting, (MenuButton) fields.get(field));
             }
         });
+        control.toggle = toggle;
         control.dropdown = !toggle;
         control.narration = () -> setting.title().copy().append(" · ").append(control.getMessage());
         rowUpdates.add(() -> {
@@ -373,8 +430,9 @@ public final class PpltradesConfigScreen extends Screen {
             control.selected = toggle && Boolean.TRUE.equals(draft.value(setting));
         });
         fields.put(field, control);
-        list.controls(27, inline ? (g, lx, y, w) -> drawSettingTitle(g, setting, lx + inset, y + 6, w - inset)
-                : null, control, resetButton(setting, controlX + controlWidth + GAP));
+        list.controls(26, row.inline() ? (g, lx, y, w) ->
+                drawSettingTitle(g, setting, lx + inset, y + 6, row.titleWidth())
+                : null, control, resetButton(setting, row.resetX(), row.resetWidth()));
         list.label(description, MUTED, inset);
     }
 
@@ -387,9 +445,9 @@ public final class PpltradesConfigScreen extends Screen {
 
     private void drawSettingTitle(GuiGraphicsExtractor g, Setting<?> setting, int x, int y, int width) {
         int color = draft.editable(setting) ? TEXT : DISABLED_TITLE;
-        if (setting == REPORT_BUYOUT) {
-            g.fill(x - 10, y + 3, x - 5, y + 6, color);
-            g.fill(x - 9, y + 2, x - 6, y + 7, color);
+        if (setting == REPORT_BUYOUT || setting == MAP_PREVIEWS) {
+            g.fill(x - 9, y + 1, x - 8, y + 6, DISABLED_TITLE);
+            g.fill(x - 9, y + 5, x - 4, y + 6, DISABLED_TITLE);
         }
         boolean changed = draft.changed(setting);
         for (FormattedCharSequence line : font.split(setting.title(), width)) {
@@ -403,11 +461,15 @@ public final class PpltradesConfigScreen extends Screen {
     }
 
     private int resetWidth() {
-        return font.width(text("defaults")) + 12;
+        return font.width(text("defaults")) + 16;
     }
 
     private MenuButton resetButton(Setting<?> setting, int x) {
-        MenuButton button = button(x, 0, resetWidth(), text("defaults"), false, () -> {
+        return resetButton(setting, x, resetWidth());
+    }
+
+    private MenuButton resetButton(Setting<?> setting, int x, int width) {
+        MenuButton button = button(x, 0, width, text("defaults"), ButtonStyle.RESET, () -> {
             draft.defaults(setting);
             edited();
             reenterSetting(setting);
@@ -863,9 +925,9 @@ public final class PpltradesConfigScreen extends Screen {
     }
 
     private EditBox edit(int x, int y, int width, Component label, String value, int max, Consumer<String> edited) {
-        EditBox box = new EditBox(font, x, y, width, BUTTON_HEIGHT, label);
+        EditBox box = new MenuEditBox(font, x, y, width, label);
         box.setMaxLength(Math.max(max, value.length()));
-        box.setHint(label);
+        box.setHint(label.copy().withColor(MUTED));
         box.setValue(value);
         box.setResponder(edited);
         return box;
@@ -881,28 +943,33 @@ public final class PpltradesConfigScreen extends Screen {
 
     @Override
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
-        super.extractBackground(g, mouseX, mouseY, tick);
-        g.fill(layout.left(), layout.top(), layout.right(), layout.bottom(), PANEL);
-        g.outline(layout.left(), layout.top(), layout.right() - layout.left(),
-                layout.bottom() - layout.top(), BORDER);
+        // Keep the panorama/title-menu backdrop when there is no world, but do
+        // not let Screen's in-world dim layer obscure the scene behind this panel.
+        if (minecraft.level == null) {
+            super.extractBackground(g, mouseX, mouseY, tick);
+        }
+        surface(g, layout.left(), layout.top(), layout.right() - layout.left(),
+                layout.bottom() - layout.top(), PANEL, BORDER);
+        g.fill(layout.left() + 1, layout.top() + 2, layout.right() - 1, layout.bodyTop() - 1, 0x50101012);
         g.fill(layout.left() + 1, layout.bodyTop() - 1, layout.right() - 1, layout.bodyTop(), BORDER);
         if (!layout.narrow()) {
-            g.fill(layout.listLeft() - 1, layout.bodyTop(), layout.listLeft(), layout.bodyBottom(), BORDER);
+            g.fill(layout.left() + 1, layout.bodyTop(), layout.listLeft() - 1, layout.bodyBottom(), 0x281C1C1F);
+            g.fill(layout.listLeft() - 1, layout.bodyTop(), layout.listLeft(), layout.bodyBottom(), ROW_BORDER);
         }
         if (layout.sidePreview()) {
             int dividerX = layout.listRight() + GAP / 2;
-            g.fill(dividerX, layout.bodyTop(), dividerX + 1, layout.bodyBottom(), BORDER);
+            g.fill(dividerX, layout.bodyTop() + 12, dividerX + 1, layout.bodyBottom() - 12, ROW_BORDER);
         }
     }
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
         super.extractRenderState(g, popup == null ? mouseX : -1, popup == null ? mouseY : -1, tick);
-        g.text(font, title, closeButton.getRight() + GAP, layout.top() + (HEADER_HEIGHT - font.lineHeight) / 2,
-                TEXT, false);
-        if (search != null && search.isFocused()) {
-            g.outline(search.getX() - 1, search.getY() - 1, search.getWidth() + 2, search.getHeight() + 2, FOCUS);
-        }
+        int titleX = closeButton.getRight() + GAP;
+        g.enableScissor(titleX, layout.top() + 1, titleX + header.titleWidth(), layout.top() + HEADER_HEIGHT);
+        g.text(font, title.copy().withStyle(ChatFormatting.BOLD), titleX,
+                closeButton.getY() + (BUTTON_HEIGHT - font.lineHeight + 1) / 2, TEXT, false);
+        g.disableScissor();
         if (popup != null) {
             drawPopup(g, mouseX, mouseY, tick);
         }
@@ -914,8 +981,9 @@ public final class PpltradesConfigScreen extends Screen {
         if (confirmingExit) {
             g.fill(layout.left(), layout.top(), layout.right(), layout.bottom(), 0x85000000);
         }
-        g.fill(x, y, popup.getRight(), popup.getBottom(), confirmingExit ? WARNING_SURFACE : SURFACE);
-        g.outline(x, y, popup.getWidth(), popup.getHeight(), confirmingExit ? WARNING_BORDER : BORDER);
+        surface(g, x - 2, y + 2, popup.getWidth() + 4, popup.getHeight(), 0x60000000, 0x00000000);
+        surface(g, x, y, popup.getWidth(), popup.getHeight(),
+                confirmingExit ? WARNING_SURFACE : SURFACE, confirmingExit ? WARNING_BORDER : BORDER);
         popup.extractRenderState(g, mouseX, mouseY, tick);
     }
 
@@ -938,16 +1006,24 @@ public final class PpltradesConfigScreen extends Screen {
     }
 
     private void drawPreview(GuiGraphicsExtractor g, int x, int y, int w) {
+        int headingY = y;
+        for (var line : font.split(text("preview"), Math.max(1, w))) {
+            g.text(font, line, x, headingY, MUTED, false);
+            headingY += 11;
+        }
+        y += previewHeadingHeight(w);
         int cardHeight = previewCardHeight(w);
-        g.fill(x, y, x + w, y + cardHeight, 0xFF19191E);
-        g.outline(x, y, w, cardHeight, BORDER);
-        int itemX = x + Math.max(7, (w - 22 - font.width(SAMPLE_NAME)) / 2);
+        surface(g, x, y, w, cardHeight, SURFACE, BORDER);
+        int itemX = x + 8;
         g.blit(RenderPipelines.GUI_TEXTURED, SAMPLE_TEXTURE, itemX, y + 8, 0, 0, 16, 16, 16, 16);
+        g.enableScissor(itemX + 22, y + 2, x + w - 7, y + 28);
         g.text(font, SAMPLE_NAME, itemX + 22, y + 12, TEXT, false);
+        g.disableScissor();
+        g.fill(x + 8, y + 29, x + w - 8, y + 30, ROW_BORDER);
         drawPreviewPrices(g, x, y + PREVIEW_TEXT_TOP, w);
         int noteY = y + cardHeight + PREVIEW_NOTE_GAP;
         for (FormattedCharSequence line : font.split(previewNote, w - 14)) {
-            g.text(font, line, x + (w - font.width(line)) / 2, noteY, MUTED, false);
+            g.text(font, line, x + 7, noteY, MUTED, false);
             noteY += 11;
         }
     }
@@ -975,19 +1051,90 @@ public final class PpltradesConfigScreen extends Screen {
     }
 
     private int previewHeight(int width) {
-        return previewCardHeight(width) + PREVIEW_NOTE_GAP + 11 * font.split(previewNote, width - 14).size();
+        return previewHeadingHeight(width) + previewCardHeight(width) + PREVIEW_NOTE_GAP
+                + 11 * font.split(previewNote, Math.max(1, width - 14)).size();
+    }
+
+    private int previewHeadingHeight(int width) {
+        return 11 * font.split(text("preview"), Math.max(1, width)).size() + 8;
     }
 
     private int previewCardHeight(int width) {
         int lineCount = compactPreview
                 ? previewLines.stream().mapToInt(line -> font.split(line, width - 14).size()).sum()
                 : previewLines.size();
-        return (lineCount == 0 ? 0 : 4) + PREVIEW_TEXT_TOP + lineCount * 10;
+        return PREVIEW_TEXT_TOP + lineCount * 10 + 8;
+    }
+
+    private static void roundedFill(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+        if (w < 5 || h < 5) {
+            g.fill(x, y, x + w, y + h, color);
+            return;
+        }
+        // Disjoint strips avoid doubling the opacity of translucent surfaces.
+        g.fill(x + 2, y, x + w - 2, y + 1, color);
+        g.fill(x + 1, y + 1, x + w - 1, y + 2, color);
+        g.fill(x, y + 2, x + w, y + h - 2, color);
+        g.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, color);
+        g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+    }
+
+    private static void roundedOutline(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+        if (w < 5 || h < 5) {
+            g.outline(x, y, w, h, color);
+            return;
+        }
+        g.fill(x + 2, y, x + w - 2, y + 1, color);
+        g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+        g.fill(x, y + 2, x + 1, y + h - 2, color);
+        g.fill(x + w - 1, y + 2, x + w, y + h - 2, color);
+        g.fill(x + 1, y + 1, x + 2, y + 2, color);
+        g.fill(x + w - 2, y + 1, x + w - 1, y + 2, color);
+        g.fill(x + 1, y + h - 2, x + 2, y + h - 1, color);
+        g.fill(x + w - 2, y + h - 2, x + w - 1, y + h - 1, color);
+    }
+
+    private static void surface(GuiGraphicsExtractor g, int x, int y, int w, int h, int fill, int border) {
+        roundedFill(g, x, y, w, h, fill);
+        if ((border >>> 24) != 0) {
+            roundedOutline(g, x, y, w, h, border);
+        }
+    }
+
+    static final class MenuEditBox extends EditBox {
+        MenuEditBox(Font font, int x, int y, int width, Component label) {
+            super(font, x, y, width, BUTTON_HEIGHT, label);
+            setTextColor(TEXT);
+            setTextColorUneditable(DISABLED_TEXT);
+            setTextShadow(false);
+        }
+
+        @Override
+        public boolean isBordered() {
+            // Suppress the vanilla sprite, not EditBox's native bordered text
+            // geometry: its backing field still centres/insets text and hit testing.
+            return false;
+        }
+
+        @Override
+        public int getInnerWidth() {
+            return Math.max(1, getWidth() - 8);
+        }
+
+        @Override
+        public void extractWidgetRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
+            surface(g, getX(), getY(), getWidth(), getHeight(), 0xFF101012,
+                    isFocused() ? FOCUS : isHovered() ? BORDER_HOVER : BORDER);
+            g.enableScissor(getX() + 4, getY() + 2, getRight() - 4, getBottom() - 2);
+            super.extractWidgetRenderState(g, mouseX, mouseY, tick);
+            g.disableScissor();
+        }
     }
 
     final class MenuButton extends Button {
         private final ButtonStyle style;
         private boolean selected;
+        private boolean toggle;
         private boolean dropdown;
         private boolean dimmed;
         private Supplier<Component> narration;
@@ -1008,51 +1155,75 @@ public final class PpltradesConfigScreen extends Screen {
         protected void extractContents(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
             boolean highlighted = isHovered();
             int fill = switch (style) {
-                case PRIMARY -> highlighted ? PRIMARY_HOVER : PRIMARY_FILL;
-                case CLOSE -> highlighted ? 0xFF34343A : PANEL;
-                case DANGER -> highlighted ? 0xFF352931 : 0xFF28232B;
-                case OPTION -> highlighted ? 0xFF2A3B3D : SURFACE;
-                case STANDARD -> selected ? (highlighted ? 0xFF245650 : 0xFF193A37)
-                        : (highlighted ? 0xFF36363E : 0xFF24242B);
+                case PRIMARY -> highlighted ? PRIMARY_HOVER : ACCENT;
+                case NAV -> selected ? (highlighted ? PRIMARY_HOVER : ACCENT)
+                        : (highlighted ? 0xFF26262A : 0x001C1C1F);
+                case RESET -> highlighted ? 0xFF26262A : 0x401C1C1F;
+                case CLOSE -> highlighted ? 0xFF38242B : 0xFF1C1C1F;
+                case DANGER -> highlighted ? 0xFF3A2930 : 0xFF2A2227;
+                case OPTION -> highlighted ? 0xFF26262A : SURFACE;
+                case STANDARD -> selected ? (highlighted ? 0xFF1C3A34 : 0xFF142B27)
+                        : (highlighted ? 0xFF26262A : 0xFF1C1C1F);
             };
             if (!active) {
                 fill = dimmed ? 0xFF151519 : 0xFF19191E;
             }
             int color = !active ? (dimmed ? DISABLED_TEXT : 0xFF92929A) : switch (style) {
-                case PRIMARY, CLOSE -> WHITE;
+                case PRIMARY -> ACCENT_INK;
+                case NAV -> selected ? ACCENT_INK : highlighted ? TEXT : MUTED;
+                case RESET -> highlighted ? TEXT : MUTED;
+                case CLOSE -> highlighted ? 0xFFFFB4BF : TEXT;
                 case DANGER -> 0xFFF1CACF;
-                default -> selected ? 0xFF79EEE0 : TEXT;
+                default -> selected ? ACCENT_TEXT : TEXT;
             };
-            g.fill(getX(), getY(), getRight(), getBottom(), fill);
-            if (style == ButtonStyle.OPTION) {
-                g.fill(getX(), getBottom() - 1, getRight(), getBottom(), BORDER);
-            } else {
-                int border = switch (style) {
-                    case CLOSE -> WHITE;
-                    case DANGER -> WARNING_BORDER;
-                    case PRIMARY -> active ? PRIMARY_BORDER : BORDER;
-                    default -> BORDER;
-                };
-                g.outline(getX(), getY(), getWidth(), getHeight(), dimmed ? DISABLED_BORDER : border);
+            int border = switch (style) {
+                case NAV -> selected ? ACCENT : fill;
+                case DANGER -> WARNING_BORDER;
+                case PRIMARY -> active ? ACCENT : BORDER;
+                case RESET -> highlighted ? BORDER_HOVER : ROW_BORDER;
+                case CLOSE -> highlighted ? WARNING_BORDER : BORDER;
+                default -> highlighted ? BORDER_HOVER : BORDER;
+            };
+            if (dimmed) {
+                border = DISABLED_BORDER;
             }
             if (active && keyboardFocus && isFocused()) {
-                g.outline(getX(), getY(), getWidth(), getHeight(), FOCUS);
+                border = FOCUS;
             }
-            if (active && selected) {
-                g.fill(getX() + 1, getY() + 1, getX() + 3, getBottom() - 1, ACCENT);
+            if (style == ButtonStyle.OPTION) {
+                g.fill(getX(), getY(), getRight(), getBottom(), fill);
+                if (active && keyboardFocus && isFocused()) {
+                    g.outline(getX(), getY(), getWidth(), getHeight(), FOCUS);
+                }
+            } else {
+                surface(g, getX(), getY(), getWidth(), getHeight(), fill, border);
+            }
+            if (active && keyboardFocus && isFocused() && style != ButtonStyle.OPTION) {
+                roundedOutline(g, getX() - 2, getY() - 2, getWidth() + 4, getHeight() + 4, FOCUS);
             }
             if (style == ButtonStyle.CLOSE) {
-                int x = getX() + (getWidth() - 5) / 2;
-                int y = getY() + (getHeight() - 5) / 2;
-                for (int i = 0; i < 5; i++) {
-                    g.fill(x + i, y + i, x + i + 1, y + i + 1, color);
-                    g.fill(x + 4 - i, y + i, x + 5 - i, y + i + 1, color);
+                int size = 8;
+                int x = getX() + (getWidth() - size) / 2;
+                int y = getY() + (getHeight() - size) / 2;
+                for (int i = 0; i < size - 1; i++) {
+                    int opposite = size - 2 - i;
+                    g.fill(x + i, y + i, x + i + 2, y + i + 2, color);
+                    g.fill(x + opposite, y + i, x + opposite + 2, y + i + 2, color);
                 }
                 return;
             }
             int labelWidth = font.width(getMessage());
             int labelY = getY() + (getHeight() - font.lineHeight + 1) / 2;
-            if (dropdown || style == ButtonStyle.OPTION) {
+            if (toggle) {
+                int trackX = getX() + 6;
+                int trackY = getY() + (getHeight() - 8) / 2;
+                roundedFill(g, trackX, trackY, 16, 8, active && selected ? ACCENT : 0xFF62626C);
+                roundedFill(g, trackX + (selected ? 10 : 2), trackY + 2, 4, 4,
+                        active && selected ? ACCENT_INK : TEXT);
+                g.enableScissor(getX() + 27, getY() + 1, getRight() - 3, getBottom() - 1);
+                g.text(font, getMessage(), getX() + 27 + (getWidth() - 31 - labelWidth) / 2, labelY, color, false);
+                g.disableScissor();
+            } else if (dropdown || style == ButtonStyle.OPTION || style == ButtonStyle.NAV) {
                 int textRight = getRight() - (dropdown ? 21 : 6);
                 g.enableScissor(getX() + 2, getY() + 1, textRight, getBottom() - 1);
                 g.text(font, getMessage(), getX() + 8, labelY, color, false);
@@ -1070,7 +1241,7 @@ public final class PpltradesConfigScreen extends Screen {
                 int y = labelY + (font.lineHeight - 4) / 2;
                 for (int i = -3; i <= 3; i++) {
                     int step = y + 3 - Math.abs(i);
-                    g.fill(x + i, step, x + i + 1, step + 1, active ? WHITE : MUTED);
+                    g.fill(x + i, step, x + i + 1, step + 1, color);
                 }
             }
         }

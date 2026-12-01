@@ -108,7 +108,8 @@ public final class PrivateJsonFilesTest {
     private static void configFiles(Path directory) throws Exception {
         Path path = directory.resolve("config-fixture.json");
         var absent = PpltradesConfig.readForLoad(path);
-        check(absent.saveOnLoad() && absent.config().collectPrices, "Absent config lost the normal defaults");
+        check(absent.saveOnLoad() && absent.config().collectPrices && absent.config().uploadMapPreviews,
+                "Absent config lost the normal defaults");
         check(absent.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS,
                 "Absent config lost the default price currency");
         check(absent.config().litematicaPrices
@@ -119,6 +120,7 @@ public final class PrivateJsonFilesTest {
         Files.writeString(path, "{\"collectPrices\":false}");
         var legacyConfig = PpltradesConfig.readForLoad(path);
         check(legacyConfig.saveOnLoad()
+                        && legacyConfig.config().uploadMapPreviews
                         && legacyConfig.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS
                         && legacyConfig.config().litematicaCurrency == PpltradesConfig.PriceCurrency.MIXED
                         && legacyConfig.config().litematicaHighlightMode == PpltradesConfig.LitematicaHighlightMode.WHITE,
@@ -171,6 +173,7 @@ public final class PrivateJsonFilesTest {
         config.litematicaPurchasePrices = true;
         config.litematicaCurrency = PpltradesConfig.PriceCurrency.BLOCKS;
         config.litematicaHighlightMode = PpltradesConfig.LitematicaHighlightMode.RAINBOW;
+        config.uploadMapPreviews = false;
         config.proxy = "http://name:label@127.0.0.1:7890/";
         config.signSearchAliases = Map.of("minecraft:copper_block", List.of("Медный блок", "A=B"));
         // An explicit save can repair an ordinary invalid/oversized file.
@@ -181,6 +184,7 @@ public final class PrivateJsonFilesTest {
         check(valid.saveOnLoad() && !valid.config().collectPrices, "Valid opt-out config changed");
         check(valid.config().priceCurrency == PpltradesConfig.PriceCurrency.MIXED,
                 "Price currency did not persist");
+        check(!valid.config().uploadMapPreviews, "Map preview preference did not persist");
         check(!valid.config().litematicaPrices
                         && valid.config().litematicaPurchasePrices
                         && valid.config().litematicaCurrency == PpltradesConfig.PriceCurrency.BLOCKS

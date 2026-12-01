@@ -7,6 +7,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.ChestMenu;
@@ -14,22 +15,26 @@ import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.MapItem;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.block.entity.SignTextSlot;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.saveddata.maps.MapId;
+import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeCategories;
 
 /**
@@ -184,7 +189,7 @@ public final class BarrelCollector {
 
         String key = counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
         ItemStack sample = samples.get(key);
-        report.addProperty("item", TradeCategories.itemPath(sample));
+        report.addProperty("item", TradeCategories.marketItemPath(sample));
         String variant = ItemVariants.variant(sample);
         if (variant != null) {
             report.addProperty("variant", variant);
@@ -192,6 +197,13 @@ public final class BarrelCollector {
         report.addProperty("count", counts.get(key));
         report.addProperty("maxStack", sample.getMaxStackSize());
         report.addProperty("distinctItems", counts.size());
+        PpltradesConfig config = PpltradesConfig.get();
+        if (config.collectPrices && config.uploadMapPreviews && sample.is(Items.FILLED_MAP)) {
+            String mapPreview = mapPreview(level, container);
+            if (mapPreview != null) {
+                report.addProperty("mapPreview", mapPreview);
+            }
+        }
 
         // Все товары бочки: сервер выберет тот, о котором написано на табличке. Наполнитель бывает
         // многочисленнее товара (бочка зарядов ветра, а продаётся книга "Порыв ветра").
@@ -202,7 +214,7 @@ public final class BarrelCollector {
                 .forEach(e -> {
                     ItemStack s = samples.get(e.getKey());
                     JsonObject c = new JsonObject();
-                    c.addProperty("item", TradeCategories.itemPath(s));
+                    c.addProperty("item", TradeCategories.marketItemPath(s));
                     String v = ItemVariants.variant(s);
                     if (v != null) {
                         c.addProperty("variant", v);
@@ -217,6 +229,32 @@ public final class BarrelCollector {
                 });
         report.add("candidates", candidates);
         return report;
+    }
+
+    /**
+     * Uses only map data already present on the client. Unlocked maps are omitted because their
+     * colors can reveal terrain that is still changing; no map packet is requested here.
+     */
+    private static String mapPreview(Level level, Container container) {
+        MapId sharedId = null;
+        boolean foundMap = false;
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (!stack.is(Items.FILLED_MAP)) {
+                continue;
+            }
+            MapId mapId = stack.get(DataComponents.MAP_ID);
+            if (mapId == null || (foundMap && !sharedId.equals(mapId))) {
+                return null;
+            }
+            sharedId = mapId;
+            foundMap = true;
+        }
+        if (!foundMap) {
+            return null;
+        }
+        MapItemSavedData data = MapItem.getSavedData(sharedId, level);
+        return data == null ? null : MapPreview.encodeLockedColors(data.colors, data.locked);
     }
 
     /**

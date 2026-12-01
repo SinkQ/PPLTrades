@@ -81,6 +81,8 @@
   "ppltrades.config.show_prices.tooltip": "Adds PepeLand prices to the tooltip of the item under your cursor.",
   "ppltrades.config.collect_prices": "Send price reports",
   "ppltrades.config.collect_prices.tooltip": "Allows reports from opened shop barrels. Reports include the item, quantity, whether the barrel is empty, coordinates and sign text, the server address, and a world seed hash. The service verifies your account through Mojang.",
+  "ppltrades.config.map_previews": "Upload map previews",
+  "ppltrades.config.map_previews.tooltip": "Include a locked map image when reporting a filled map for sale. Uploaded previews are public and may appear in the PPLTrades Gallery for everyone to see. Turn this off to keep map images out of reports; price reports still work.",
   "ppltrades.config.report_sold_out_on_close": "Mark sold-out listings",
   "ppltrades.config.report_sold_out_on_close.tooltip": "Reports a shop barrel that has run out of stock when you close it. The site removes the listing from sale.",
   "ppltrades.config.api_url": "Primary HTTPS address",

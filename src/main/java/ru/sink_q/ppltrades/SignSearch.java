@@ -114,7 +114,7 @@ public final class SignSearch {
 
         var id = BuiltInRegistries.ITEM.getKey(stack.getItem());
         String vanillaPath = "minecraft".equals(id.getNamespace()) ? id.getPath() : null;
-        TradeCategories.Entry entry = vanillaPath == null ? null : TradeCategories.get(vanillaPath);
+        TradeCategories.Entry entry = vanillaPath == null ? null : TradeCategories.get(stack);
         Component itemName = stack.getItemName();
         String mask = SignSearchMask.build(vanillaPath, entry == null ? null : entry.mask(), itemName.getString(),
                 PpltradesConfig.get().signSearchAliases.get(id.toString()));

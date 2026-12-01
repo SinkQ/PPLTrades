@@ -66,8 +66,8 @@ public final class ConfigScreenValuesTest {
         config.apiUrl = "https://previous.example.org";
         config.signSearchAliases = aliases;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 30 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
-            throw new AssertionError("Draft did not open with all 29 settings and a clean baseline");
+        if (SETTINGS.size() != 31 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+            throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
         draft.set(MIRRORS, List.of("https://first.example.org", "http://invalid.example.org"));
@@ -90,16 +90,26 @@ public final class ConfigScreenValuesTest {
             throw new AssertionError("Restoring the saved service address should leave a clean draft");
         }
         draft.set(SEND_REPORTS, false);
-        if (draft.editable(REPORT_BUYOUT) || !draft.value(REPORT_BUYOUT) || draft.changed(REPORT_BUYOUT)) {
+        if (draft.editable(REPORT_BUYOUT) || draft.editable(MAP_PREVIEWS)
+                || !draft.value(REPORT_BUYOUT) || !draft.value(MAP_PREVIEWS)
+                || draft.changed(REPORT_BUYOUT) || draft.changed(MAP_PREVIEWS)) {
             throw new AssertionError("Uploads should gate the report control without altering its saved preference");
         }
         draft.set(SEND_REPORTS, true);
-        if (!draft.editable(REPORT_BUYOUT) || !draft.value(REPORT_BUYOUT)) {
+        if (!draft.editable(REPORT_BUYOUT) || !draft.editable(MAP_PREVIEWS)
+                || !draft.value(REPORT_BUYOUT) || !draft.value(MAP_PREVIEWS)) {
             throw new AssertionError("Re-enabling uploads should restore the report control");
+        }
+        draft.set(MAP_PREVIEWS, false);
+        if (!draft.changed(MAP_PREVIEWS) || draft.value(MAP_PREVIEWS) || !config.uploadMapPreviews) {
+            throw new AssertionError("Map preview preference was not isolated in the collection draft");
         }
         verifyPreview(draft, config);
         verifyLegacyNetworkValues();
         verifyViewport();
+        verifyHeaderLayout();
+        verifySettingAlignment();
+        verifyInputGeometry();
         verifyDropdownWidth();
     }
 
@@ -150,6 +160,8 @@ public final class ConfigScreenValuesTest {
         var wide = PpltradesConfigScreen.Layout.forScreen(854, 480, 105, false);
         var prices = PpltradesConfigScreen.Layout.forScreen(854, 480, 105, true);
         var narrow = PpltradesConfigScreen.Layout.forScreen(427, 240, 105, true);
+        var intermediate = PpltradesConfigScreen.Layout.forScreen(620, 340, 105, true);
+        var longTabs = PpltradesConfigScreen.Layout.forScreen(854, 480, 180, true);
         var shortWindow = PpltradesConfigScreen.Layout.forScreen(320, 120, 105, true);
         int dropdownHeight = shortWindow.popupHeight(82);
         int dropdownY = shortWindow.dropdownY(shortWindow.bodyTop() - 24, shortWindow.bodyTop() - 4, dropdownHeight);
@@ -160,17 +172,19 @@ public final class ConfigScreenValuesTest {
         }
 
         if (wide.right() - wide.left() != 656 || wide.bottom() - wide.top() != 340
-                || wide.bodyTop() - wide.top() != 30 || wide.listRight() != wide.right() - 1
+                || wide.bodyTop() - wide.top() != 36 || wide.listRight() != wide.right() - 1
                 || wide.sidebarButtonX() - wide.left() - 1
                     != wide.listLeft() - 1 - wide.sidebarButtonX() - wide.sidebarButtonWidth()) {
             throw new AssertionError("Desktop layout should fill the panel beside a tightly padded sidebar");
         }
         if (!prices.sidePreview() || prices.listRight() >= prices.right() - 1
                 || !narrow.narrow() || narrow.sidePreview()
+                || intermediate.narrow() || intermediate.sidePreview() || longTabs.sidePreview()
+                || intermediate.listRight() != intermediate.right() - 1
                 || narrow.listLeft() != narrow.left() + 1 || narrow.listRight() != narrow.right() - 1) {
-            throw new AssertionError("Only the desktop price tab should reserve a column for its preview");
+            throw new AssertionError("A preview column must leave enough room for the settings, including long translations");
         }
-        for (var layout : List.of(wide, prices, narrow)) {
+        for (var layout : List.of(wide, prices, narrow, intermediate, shortWindow, longTabs)) {
             var list = new SettingsList(null, layout.listLeft(), layout.bodyTop(),
                     layout.listRight() - layout.listLeft(), layout.bodyBottom() - layout.bodyTop(), Component.empty());
             list.space(list.getHeight() + 32);
@@ -183,6 +197,82 @@ public final class ConfigScreenValuesTest {
                     || lastButton.getBottom() > list.getBottom() || list.getBottom() - lastButton.getBottom() > 8) {
                 throw new AssertionError("Scrolling should reveal the final control beside the bottom border");
             }
+        }
+    }
+
+    private static void verifyHeaderLayout() {
+        for (int screenWidth : List.of(320, 427, 609, 620, 854)) {
+            for (int screenHeight : List.of(120, 240, 480)) {
+                for (int labelWidth : List.of(55, 110, 180)) {
+                    var layout = PpltradesConfigScreen.Layout.forScreen(screenWidth, screenHeight, labelWidth, true);
+                    var header = PpltradesConfigScreen.HeaderLayout.forLayout(layout, labelWidth, labelWidth);
+                    if (header.titleWidth() < 1 || header.apply().right() > layout.right() - 1
+                            || header.close().x() < layout.left() + 1
+                            || header.apply().y() != header.close().y()) {
+                        throw new AssertionError("The title row must keep its close, heading and Apply within the panel");
+                    }
+                    int titleRight = header.close().right() + 8 + header.titleWidth();
+                    if (layout.narrow()) {
+                        if (header.tabs() == null || titleRight > header.apply().x() - 8
+                                || header.tabs().y() <= header.close().y()
+                                || header.tabs().right() > header.search().x() - 8
+                                || header.search().width() < 90 || header.tabs().width() < 60
+                                || header.tabs().y() != header.search().y()) {
+                            throw new AssertionError("Narrow headers must reflow navigation and search below the title and Apply");
+                        }
+                    } else if (header.tabs() != null || titleRight > header.search().x() - 8
+                            || header.search().right() > header.apply().x() - 8
+                            || header.search().y() != header.apply().y()) {
+                        throw new AssertionError("Wide headers must keep title, search and Apply separated");
+                    }
+                    if (header.search().right() > layout.right() - 12
+                            || header.search().y() + 20 > layout.bodyTop() - 4
+                            || layout.bodyBottom() - layout.bodyTop() < 25) {
+                        throw new AssertionError("Header controls must not consume or overlap the scrollable settings viewport");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void verifySettingAlignment() {
+        for (int rowWidth : List.of(156, 220, 267, 450)) {
+            for (int resetWidth : List.of(58, 92, 130)) {
+                int left = 40;
+                var shortTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 45, 60, resetWidth);
+                var longTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 360, 112, resetWidth);
+                for (var row : List.of(shortTitle, longTitle)) {
+                    if (row.controlX() < left || row.controlWidth() < 20 || row.resetWidth() < 20
+                            || row.resetX() + row.resetWidth() != left + rowWidth
+                            || row.controlX() + row.controlWidth() + 8 != row.resetX()
+                            || row.titleWidth() < 1
+                            || row.inline() && left + row.titleWidth() + 8 > row.controlX()) {
+                        throw new AssertionError("Setting controls must stay right-aligned, separated and inside their row");
+                    }
+                    if (!row.inline() && row.titleWidth() != rowWidth) {
+                        throw new AssertionError("Stacked setting titles must retain the full width for wrapping");
+                    }
+                }
+                if (shortTitle.resetX() != longTitle.resetX()) {
+                    throw new AssertionError("Reset controls must not drift with the setting title or value width");
+                }
+            }
+        }
+        if (!PpltradesConfigScreen.SettingLayout.forRow(0, 450, 80, 112, 92).inline()
+                || PpltradesConfigScreen.SettingLayout.forRow(0, 220, 180, 112, 92).inline()) {
+            throw new AssertionError("Setting titles must stack only when they cannot fit beside the actions");
+        }
+    }
+
+    private static void verifyInputGeometry() {
+        var input = new PpltradesConfigScreen.MenuEditBox(null, 14, 30, 120, Component.empty());
+        if (input.isBordered() || input.getInnerWidth() != 112 || input.getHeight() != 20
+                || !input.isMouseOver(15, 31) || !input.isMouseOver(133, 49)) {
+            throw new AssertionError("Custom input chrome must retain native text padding and the full control hit area");
+        }
+        input.setWidth(160);
+        if (input.getInnerWidth() != 152) {
+            throw new AssertionError("Input text padding must survive resizing");
         }
     }
 

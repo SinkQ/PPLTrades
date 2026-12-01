@@ -49,7 +49,7 @@ final class SettingsList extends AbstractContainerWidget {
     private int contentHeight;
 
     SettingsList(Font font, int x, int y, int width, int height, Component title) {
-        this(font, x, y, width, height, title, 12, 8, 8, true);
+        this(font, x, y, width, height, title, 12, 12, 8, true);
     }
 
     SettingsList(Font font, int x, int y, int width, int height, Component title,
@@ -82,7 +82,7 @@ final class SettingsList extends AbstractContainerWidget {
     }
 
     void rule() {
-        paint(() -> 13, (g, x, y, w) -> g.fill(x, y + 6, x + w, y + 7, PpltradesConfigScreen.BORDER));
+        paint(() -> 13, (g, x, y, w) -> g.fill(x, y + 6, x + w, y + 7, PpltradesConfigScreen.ROW_BORDER));
     }
 
     void label(Component label, int color) {
@@ -96,11 +96,15 @@ final class SettingsList extends AbstractContainerWidget {
     void label(Supplier<Component> supplier, int color, int inset) {
         paint(() -> {
             Component value = supplier.get();
-            return value == null ? 0 : font.split(value, innerWidth() - inset).size() * 11 + 2;
+            return value == null ? 0 : font.split(value, Math.max(1, innerWidth() - inset)).size() * 11 + 2;
         }, (g, x, y, w) -> {
             Component value = supplier.get();
             if (value != null) {
-                g.textWithWordWrap(font, value, x + inset, y + 1, w - inset, color, false);
+                int lineY = y + 1;
+                for (var line : font.split(value, Math.max(1, w - inset))) {
+                    g.text(font, line, x + inset, lineY, color, false);
+                    lineY += 11;
+                }
             }
         });
     }
@@ -192,9 +196,12 @@ final class SettingsList extends AbstractContainerWidget {
             }
             for (AbstractWidget widget : part.widgets) {
                 widget.extractRenderState(g, mouseX, mouseY, tick);
-                if (widget.isFocused() && !(widget instanceof PpltradesConfigScreen.MenuButton)) {
+                if (!(widget instanceof PpltradesConfigScreen.MenuButton)
+                        && !(widget instanceof PpltradesConfigScreen.MenuEditBox)
+                        && (widget.isFocused() || widget.isHovered())) {
                     g.outline(widget.getX() - 1, widget.getY() - 1,
-                            widget.getWidth() + 2, widget.getHeight() + 2, PpltradesConfigScreen.FOCUS);
+                            widget.getWidth() + 2, widget.getHeight() + 2,
+                            widget.isFocused() ? PpltradesConfigScreen.FOCUS : PpltradesConfigScreen.BORDER_HOVER);
                 }
             }
         }
@@ -207,8 +214,9 @@ final class SettingsList extends AbstractContainerWidget {
         if (scrollable()) {
             int x = scrollBarX() + 3;
             int y = scrollBarY();
-            g.fill(x, getY(), x + 2, getBottom(), 0xFF292931);
-            g.fill(x, y, x + 2, y + scrollerHeight(), isOverScrollbar(mouseX, mouseY) ? 0xFF2DD4BF : 0xFF626673);
+            g.fill(x, getY(), x + 2, getBottom(), PpltradesConfigScreen.ROW_BORDER);
+            g.fill(x, y, x + 2, y + scrollerHeight(),
+                    isOverScrollbar(mouseX, mouseY) ? PpltradesConfigScreen.FOCUS : 0xFF777780);
         }
     }
 

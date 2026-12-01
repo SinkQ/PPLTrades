@@ -43,6 +43,7 @@ public final class PriceApi {
     private static final Gson GSON = new Gson();
     private static final int MAX_QUEUE = 2000;
     private static final int MAX_BATCH = 50;
+    private static final int MAX_REPORT_BODY_BYTES = 65_536;
     private static final long AUTH_RETRY_DELAY_MS = 3 * 60 * 1000L;
     private static final Pattern BEARER_TOKEN = Pattern.compile("[A-Za-z0-9._~+/-]++=*");
     private static final Pattern SITE_LOGIN_CODE = Pattern.compile("[A-HJ-NP-Z2-9]{12}");
@@ -346,17 +347,11 @@ public final class PriceApi {
             return false;
         }
 
-        JsonObject body = new JsonObject();
-        body.addProperty("modVersion", modVersion());
-        body.addProperty("server", serverAddress);
-        JsonArray reports = new JsonArray();
-        batch.forEach(reports::add);
-        body.add("reports", reports);
-
         if (!PpltradesConfig.get().collectPrices) {
             requeue(batch);
             return false;
         }
+        String body = serializeBatchBody(modVersion(), serverAddress, batch);
         HttpResponse<String> response;
         try {
             response = post(session.base(), "/v1/reports", body, session.token());
@@ -387,6 +382,55 @@ public final class PriceApi {
                 return true;
             }
         }
+    }
+
+    /**
+     * Serializes copies so a preview omitted to fit the HTTP body limit remains on the queued report
+     * for a later attempt. Older servers can continue to ignore the optional field.
+     */
+    static String serializeBatchBody(String version, String serverAddress, List<JsonObject> batch) {
+        PpltradesConfig config = PpltradesConfig.get();
+        boolean includeMapPreviews = config.collectPrices && config.uploadMapPreviews;
+        List<JsonObject> reports = new ArrayList<>(batch.size());
+        for (JsonObject report : batch) {
+            JsonObject copy = report.deepCopy();
+            if (!includeMapPreviews) {
+                copy.remove("mapPreview");
+            }
+            reports.add(copy);
+        }
+        String body = reportsBody(version, serverAddress, reports);
+        while (body.getBytes(StandardCharsets.UTF_8).length > MAX_REPORT_BODY_BYTES) {
+            JsonObject largestPreviewReport = null;
+            int largestPreviewSize = -1;
+            for (JsonObject report : reports) {
+                JsonElement preview = report.get("mapPreview");
+                if (preview == null) {
+                    continue;
+                }
+                int size = GSON.toJson(preview).getBytes(StandardCharsets.UTF_8).length;
+                if (size > largestPreviewSize) {
+                    largestPreviewSize = size;
+                    largestPreviewReport = report;
+                }
+            }
+            if (largestPreviewReport == null) {
+                break;
+            }
+            largestPreviewReport.remove("mapPreview");
+            body = reportsBody(version, serverAddress, reports);
+        }
+        return body;
+    }
+
+    private static String reportsBody(String version, String serverAddress, List<JsonObject> reports) {
+        JsonObject body = new JsonObject();
+        body.addProperty("modVersion", version);
+        body.addProperty("server", serverAddress);
+        JsonArray reportArray = new JsonArray();
+        reports.forEach(reportArray::add);
+        body.add("reports", reportArray);
+        return GSON.toJson(body);
     }
 
     private static void requeue(List<JsonObject> batch) {
@@ -883,8 +927,8 @@ public final class PriceApi {
         }
     }
 
-    private static HttpResponse<String> post(String pinnedBase, String path, JsonObject body, String bearer) throws Exception {
-        return send(pinnedBase, jsonPost(path, GSON.toJson(body), bearer)).http();
+    private static HttpResponse<String> post(String pinnedBase, String path, String json, String bearer) throws Exception {
+        return send(pinnedBase, jsonPost(path, json, bearer)).http();
     }
 
     private static HttpResponse<String> get(String path) throws Exception {

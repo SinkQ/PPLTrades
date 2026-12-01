@@ -3,9 +3,12 @@ package ru.sink_q.ppltrades;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.BundleContents;
 
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -60,8 +63,23 @@ public final class TradeCategories {
     }
 
     public static Entry get(ItemStack stack) {
-        String path = itemPath(stack);
+        String path = isMapBundle(stack) ? "filled_map" : itemPath(stack);
         return path == null ? null : ITEMS.get(path);
+    }
+
+    /** Item path used by the market; map-filled bundles share the ordinary bundle product. */
+    public static String marketItemPath(ItemStack stack) {
+        return isMapBundle(stack) ? "bundle" : itemPath(stack);
+    }
+
+    /** True for a nonempty bundle whose immediate contents are all filled maps. */
+    public static boolean isMapBundle(ItemStack stack) {
+        if (stack.isEmpty() || !(stack.is(Items.BUNDLE) || Items.DYED_BUNDLE.asList().contains(stack.getItem()))) {
+            return false;
+        }
+        BundleContents contents = stack.get(DataComponents.BUNDLE_CONTENTS);
+        return contents != null && !contents.isEmpty()
+                && contents.itemCopies().allMatch(item -> item.is(Items.FILLED_MAP));
     }
 
     /** id ванильного предмета без "minecraft:" или null для предметов других модов. */

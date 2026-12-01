@@ -25,6 +25,7 @@ public final class ApiTransportTest {
     private static int failures;
 
     public static void main(String[] args) throws Exception {
+        MapPreviewTest.run();
         String challenge = "0123456789abcdef0123456789abcdef01234567";
         String nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         if (!"9adc201261739e42e1bee1e8eb5d91ec5d7de7c3".equals(AuthProof.derive(challenge, nonce))
