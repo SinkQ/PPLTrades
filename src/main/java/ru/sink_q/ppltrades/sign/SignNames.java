@@ -35,20 +35,29 @@ final class SignNames {
     private static final String[] ROMAN = {"", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"};
 
     private static ItemNameIndex index;
-    private static int builtForKeys = -1;
+    private static Set<String> builtForKeys = Set.of();
+    private static Map<String, List<String>> builtForAliases = Map.of();
+    private static Language builtForLanguage;
     private static Language ru;
     private static Language en;
 
     private SignNames() {
     }
 
-    /** Индекс названий; перестраивается, когда в статистике появились новые варианты (книги, зелья). */
+    /** Индекс названий зависит от вариантов в статистике, игровых переводов и пользовательских псевдонимов. */
     static ItemNameIndex index() {
         Set<String> keys = PriceApi.priceKeys();
-        if (index == null || keys.size() != builtForKeys) {
+        var aliases = PpltradesConfig.get().signSearchAliases;
+        Language language = Language.getInstance();
+        if (language != builtForLanguage) {
+            invalidate();
+        }
+        if (index == null || !keys.equals(builtForKeys) || !aliases.equals(builtForAliases)) {
             long start = System.nanoTime();
-            index = build(keys);
-            builtForKeys = keys.size();
+            index = build(keys, aliases);
+            builtForKeys = keys;
+            builtForAliases = aliases;
+            builtForLanguage = language;
             Ppltrades.LOGGER.debug("Индекс названий для табличек: {} названий за {} мс", index.size(),
                     (System.nanoTime() - start) / 1_000_000);
         }
@@ -62,7 +71,7 @@ final class SignNames {
         en = null;
     }
 
-    private static ItemNameIndex build(Set<String> priceKeys) {
+    private static ItemNameIndex build(Set<String> priceKeys, Map<String, List<String>> aliases) {
         loadLanguages();
         ItemNameIndex out = new ItemNameIndex(Map.of());
         for (Map.Entry<net.minecraft.resources.ResourceKey<Item>, Item> e : BuiltInRegistries.ITEM.entrySet()) {
@@ -85,7 +94,7 @@ final class SignNames {
         }
         SignSearch.tradeNames().forEach((id, names) -> names.forEach(n -> out.add(id, n)));
         hintAliases().forEach((id, names) -> names.forEach(n -> out.add(id, n)));
-        PpltradesConfig.get().signSearchAliases.forEach((id, names) -> {
+        aliases.forEach((id, names) -> {
             String path = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
             if (names != null) {
                 names.forEach(n -> out.add(path, n));

@@ -164,7 +164,7 @@
   "ppltrades.config.search_overlay.filter": "Поисковый шаблон",
   "ppltrades.config.search_overlay.both": "Название и шаблон",
   "ppltrades.config.sign_hints": "Подсказки на табличках бочек",
-  "ppltrades.config.sign_hints.tooltip": "Когда редактируете табличку на бочке в торговом мире, показывает товар, график цены, ползунок «быстрее ↔ дороже» и замечания по формату. Кнопка «Заполнить» (или Tab на пустой табличке) пишет табличку целиком по содержимому бочки.",
+  "ppltrades.config.sign_hints.tooltip": "Показывает товар, график, ползунок цены и замечания по формату. На пустой табличке кнопка «Заполнить» или Tab подставляет данные из бочки.",
   "ppltrades.tooltip.hint": "Зажмите %s — цены",
   "ppltrades.tooltip.price.listings": "%s лот.",
   "key.ppltrades.item_info": "Окно предмета (цены, график, лоты)",

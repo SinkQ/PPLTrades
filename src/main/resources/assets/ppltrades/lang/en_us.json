@@ -164,7 +164,7 @@
   "ppltrades.config.search_overlay.filter": "Search pattern",
   "ppltrades.config.search_overlay.both": "Name and pattern",
   "ppltrades.config.sign_hints": "Hints on barrel signs",
-  "ppltrades.config.sign_hints.tooltip": "While editing a sign on a barrel in the trading world, shows the item, a price chart, a faster ↔ pricier slider and format notes. The Fill button (or Tab on an empty sign) writes the whole sign from the barrel contents.",
+  "ppltrades.config.sign_hints.tooltip": "Shows the item, chart, price slider and format notes while editing a trade sign. Use Fill or Tab on an empty sign to fill it from the barrel contents.",
   "ppltrades.tooltip.hint": "Hold %s for prices",
   "ppltrades.tooltip.price.listings": "%s listings",
   "key.ppltrades.item_info": "Item window (prices, chart, listings)",

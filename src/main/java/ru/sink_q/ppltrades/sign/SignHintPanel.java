@@ -16,6 +16,7 @@ import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.block.state.properties.WoodType;
+import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.mixin.AbstractSignEditScreenAccessor;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
@@ -45,6 +46,7 @@ final class SignHintPanel extends AbstractWidget {
     private static final int CHART_H = 30;
     private static final int SLIDER_H = 22;
     private static final long FETCH_DELAY_MS = 350;
+    private static final long REFRESH_INTERVAL_MS = 5_000;
     private static final double MIN_CONFIDENCE = 0.55;
 
     private static final int C_BG = 0xE0101418;
@@ -80,6 +82,7 @@ final class SignHintPanel extends AbstractWidget {
 
     // --- результат анализа таблички ---
     private String signature = "";
+    private Map<PriceStats.Window, PriceStats.Trend> lastStats;
     private SignOfferParser.Offer offer;
     private SignLint.Parts parts;
     private List<ItemNameIndex.Match> matches = List.of();
@@ -129,9 +132,10 @@ final class SignHintPanel extends AbstractWidget {
     private void refresh() {
         String[] messages = sign.ppltrades$getMessages();
         Minecraft mc = Minecraft.getInstance();
-        String sig = String.join("\n", messages) + "|" + SignMarket.version() + "|" + PriceApi.priceKeys().size()
-                + "|" + marketReady();
-        if (sig.equals(signature)) {
+        var stats = key == null ? null : PriceApi.getPrices(key);
+        String sig = String.join("\n", messages) + "|" + sign.ppltrades$getLine() + "|" + SignMarket.version()
+                + "|" + marketReady() + "|" + System.currentTimeMillis() / REFRESH_INTERVAL_MS;
+        if (sig.equals(signature) && stats == lastStats) {
             return;
         }
         signature = sig;
@@ -171,6 +175,7 @@ final class SignHintPanel extends AbstractWidget {
             keyChangedAt = System.currentTimeMillis();
         }
         maxStack = key == null ? 64 : SignNames.maxStack(key);
+        lastStats = key == null ? null : PriceApi.getPrices(key);
         Integer slotSize = barrel != null && barrel.key().equals(key) ? barrel.slotSize() : null;
 
         // рынок: запросы только после того, как товар перестал меняться при наборе
@@ -181,9 +186,8 @@ final class SignHintPanel extends AbstractWidget {
         history = List.of();
         loading = false;
         if (key != null && confident) {
-            Map<PriceStats.Window, PriceStats.Trend> stats = PriceApi.getPrices(key);
-            if (stats != null && stats.get(PriceStats.Window.WEEK) != null) {
-                PriceStats.Trend week = stats.get(PriceStats.Window.WEEK);
+            if (lastStats != null && lastStats.get(PriceStats.Window.WEEK) != null) {
+                PriceStats.Trend week = lastStats.get(PriceStats.Window.WEEK);
                 if (week.current() != null) {
                     weekMedian = week.current().median();
                     weekLots = week.current().n();
@@ -198,8 +202,9 @@ final class SignHintPanel extends AbstractWidget {
                 if (entry.history != null) {
                     history = entry.history;
                 }
-                anchors = PriceAdvisor.anchors(
-                        new PriceAdvisor.Market(SignMarket.lots(entry, barrelPos), weekMedian, trend), player);
+                String dimension = mc.level == null ? "" : mc.level.dimension().identifier().toString();
+                anchors = PriceAdvisor.anchors(new PriceAdvisor.Market(
+                        SignMarket.lots(entry, barrelPos, PepeLand.worldId(), dimension), weekMedian, trend), player);
             } else {
                 loading = true;
             }
@@ -261,7 +266,10 @@ final class SignHintPanel extends AbstractWidget {
     /** @return true, если что-то вписали (тогда Tab не передаётся дальше) */
     boolean applySuggestion() {
         refresh();
-        if (Arrays.stream(sign.ppltrades$getMessages()).allMatch(String::isBlank)) {
+        if (place() == null) {
+            return false;
+        }
+        if (blankSign(sign.ppltrades$getMessages())) {
             return fillAll(); // пустая табличка — заполняем целиком
         }
         String[] messages = sign.ppltrades$getMessages();
@@ -286,22 +294,18 @@ final class SignHintPanel extends AbstractWidget {
             messages = sign.ppltrades$getMessages();
         }
 
-        if (quote != null) {
+        if (quote != null && (barrel == null || barrel.key().equals(key))) {
             String priceText = PriceAdvisor.signLine(quote, maxStack);
             if (offer != null) {
                 String line = messages[offer.line()];
-                String replaced = (line.substring(0, offer.start()) + priceText + line.substring(offer.end())).strip();
+                String replaced = replaceOffer(line, offer, priceText);
                 priceLine = offer.line();
-                if (font.width(replaced) <= maxWidth) {
-                    changed |= write(offer.line(), replaced);
-                } else if (font.width(priceText) <= maxWidth) {
-                    changed |= write(offer.line(), priceText);
-                }
+                changed |= write(offer.line(), replaced);
             } else {
                 int nick = parts == null ? -1 : parts.nickLine();
                 for (int i : new int[]{2, 1, 3}) {
-                    if (messages[i].isBlank() && i != nick) {
-                        changed |= write(i, priceText);
+                    if (messages[i].isBlank() && i != nick && write(i, priceText)) {
+                        changed = true;
                         priceLine = i;
                         break;
                     }
@@ -336,6 +340,9 @@ final class SignHintPanel extends AbstractWidget {
      * как товар разложен в бочке и сколько его там; последняя строка — ник.
      */
     boolean fillAll() {
+        if (!blankSign(sign.ppltrades$getMessages())) {
+            return false;
+        }
         refresh();
         String target = barrel != null ? barrel.key() : confident ? key : null;
         if (target == null) {
@@ -349,9 +356,6 @@ final class SignHintPanel extends AbstractWidget {
             return false;
         }
         double keepSlider = slider;
-        for (int i = 0; i < 4; i++) {
-            write(i, "");
-        }
         write(0, name.get(0));
         if (name.size() > 1) {
             write(1, name.get(1));
@@ -366,8 +370,7 @@ final class SignHintPanel extends AbstractWidget {
         if (font.width(player) <= maxWidth) {
             write(3, player);
         }
-        if (quote != null) {
-            write(2, PriceAdvisor.signLine(quote, maxStack));
+        if (target.equals(key) && quote != null && write(2, PriceAdvisor.signLine(quote, maxStack))) {
             flash(Component.translatable("ppltrades.sign.filled"));
         } else {
             flash(Component.translatable(loading ? "ppltrades.sign.filled_no_price.loading"
@@ -380,7 +383,7 @@ final class SignHintPanel extends AbstractWidget {
 
     private boolean write(int lineIndex, String text) {
         String[] messages = sign.ppltrades$getMessages();
-        if (text.equals(messages[lineIndex])) {
+        if (text.equals(messages[lineIndex]) || font.width(text) > sign.ppltrades$getSign().getMaxTextLineWidth()) {
             return false;
         }
         int current = sign.ppltrades$getLine();
@@ -391,6 +394,14 @@ final class SignHintPanel extends AbstractWidget {
             sign.ppltrades$getSignField().setCursorToEnd();
         }
         return true;
+    }
+
+    static boolean blankSign(String[] messages) {
+        return Arrays.stream(messages).allMatch(String::isBlank);
+    }
+
+    static String replaceOffer(String line, SignOfferParser.Offer offer, String price) {
+        return line.substring(0, offer.start()) + price + line.substring(offer.end());
     }
 
     private void flash(Component message) {
@@ -576,6 +587,9 @@ final class SignHintPanel extends AbstractWidget {
 
     /** Кнопка «Заполнить» правым краем в {@code right}; возвращает ширину. */
     private int drawFillButton(int right, int y) {
+        if (!blankSign(sign.ppltrades$getMessages())) {
+            return 0;
+        }
         boolean can = barrel != null || (key != null && confident);
         Component label = Component.translatable("ppltrades.sign.fill");
         int w = font.width(label) + 10;
@@ -777,6 +791,8 @@ final class SignHintPanel extends AbstractWidget {
         if (r == null) {
             setSize(0, 0);
             track = null;
+            fillButton = null;
+            dragging = false;
             return;
         }
         setX(r.x());
@@ -897,7 +913,7 @@ final class SignHintPanel extends AbstractWidget {
 
     @Override
     public boolean mouseScrolled(double mx, double my, double scrollX, double scrollY) {
-        if (anchors == null || track == null || !isMouseOver(mx, my)) {
+        if (scrollY == 0 || !onTrack(mx, my)) {
             return false;
         }
         slider = PriceSlider.scroll(slider, scrollY);
