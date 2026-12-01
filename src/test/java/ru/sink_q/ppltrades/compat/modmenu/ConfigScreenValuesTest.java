@@ -66,7 +66,7 @@ public final class ConfigScreenValuesTest {
         config.apiUrl = "https://previous.example.org";
         config.signSearchAliases = aliases;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 29 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 30 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all 29 settings and a clean baseline");
         }
         draft.defaults(ADDRESS);

@@ -43,6 +43,7 @@ public class Ppltrades implements ClientModInitializer {
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_F7, KEY_CATEGORY));
         SiteLoginCommand.register();
         BarrelHighlight.register();
+        ru.sink_q.ppltrades.sign.SignHints.register();
         if (LitematicaMixinPlugin.supported()) {
             LitematicaPrices.register();
         }

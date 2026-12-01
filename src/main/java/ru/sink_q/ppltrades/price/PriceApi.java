@@ -92,6 +92,11 @@ public final class PriceApi {
         return prices.get(itemPath);
     }
 
+    /** Все ключи, по которым есть статистика (включая варианты: {@code enchanted_book@mending=1}). */
+    public static java.util.Set<String> priceKeys() {
+        return prices.keySet();
+    }
+
     public static void clearPrices() {
         prices = Map.of();
     }

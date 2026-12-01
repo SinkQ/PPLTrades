@@ -170,6 +170,14 @@ final class SignSearchMask {
                 : "(?:" + catalog + "|" + aliases + ")");
     }
 
+    /** Встроенные торговые названия (без пользовательских): id без "minecraft:" → названия. */
+    static Map<String, List<String>> builtInNames() {
+        Map<String, List<String>> out = new java.util.HashMap<>();
+        ALIASES.forEach((id, names) -> out.computeIfAbsent(id, k -> new java.util.ArrayList<>()).addAll(names));
+        TRADE_ALIASES.forEach((id, names) -> out.computeIfAbsent(id, k -> new java.util.ArrayList<>()).addAll(names));
+        return out;
+    }
+
     private static Map<String, List<String>> loadTradeAliases() {
         try (var in = SignSearchMask.class.getResourceAsStream("/assets/ppltrades/sign_aliases.json")) {
             if (in == null) {

@@ -88,6 +88,7 @@ final class ConfigDraft {
             choice(Tab.SIGNS, "", "search_overlay", "search_overlay", SearchOverlay.values(),
                     c -> c.searchOverlay, (c, v) -> c.searchOverlay = v),
             ALIASES,
+            toggle(Tab.SIGNS, "", "sign_hints", c -> c.signHints, (c, v) -> c.signHints = v),
             toggle(Tab.LITEMATICA, "", "litematica_prices", c -> c.litematicaPrices, (c, v) -> c.litematicaPrices = v),
             toggle(Tab.LITEMATICA, "", "litematica_purchase_prices",
                     c -> c.litematicaPurchasePrices, (c, v) -> c.litematicaPurchasePrices = v),
