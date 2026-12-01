@@ -122,6 +122,8 @@ final class DealPanel extends AbstractWidget {
     private boolean own;
     /** В бочке есть предметы, но не товар с таблички: это декорация. */
     private boolean decor;
+    /** Цены на панели за стак, а не за штуку. */
+    private boolean perStack;
     /** Сколько разных товаров в бочке: «Кораллы» на табличке и пять видов внутри. */
     private int kinds;
     private DealMath.Verdict verdict;
@@ -270,6 +272,7 @@ final class DealPanel extends AbstractWidget {
         icon = sample != null ? sample.copyWithCount(1) : SignNames.icon(key);
         maxStack = sample != null ? sample.getMaxStackSize() : SignNames.maxStack(key);
         Integer slotSize = BarrelMemory.uniformSlot(slots.get(key));
+        perStack = false; // уточняется ниже, когда известна цена
         int stock = counts.getOrDefault(key, 0);
         kinds = counts.size();
         decor = stock == 0 && !counts.isEmpty();
@@ -296,6 +299,8 @@ final class DealPanel extends AbstractWidget {
             verdict = null;
             return;
         }
+        // Дешёвое (дешевле алмаза за штуку) показываем за стак: «1 алм/ст» читается лучше, чем «0.016 алм/шт».
+        perStack = maxStack > 1 && offer.priceDiamonds() / pack < 1;
         DealMath.Here here = new DealMath.Here(offer.priceDiamonds() / pack, pack, stock,
                 barrelPos.getX(), barrelPos.getY(), barrelPos.getZ());
         verdict = DealMath.evaluate(here, SignMarket.dealLots(entry), player, weekMedian);
@@ -795,7 +800,7 @@ final class DealPanel extends AbstractWidget {
         MutableComponent sub;
         if (offerText != null && verdict != null) {
             sub = Component.literal(offerText).withColor(C_INFO).append(Component.literal(" · ").withColor(C_DIM))
-                    .append(Component.literal(price(verdict.here().unit()) + " " + tr("per_item").getString()).withColor(C_MUTED));
+                    .append(Component.literal(price(verdict.here().unit()) + " " + unitLabel()).withColor(C_MUTED));
         } else {
             sub = tr("title").withColor(C_MUTED);
         }
@@ -861,7 +866,7 @@ final class DealPanel extends AbstractWidget {
             int bin = (int) Math.min(DealMath.HISTOGRAM_BINS - 1, Math.max(0, (mouseX - x0 - offset) / Math.max(1, bw)));
             double from = Math.exp(Math.log(lo) + (Math.log(hi) - Math.log(lo)) * bin / DealMath.HISTOGRAM_BINS);
             double to = Math.exp(Math.log(lo) + (Math.log(hi) - Math.log(lo)) * (bin + 1) / DealMath.HISTOGRAM_BINS);
-            tooltip(tr("hist_tip", price(from), price(to), hist[bin]));
+            tooltip(tr("hist_tip", price(from), price(to), hist[bin], unitLabel()));
         }
     }
 
@@ -912,7 +917,7 @@ final class DealPanel extends AbstractWidget {
         g.text(font, Component.literal(hiText), x0 + inner - font.width(hiText) - 2, y0 + h - 9, C_DIM, false);
         if (new Rect(x0, y0, inner, h).contains(mouseX, mouseY)) {
             tooltip(tr("week_tip.median").withColor(0xFF6FB7FF), tr("week_tip.min").withColor(C_GOOD),
-                    tr("week_tip.here", price(v.here().unit())));
+                    tr("week_tip.here", price(v.here().unit()), unitLabel()));
         }
     }
 
@@ -938,7 +943,7 @@ final class DealPanel extends AbstractWidget {
             if (lot.pack() > 0) {
                 tip.add(tr("tip.offer", PriceAdvisor.quantityText(lot.pack(), maxStack), money(lot.packPrice())));
             }
-            tip.add(tr("tip.unit", price(lot.unit()), delta));
+            tip.add(tr("tip.unit", price(lot.unit()), delta, unitLabel()));
             tip.add(tr("tip.stock", lot.count()));
             tip.add(tr("tip.pos", lot.x(), lot.y(), lot.z()));
             tip.add(tr("tip.seen", age(lot.ageSeconds())));
@@ -1243,8 +1248,14 @@ final class DealPanel extends AbstractWidget {
         return tr("age.day", seconds / 86_400);
     }
 
-    static String price(double unit) {
-        return SignHintPanel.price(unit);
+    /** Цена за штуку в выбранной единице: за штуку или за стак (см. {@link #perStack}). */
+    private String price(double unit) {
+        return SignHintPanel.price(perStack ? unit * maxStack : unit);
+    }
+
+    /** «алм/шт» или «алм/ст». */
+    private String unitLabel() {
+        return tr(perStack ? "per_stack" : "per_item").getString();
     }
 
     /** Сумма в алмазах: целые, если больше 10, иначе с десятыми. */
