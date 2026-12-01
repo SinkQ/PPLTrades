@@ -80,6 +80,7 @@ public class Ppltrades implements ClientModInitializer {
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });

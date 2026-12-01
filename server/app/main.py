@@ -139,6 +139,8 @@ class ReportIn(BaseModel):
     slots: list[SlotIn] | None = Field(default=None, max_length=54)
     phase: str = Field(default="open", pattern=r"^(open|close)$")
     age: int = Field(default=0, ge=0, le=60 * 86400)
+    # Generated once per collector observation and preserved across retries/offline queue copies.
+    observationId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
     @model_validator(mode="after")
     def _empty_or_stocked(self) -> "ReportIn":
@@ -400,12 +402,18 @@ class SiteSessionGuard:
         admin_portfolio = path == "/v1/admin/portfolio/assets" or path.startswith("/v1/admin/portfolio/assets/")
         vault = path == "/v1/vault" or path.startswith("/v1/vault/")
         admin_vault = path == "/v1/admin/vault" or path.startswith("/v1/admin/vault/")
-        if not login and not comment and not portfolio and not admin_portfolio and not vault and not admin_vault:
+        shop = path == "/v1/shop" or path.startswith("/v1/shop/")
+        if (not login and not comment and not portfolio and not admin_portfolio and not vault
+                and not admin_vault and not shop):
             await self.app(scope, receive, send)
             return
 
+        response_started = False
+
         async def no_store(message: Message) -> None:
+            nonlocal response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 message["headers"] = [
                     (k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"
                 ] + [(b"cache-control", b"no-store")]
@@ -413,6 +421,21 @@ class SiteSessionGuard:
 
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
+        if shop:
+            # Shop API callers authenticate with bearer tokens, not browser cookies;
+            # apply only the cache policy, never the cookie-site CSRF checks below.
+            try:
+                await self.app(scope, receive, no_store)
+            except Exception:
+                # ServerErrorMiddleware is outside user middleware, so an unhandled
+                # exception there would otherwise produce a cacheable generic 500.
+                if response_started:
+                    raise
+                log.exception("shop request failed")
+                await JSONResponse({"error": "shop temporarily unavailable"}, status_code=500)(
+                    scope, receive, no_store,
+                )
+            return
         if vault or admin_vault:
             await self._vault(scope, receive, no_store)
             return
@@ -660,8 +683,10 @@ def create_app(
     avatars = AvatarService()
 
     def purge() -> None:
-        cutoff = int(time.time()) - settings.retention_days * 86400
-        deleted = db.purge_older_than(cutoff)
+        deleted = 0
+        if settings.retention_days > 0:
+            cutoff = int(time.time()) - settings.retention_days * 86400
+            deleted = db.purge_older_than(cutoff)
         shop_store.purge()
         if deleted:
             cache.invalidate()
@@ -679,12 +704,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.http = httpx.AsyncClient(transport=http_transport, timeout=10.0)
-        task = asyncio.create_task(purge_loop()) if settings.retention_days > 0 else None
+        task = asyncio.create_task(purge_loop())
         try:
             yield
         finally:
-            if task is not None:
-                task.cancel()
+            task.cancel()
             await app.state.http.aclose()
             db.close()
 
@@ -932,13 +956,11 @@ def create_app(
         buyer_hash = hmac.new(settings.secret.encode(), b"shop-buyer\0" + ident.uuid.encode(),
                               hashlib.sha256).hexdigest()[:32]
         rows: list[dict[str, Any]] = []
-        kept: list[ReportIn] = []
         ignored = 0
         for r in body.reports:
             if settings.trading_worlds and r.world and r.world not in settings.trading_worlds:
                 ignored += 1  # barrel outside the trading world: not stored at all
                 continue
-            kept.append(r)
             candidates = [c.model_dump(exclude_none=True) for c in r.candidates]
             item, variant, count, max_stack, price, error = resolve_offer(
                 candidates, r.signs,
@@ -957,16 +979,13 @@ def create_app(
                 "price_per_item": price, "parse_error": error,
                 "mod_version": body.modVersion,
                 "observed_at": now - r.age, "payment": r.payment, "phase": r.phase,
+                "observation_id": r.observationId,
                 "buyer": buyer_hash,
                 "slots_json": json.dumps([s.model_dump() for s in r.slots], separators=(",", ":"))
                 if r.slots is not None else None,
             })
-        # Close-time states only feed the seller dashboard: price statistics keep one observation per visit.
-        public_rows = [row for row, r in zip(rows, kept) if r.phase == "open" or row["item"] == EMPTY_ITEM]
-        accepted, duplicates, unparsed = db.insert_reports(public_rows, settings.duplicate_window_seconds) \
-            if public_rows else (0, 0, 0)
-        if rows:
-            shop_store.observe(rows)
+        accepted, duplicates, unparsed = shop_store.ingest(rows, settings.duplicate_window_seconds) \
+            if rows else (0, 0, 0)
         return {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed, "ignored": ignored}
 
     def price_snapshot() -> dict:

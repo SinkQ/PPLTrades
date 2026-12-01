@@ -159,12 +159,12 @@ def test_ack_marks_events_delivered(client: TestClient) -> None:
     assert len(events(client, unread=True)) == 1
 
 
-def test_signs_without_owner_drop_the_claim(client: TestClient) -> None:
+def test_third_party_sign_change_cannot_drop_or_take_the_claim(client: TestClient) -> None:
     send(client, SELLER, "Seller_1", barrel(10))
     send(client, OTHER, "Other", barrel(3, sign=["Незерит", "1 шт - 9 алм", "", "Other"]))
-    assert shop(client)["barrels"] == []
+    assert shop(client)["barrels"][0]["count"] == 10
     assert events(client) == []
-    assert len(shop(client, OTHER, "Other")["barrels"]) == 1
+    assert shop(client, OTHER, "Other")["barrels"] == []
 
 
 def test_other_named_player_cannot_take_over(client: TestClient) -> None:

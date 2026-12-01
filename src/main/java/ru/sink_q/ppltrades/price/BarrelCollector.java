@@ -147,6 +147,7 @@ public final class BarrelCollector {
     private static String stateOf(JsonObject report) {
         JsonObject copy = report.deepCopy();
         copy.remove("observedAtMs");
+        copy.remove("observationId");
         copy.remove("mapPreview");
         copy.remove("phase");
         return copy.toString();
@@ -221,6 +222,7 @@ public final class BarrelCollector {
         report.addProperty("z", barrel.getZ());
         report.add("signs", signs);
         report.addProperty("observedAtMs", System.currentTimeMillis());
+        report.addProperty("observationId", java.util.UUID.randomUUID().toString());
         report.addProperty("payment", payment(container));
         report.add("slots", slots(container));
         if (counts.isEmpty()) {

@@ -1,18 +1,19 @@
-"""Seller dashboard: a player's own trade barrels, detected purchases and notifications.
+"""Seller dashboard: a player's own trade barrels, inferred purchases and notifications.
 
 A barrel belongs to the player whose nickname is written on one of its signs (PepeLand signs carry the
 seller's nickname). The owner's own mod claims it the first time it reports the barrel; from then on every
 observation of that barrel (from any PPLTrades user) is compared with the previous one:
 
-* less of the same product than before, seen by someone else -> a purchase (``sale`` event);
+* less of the same product than before, seen by someone else -> an inferred purchase (``sale`` event);
 * nothing left -> also a ``sold_out`` event, so the owner knows to restock;
 * the owner's own observations (restocking, collecting diamonds) only move the baseline.
 
-Revenue is the increase of diamonds in the barrel when both observations carry the payment count, otherwise
-an estimate from the parsed sign price (``estimated``). Purchases made while nobody with the mod looked at the
+Revenue uses the observed increase of diamonds when both observations carry the payment count, otherwise
+an estimate from the parsed sign price (``estimated``). Neither is proof of a transaction: concurrent
+visitors, unobserved restocks and withdrawals can affect these deltas. Purchases made while nobody with the mod looked at the
 barrel are only noticed on the next observation, so an event carries ``since`` (previous observation) and
-``ts`` (when the change was seen). Events stay on the server until the owner's mod acknowledges them, which is
-how purchases made while the owner was offline reach them on their next login.
+``ts`` (when the change was seen). Events stay unread until the owner's mod acknowledges them, within
+the event-count and 90-day retention limits.
 
 Competition: every priced observation of another barrel with the same product is compared with the owners'
 prices. A cheaper offer creates an ``undercut`` event once per competitor (again only if it drops further), and
@@ -21,15 +22,23 @@ rate before and after being undercut.
 
 Buyers stay anonymous: a purchase seen by the buyer's own mod (open -> close) stores only a keyed hash of the
 buyer, and the API returns per-response sequence numbers, which are enough for unique/returning buyer counts.
+
+Wire compatibility: reports may include observationId (1-64 ASCII letters, digits, "_" or "-").
+Generate it once per observation, not per attempt. It is scoped to the authenticated reporter and
+retained for a little over two hours, longer than the one-hour live comparison horizon. Legacy
+reports use a five-second fingerprint tolerance for rounded-age retry drift; without stable ids,
+rapid identical real states and replays cannot always be distinguished. Older queued observations
+can still contribute historical public prices, but do not claim/update live shop stock.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Literal
 
 from .db import Database
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT
@@ -53,6 +62,7 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     slots_json TEXT NULL,
     created_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
+    history_after INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
@@ -96,22 +106,49 @@ CREATE TABLE IF NOT EXISTS shop_undercuts (
     cz INTEGER NOT NULL,
     price REAL NOT NULL,
     first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (world, dimension, x, y, z, cdimension, cx, cy, cz)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_undercuts_competitor ON shop_undercuts(world, cdimension, cx, cy, cz);
+CREATE TABLE IF NOT EXISTS shop_ingestions (
+    reporter_uuid TEXT NOT NULL,
+    token TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (reporter_uuid, token, observed_at)
+);
+CREATE INDEX IF NOT EXISTS idx_shop_ingestions_received ON shop_ingestions(received_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_shop_ingestions_id
+    ON shop_ingestions(reporter_uuid, token) WHERE token GLOB 'id:*';
+CREATE TABLE IF NOT EXISTS shop_observation_clock (
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (world, dimension, x, y, z)
+);
+CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(received_at);
 """
 
 MAX_BARRELS_PER_OWNER = 200
 MAX_EVENTS_PER_OWNER = 2000
 EVENT_RETENTION_SECONDS = 90 * 86400
-# Observations a client kept in its offline queue longer than this are too old to compare: the next
-# fresh observation is compared with the old baseline instead, so nothing is lost.
+# Old queued observations do not rewind current state. A later fresh comparison may infer a net
+# change, but cannot recover unobserved purchases/restocks individually.
 MAX_OBSERVATION_AGE = 3600
+# Stable client ids give exact replay protection. Older clients provide only a rounded age:
+# conservatively suppress indistinguishable states within this small retry/clock-rounding margin.
+LEGACY_RETRY_DRIFT_SECONDS = 5
+INGESTION_RETENTION_SECONDS = 2 * MAX_OBSERVATION_AGE + LEGACY_RETRY_DRIFT_SECONDS
 WINDOWS = {"day": 86400, "week": 7 * 86400, "month": 30 * 86400}
 HISTORY_SECONDS = 30 * 86400
 MAX_HISTORY_ROWS = 5000
 # Listings seen within this period count as current competitors.
 COMPETITION_SECONDS = 7 * 86400
+CLOCK_RETENTION_SECONDS = COMPETITION_SECONDS
 # Prices are floats per item: ignore differences below this relative tolerance.
 PRICE_EPSILON = 1e-6
 _NAME_CHARS = "A-Za-z0-9_"
@@ -147,6 +184,13 @@ class ShopStore:
         self.db = db
         with db._lock:
             db._conn.executescript(SCHEMA)
+            columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_barrels)")}
+            if "history_after" not in columns:
+                db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN history_after INTEGER NOT NULL DEFAULT 0")
+            columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_undercuts)")}
+            if "last_seen" not in columns:
+                db._conn.execute("ALTER TABLE shop_undercuts ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0")
+                db._conn.execute("UPDATE shop_undercuts SET last_seen=first_seen")
 
     # --- ingest -----------------------------------------------------------------
 
@@ -156,31 +200,117 @@ class ShopStore:
         Returns the number of new events."""
 
         def run(conn: sqlite3.Connection) -> int:
-            created = 0
-            for row in rows:
-                created += self._observe_one(conn, row)
-                created += self._competition(conn, row)
+            created, _, _ = self._process(conn, rows)
             return created
 
         return self.db._tx(run, immediate=True)
 
+    def ingest(self, rows: list[dict[str, Any]], duplicate_window: int) -> tuple[int, int, int]:
+        """Atomically ingest public and private states; a retry cannot commit only one side."""
+        def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
+            _, public_rows, replayed = self._process(conn, rows)
+            accepted, duplicates, unparsed = self.db.insert_reports(public_rows, duplicate_window, connection=conn)
+            return accepted, duplicates + replayed, unparsed
+
+        return self.db._tx(run, immediate=True)
+
+    def _process(self, conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> tuple[int, list[dict], int]:
+        created = 0
+        public_rows = []
+        replayed = 0
+        for row in rows:
+            status = self._admit(conn, row)
+            if status == "accepted":
+                created += self._observe_one(conn, row)
+                created += self._competition(conn, row)
+            # Preserve historical price ingestion for older clients/queues, but never let a
+            # known stale state or replay replace a fresher listing. Public observations do not
+            # confer authority to mutate private ownership.
+            public = row.get("phase", "open") == "open" or row["item"] == EMPTY_ITEM
+            if status == "duplicate" and public:
+                replayed += 1
+            if status in {"accepted", "old", "untrusted", "legacy_duplicate"} and public:
+                # Without an id, a rapid real restock can be indistinguishable from a retry.
+                # Keep the existing public state-aware deduplication semantics in that case.
+                public_rows.append(dict(row, ts=row.get("observed_at", row["ts"])))
+        return created, public_rows, replayed
+
+    @staticmethod
+    def _admit(
+        conn: sqlite3.Connection, r: dict[str, Any],
+    ) -> Literal["accepted", "duplicate", "legacy_duplicate", "stale", "old", "untrusted"]:
+        """One shared replay/order/ownership gate for both stock and competition processing."""
+        ts = r.get("observed_at", r["ts"])
+        if ts > r["ts"]:
+            return "stale"
+        observation_id = r.get("observation_id")
+        if observation_id is not None:
+            token = "id:" + observation_id
+            seen = conn.execute(
+                "SELECT 1 FROM shop_ingestions WHERE reporter_uuid=? AND token=? LIMIT 1",
+                (r["uuid"], token),
+            ).fetchone()
+        else:
+            # Do not fingerprint the receipt time, derived age or keyed buyer hash. A retry can
+            # change these without changing the observation; a mod upgrade can change its version.
+            content = {k: v for k, v in r.items()
+                       if k not in {"ts", "observed_at", "observation_id", "buyer", "mod_version"}}
+            token = "legacy:" + hashlib.sha256(
+                json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
+            ).hexdigest()
+            seen = conn.execute(
+                "SELECT 1 FROM shop_ingestions WHERE reporter_uuid=? AND token=? "
+                "AND observed_at BETWEEN ? AND ? LIMIT 1",
+                (r["uuid"], token, ts - LEGACY_RETRY_DRIFT_SECONDS, ts + LEGACY_RETRY_DRIFT_SECONDS),
+            ).fetchone()
+        if seen is not None and observation_id is not None:
+            return "duplicate"
+        place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
+        clock = conn.execute(
+            "SELECT observed_at FROM shop_observation_clock "
+            "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+        ).fetchone()
+        prev = conn.execute(
+            "SELECT owner_uuid, owner_name, last_seen FROM shop_barrels "
+            "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+        ).fetchone()
+        if ((clock is not None and ts < clock["observed_at"])
+                or (prev is not None and ts < prev["last_seen"])):
+            return "stale"
+        if seen is not None:
+            return "legacy_duplicate"
+        if r["ts"] - ts > MAX_OBSERVATION_AGE:
+            return "old"
+        conn.execute(
+            "INSERT INTO shop_ingestions (reporter_uuid, token, observed_at, received_at) VALUES (?,?,?,?)",
+            (r["uuid"], token, ts, r["ts"]),
+        )
+        if prev is not None:
+            if prev["owner_uuid"] != r["uuid"] and not sign_mentions(
+                json.loads(r["signs_json"]), prev["owner_name"],
+            ):
+                # Crowd observations do not authorize deleting/transferring another owner's claim.
+                # Only the authenticated owner's remove endpoint relinquishes it.
+                return "untrusted"
+        conn.execute(
+            "INSERT INTO shop_observation_clock (world, dimension, x, y, z, observed_at, received_at) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "observed_at=excluded.observed_at, received_at=excluded.received_at",
+            (*place, ts, r["ts"]),
+        )
+        return "accepted"
+
     def _observe_one(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
         place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
         signs = json.loads(r["signs_json"])
-        ts = r.get("observed_at") or r["ts"]
-        if r["ts"] - ts > MAX_OBSERVATION_AGE or r["variant"] == UNRESOLVED_VARIANT:
+        ts = r.get("observed_at", r["ts"])
+        if r["variant"] == UNRESOLVED_VARIANT:
             return 0  # the product is unknown: nothing to compare
         prev = conn.execute(
             "SELECT * FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
         reporter_owns_sign = sign_mentions(signs, r["name"])
 
-        if prev is not None and ts < prev["last_seen"]:
-            return 0  # a stale queued observation must not rewind the state
-        if prev is not None and prev["owner_uuid"] != r["uuid"] and not sign_mentions(signs, prev["owner_name"]):
-            # The signs no longer name the owner: the barrel was given away or rebuilt.
-            conn.execute("DELETE FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place)
-            prev = None
         if prev is None:
             if not reporter_owns_sign:
                 return 0  # nobody tracks this barrel
@@ -209,7 +339,8 @@ class ShopStore:
         if sold > 0:
             price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
             revenue, estimated = _revenue(sold, price, prev["payment"], r.get("payment"))
-            # Only a close-time state proves that this reporter took the items during their own visit.
+            # Close-time changes can be associated with a reporter, but remain observations,
+            # not transaction proofs (e.g. another player may have the barrel open too).
             buyer = r.get("buyer") if r.get("phase") == "close" else None
             self._event(conn, prev, "sale", ts, prev["last_seen"], sold, revenue, estimated, buyer=buyer)
             events += 1
@@ -247,25 +378,39 @@ class ShopStore:
             variant = variant if variant != SOLD_OUT_VARIANT else ""
         payment = r.get("payment") if r.get("payment") is not None else keep_payment
         slots = r.get("slots_json") if r.get("slots_json") is not None else keep_slots
+        existing = conn.execute(
+            "SELECT item, variant, history_after FROM shop_barrels "
+            "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+        ).fetchone()
+        changed_product = existing is not None and (item, variant) != (existing["item"], existing["variant"])
+        if existing is None or changed_product:
+            # A new claim/product starts its own sales-rate history, even if a product changes
+            # A -> B -> A within one second. Global revenue/history is not deleted.
+            history_after = conn.execute("SELECT COALESCE(MAX(id), 0) FROM shop_events").fetchone()[0]
+            created_at = ts
+            conn.execute(
+                "DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
+            )
+        else:
+            history_after = existing["history_after"]
         conn.execute(
             "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
-            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
             "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
             "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
             "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
-            "slots_json=excluded.slots_json, last_seen=excluded.last_seen",
+            "slots_json=excluded.slots_json, created_at=excluded.created_at, last_seen=excluded.last_seen, "
+            "history_after=excluded.history_after",
             (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
-             payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts),
+             payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after),
         )
 
     def _competition(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
         """Compare a priced observation with every tracked barrel selling the same product."""
         world = r.get("world", "")
         competitor = (world, r["dimension"], r["x"], r["y"], r["z"])
-        ts = r.get("observed_at") or r["ts"]
-        if r["ts"] - ts > MAX_OBSERVATION_AGE:
-            return 0
+        ts = r.get("observed_at", r["ts"])
         price = r.get("price_per_item")
         priced = price is not None and price > 0 and not _sold_out(r["item"], r["variant"]) \
             and r["variant"] != UNRESOLVED_VARIANT
@@ -287,6 +432,16 @@ class ShopStore:
             conn.execute("DELETE FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=?",
                          competitor)
             return 0
+        # A priced switch A -> B must end A's undercut period too. Also remove orphaned links
+        # and links to the competitor's own barrels after an authenticated claim.
+        conn.execute(
+            "DELETE FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=? "
+            "AND NOT EXISTS (SELECT 1 FROM shop_barrels b WHERE b.world=shop_undercuts.world "
+            "AND b.dimension=shop_undercuts.dimension AND b.x=shop_undercuts.x "
+            "AND b.y=shop_undercuts.y AND b.z=shop_undercuts.z AND b.item=? AND b.variant=? "
+            "AND b.count>0 AND b.owner_uuid<>?)",
+            (*competitor, r["item"], r["variant"], own["owner_uuid"] if own is not None else ""),
+        )
         mine = conn.execute(
             "SELECT * FROM shop_barrels WHERE world=? AND item=? AND variant=? AND count>0 "
             "AND price_per_item IS NOT NULL AND owner_uuid<>? AND NOT (dimension=? AND x=? AND y=? AND z=?)",
@@ -302,16 +457,25 @@ class ShopStore:
                              "AND cdimension=? AND cx=? AND cy=? AND cz=?", key)
                 continue
             known = conn.execute(
-                "SELECT price FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
+                "SELECT price, last_seen FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
                 "AND cdimension=? AND cx=? AND cy=? AND cz=?", key,
             ).fetchone()
+            if known is not None and ts - known["last_seen"] > COMPETITION_SECONDS:
+                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
+                             "AND cdimension=? AND cx=? AND cy=? AND cz=?", key)
+                known = None
             if known is not None and price >= known["price"] * (1 - PRICE_EPSILON):
+                conn.execute(
+                    "UPDATE shop_undercuts SET price=?, last_seen=? "
+                    "WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
+                    "AND cdimension=? AND cx=? AND cy=? AND cz=?", (price, ts, *key),
+                )
                 continue  # already reported at this (or a lower) price
             conn.execute(
-                "INSERT INTO shop_undercuts (world, dimension, x, y, z, cdimension, cx, cy, cz, price, first_seen) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z, cdimension, cx, cy, cz) "
-                "DO UPDATE SET price=excluded.price",
-                (*key, price, ts),
+                "INSERT INTO shop_undercuts (world, dimension, x, y, z, cdimension, cx, cy, cz, price, first_seen, last_seen) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z, cdimension, cx, cy, cz) "
+                "DO UPDATE SET price=excluded.price, last_seen=excluded.last_seen",
+                (*key, price, ts, ts),
             )
             self._event(conn, barrel, "undercut", ts, None, 0, None, False,
                         price=price, my_price=barrel["price_per_item"], competitor=(r["x"], r["y"], r["z"]))
@@ -350,14 +514,15 @@ class ShopStore:
                 (uuid,),
             ).fetchall()
             sales = conn.execute(
-                "SELECT world, dimension, x, y, z, ts, quantity, revenue, estimated, buyer FROM shop_events "
+                "SELECT id, item, variant, world, dimension, x, y, z, ts, quantity, revenue, estimated, buyer FROM shop_events "
                 "WHERE owner_uuid=? AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
                 (uuid, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
             ).fetchall()
             undercuts = conn.execute(
                 "SELECT u.* FROM shop_undercuts u JOIN shop_barrels b ON b.world=u.world AND "
-                "b.dimension=u.dimension AND b.x=u.x AND b.y=u.y AND b.z=u.z WHERE b.owner_uuid=?",
-                (uuid,),
+                "b.dimension=u.dimension AND b.x=u.x AND b.y=u.y AND b.z=u.z "
+                "WHERE b.owner_uuid=? AND u.last_seen>=?",
+                (uuid, now - COMPETITION_SECONDS),
             ).fetchall()
             unread = conn.execute(
                 "SELECT COUNT(*) FROM shop_events WHERE owner_uuid=? AND delivered=0", (uuid,),
@@ -379,8 +544,13 @@ class ShopStore:
             buyer = None
             if s["buyer"] is not None:
                 buyer = buyer_numbers.setdefault(s["buyer"], len(buyer_numbers) + 1)
+            barrel_index = index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1)
+            if barrel_index >= 0:
+                b = data["barrels"][barrel_index]
+                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) != (b["item"], b["variant"]):
+                    barrel_index = -1
             history.append({
-                "ts": s["ts"], "barrel": index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1),
+                "ts": s["ts"], "barrel": barrel_index,
                 "quantity": s["quantity"], "revenue": s["revenue"], "estimated": bool(s["estimated"]),
                 "buyer": buyer,
             })
@@ -498,5 +668,19 @@ class ShopStore:
         return self.db._tx(run)
 
     def purge(self, now: int | None = None) -> int:
-        cutoff = (int(time.time()) if now is None else now) - EVENT_RETENTION_SECONDS
-        return self.db._tx(lambda conn: conn.execute("DELETE FROM shop_events WHERE ts<?", (cutoff,)).rowcount)
+        now = int(time.time()) if now is None else now
+
+        def run(conn: sqlite3.Connection) -> int:
+            deleted = conn.execute("DELETE FROM shop_events WHERE ts<?", (now - EVENT_RETENTION_SECONDS,)).rowcount
+            conn.execute("DELETE FROM shop_ingestions WHERE received_at<?", (now - INGESTION_RETENTION_SECONDS,))
+            conn.execute("DELETE FROM shop_observation_clock WHERE received_at<?", (now - CLOCK_RETENTION_SECONDS,))
+            conn.execute(
+                "DELETE FROM shop_undercuts WHERE last_seen<? OR NOT EXISTS "
+                "(SELECT 1 FROM shop_barrels b WHERE b.world=shop_undercuts.world "
+                "AND b.dimension=shop_undercuts.dimension AND b.x=shop_undercuts.x "
+                "AND b.y=shop_undercuts.y AND b.z=shop_undercuts.z)",
+                (now - COMPETITION_SECONDS,),
+            )
+            return deleted
+
+        return self.db._tx(run)
