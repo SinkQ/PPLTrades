@@ -92,6 +92,8 @@ final class ConfigDraft {
             ALIASES,
             toggle(Tab.SIGNS, "", "sign_hints", c -> c.signHints, (c, v) -> c.signHints = v),
             toggle(Tab.SIGNS, "", "deal_hints", c -> c.dealHints, (c, v) -> c.dealHints = v),
+            choice(Tab.SIGNS, "", "panel_style", "panel_style", PanelStyle.values(),
+                    c -> c.panelStyle, (c, v) -> c.panelStyle = v),
             toggle(Tab.LITEMATICA, "", "litematica_prices", c -> c.litematicaPrices, (c, v) -> c.litematicaPrices = v),
             toggle(Tab.LITEMATICA, "", "litematica_purchase_prices",
                     c -> c.litematicaPurchasePrices, (c, v) -> c.litematicaPurchasePrices = v),

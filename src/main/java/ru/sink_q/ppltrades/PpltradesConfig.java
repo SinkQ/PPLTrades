@@ -93,6 +93,8 @@ public final class PpltradesConfig {
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
     public boolean dealHints = true;
+    /** Насколько подробны панели подсказок на табличке и оценки сделки. */
+    public PanelStyle panelStyle = PanelStyle.MINIMAL;
     /** Сдвиг панели оценки сделки от места по умолчанию (перетаскивание мышью) и её масштаб (колесо). */
     public int dealPanelX = 0;
     public int dealPanelY = 0;
@@ -123,6 +125,8 @@ public final class PpltradesConfig {
     public enum TrendMode { OFF, ARROW, FULL }
 
     public enum SearchOverlay { OFF, ITEM_NAME, FILTER, BOTH }
+
+    public enum PanelStyle { MINIMAL, DETAILED }
 
     public static PpltradesConfig get() {
         return instance;
@@ -178,6 +182,9 @@ public final class PpltradesConfig {
         if (loaded.searchOverlay == null) {
             loaded.searchOverlay = SearchOverlay.ITEM_NAME;
         }
+        if (loaded.panelStyle == null) {
+            loaded.panelStyle = PanelStyle.MINIMAL;
+        }
         activeApiUrl = isSecureApiUrl(loaded.apiUrl) ? normalizeApiUrl(loaded.apiUrl) : "";
         instance = loaded;
         if (read.saveOnLoad()) {
@@ -214,6 +221,7 @@ public final class PpltradesConfig {
             normalizeEnumValue(root, "litematicaCurrency", PriceCurrency.values(), PriceCurrency.MIXED);
             normalizeEnumValue(root, "litematicaHighlightMode",
                     LitematicaHighlightMode.values(), LitematicaHighlightMode.WHITE);
+            normalizeEnumValue(root, "panelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
             loaded.signSearchAliases = limitedAliases(loaded.signSearchAliases);
             normalizePriceCurrency(loaded);
@@ -222,6 +230,9 @@ public final class PpltradesConfig {
             }
             if (loaded.litematicaHighlightMode == null) {
                 loaded.litematicaHighlightMode = LitematicaHighlightMode.WHITE;
+            }
+            if (loaded.panelStyle == null) {
+                loaded.panelStyle = PanelStyle.MINIMAL;
             }
             return new ConfigRead(loaded, true);
         } catch (Exception failure) {

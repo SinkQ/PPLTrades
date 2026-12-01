@@ -240,6 +240,11 @@ public final class ItemPickerTest {
                     check(!layout.results().contains(cell.x(), cell.y()), "Fixed control is in the scroll viewport");
                 }
             }
+            Rect barrels = layout.myBarrels(80, layout.close().right() + 8 + 50);
+            check(barrels.y() + barrels.height() <= layout.bodyTop() && barrels.x() >= layout.close().right()
+                    && barrels.right() <= layout.panel().right(), "My barrels button left the header or covers Close");
+            check(layout.myBarrels(80, layout.panel().right()).width() == TradeScreenTheme.CONTROL_HEIGHT,
+                    "My barrels button should shrink to an icon when the label does not fit");
             check(!layout.results().contains(layout.search().x(), layout.search().y()), "Search scrolls with results");
             check(!layout.results().contains(layout.price().x(), layout.price().y()), "Price filter scrolls with results");
         }

@@ -466,8 +466,16 @@ final class DealPanel extends AbstractWidget {
             case NO_ITEM -> addText(rows, tr("empty"), C_MUTED, 0, inner);
             case NO_PRICE -> addText(rows, tr(offer == null ? "no_price" : "bad_pack"), C_WARN, 0, inner);
             default -> {
+                boolean minimal = ru.sink_q.ppltrades.PpltradesConfig.get().panelStyle
+                        != ru.sink_q.ppltrades.PpltradesConfig.PanelStyle.DETAILED;
                 if (soldOut()) {
-                    soldOutRows(rows, inner);
+                    if (minimal) {
+                        minimalSoldOutRows(rows, inner);
+                    } else {
+                        soldOutRows(rows, inner);
+                    }
+                } else if (minimal) {
+                    minimalReadyRows(rows, inner);
                 } else {
                     readyRows(rows, inner);
                 }
@@ -589,6 +597,61 @@ final class DealPanel extends AbstractWidget {
             addText(rows, trendLine, C_MUTED, 8, inner);
         }
         rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
+    }
+
+    /** Краткий вид: оценка в заголовке, одна строка вердикта и самый дешёвый лот. */
+    private void minimalReadyRows(List<Row> rows, int inner) {
+        DealMath.Verdict v = verdict;
+        if (own) {
+            addText(rows, tr("own"), C_INFO, 0, inner, 0, 2);
+        }
+        if (!v.hasMarket()) {
+            addText(rows, tr(loading ? "loading" : "only_seller"), loading ? C_MUTED : C_INFO, 0, inner, 1, 2);
+            return;
+        }
+        addText(rows, minimalVerdict(v), C_TEXT, 0, inner, 1, 2);
+        DealMath.Lot best = v.best();
+        if (best != null) {
+            addText(rows, tr("mini.cheapest"), C_WARN, 1, inner, 3, 1);
+            rows.add(new Row(LINE + 1, 2, p -> drawAlternative(p, inner, -1, best)));
+        }
+    }
+
+    private void minimalSoldOutRows(List<Row> rows, int inner) {
+        DealMath.Verdict v = verdict;
+        int stock = v.here().stock();
+        addText(rows, stock > 0 ? tr("short_stock", stock) : decor ? tr("sold_out_decor") : tr("sold_out"),
+                C_WARN, 0, inner, 1, 2);
+        if (!v.hasMarket() || v.competitors().isEmpty()) {
+            addText(rows, tr(loading ? "loading" : "no_market"), C_MUTED, 0, inner);
+            return;
+        }
+        DealMath.Lot first = v.competitors().getFirst();
+        addText(rows, tr("mini.cheapest"), C_INFO, 1, inner, 3, 1);
+        rows.add(new Row(LINE + 1, 2, p -> drawAlternative(p, inner, -1, first)));
+    }
+
+    private Component minimalVerdict(DealMath.Verdict v) {
+        MutableComponent c = tr("verdict." + v.grade().name().toLowerCase(Locale.ROOT)).withColor(gradeColor(v.grade()));
+        int others = v.competitors().size();
+        DealMath.Lot best = v.best();
+        Component detail = null;
+        if (others > 0 && v.pricier() > 0) {
+            // «из 21 лота», но «из 15 лотов»
+            String form = others % 10 == 1 && others % 100 != 11 ? "mini.beats.one" : "mini.beats";
+            detail = tr(form, v.pricier(), others).withColor(C_TEXT);
+        } else if (best != null) {
+            long pct = Math.round((v.here().unit() / best.unit() - 1) * 100);
+            detail = tr("mini.overpay", pct + "%").withColor(C_BAD);
+        } else if (others > 0) {
+            detail = tr("rank_short", v.rank(), v.total()).withColor(C_MUTED);
+        } else if (!Double.isNaN(v.vsWeek())) {
+            detail = tr("vs_week", signedPercent(v.vsWeek())).withColor(deltaColor(v.vsWeek()));
+        }
+        if (detail != null) {
+            c.append(Component.literal(" · ").withColor(C_DIM)).append(detail);
+        }
+        return c;
     }
 
     private void alternativeRows(List<Row> rows, int inner, List<DealMath.Lot> lots) {
@@ -929,7 +992,7 @@ final class DealPanel extends AbstractWidget {
             g.fill(r.x(), r.y(), r.right(), r.bottom(), C_HOVER);
         }
         String delta = signedPercent(lot.unit() / verdict.here().unit() - 1);
-        MutableComponent left = Component.literal((index + 1) + ". ").withColor(C_DIM)
+        MutableComponent left = Component.literal(index < 0 ? "" : (index + 1) + ". ").withColor(C_DIM)
                 .append(Component.literal(sellerName(lot)).withColor(hover ? C_TEXT : C_MUTED))
                 .append(Component.literal(" " + price(lot.unit())).withColor(C_GOOD))
                 .append(Component.literal(" " + delta).withColor(C_GOOD));

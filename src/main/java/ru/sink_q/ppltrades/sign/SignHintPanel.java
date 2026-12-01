@@ -17,6 +17,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.block.state.properties.WoodType;
 import ru.sink_q.ppltrades.PepeLand;
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.mixin.AbstractSignEditScreenAccessor;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
@@ -522,7 +523,19 @@ final class SignHintPanel extends AbstractWidget {
             int bw = drawFillButton(p[0] + inner, p[1] + 2);
             drawHeader(p, inner - bw - 4);
         }));
-        if (key != null && confident) {
+        boolean minimal = minimal();
+        if (key != null && confident && minimal) {
+            // кратко: только рекомендованная («оптимальная») цена
+            if (quote != null) {
+                Component rec = Component.translatable("ppltrades.sign.recommended",
+                                Component.literal(PriceAdvisor.signLine(quote, maxStack)).withColor(C_ACCENT))
+                        .append(Component.literal("  [Tab]").withColor(C_MUTED));
+                rows.add(new Row(LINE + 1, p -> text(p, ellipsize(rec, inner), C_TEXT)));
+            } else {
+                Component status = Component.translatable(loading ? "ppltrades.sign.loading" : "ppltrades.sign.no_data");
+                rows.add(new Row(LINE + 1, p -> text(p, ellipsize(status, inner), C_MUTED)));
+            }
+        } else if (key != null && confident) {
             if (m == Mode.FULL && history.size() >= 2) {
                 rows.add(new Row(CHART_H + 2, p -> drawChart(p, inner)));
             }
@@ -559,8 +572,11 @@ final class SignHintPanel extends AbstractWidget {
         // замечания: ошибки и предупреждения целиком, справки — пока есть место
         int shown = 0;
         for (SignLint.Issue issue : issues) {
-            if (shown >= 4) {
+            if (shown >= (minimal ? 3 : 4)) {
                 break;
+            }
+            if (minimal && issue.severity() == SignLint.Severity.INFO) {
+                continue;
             }
             List<net.minecraft.util.FormattedCharSequence> lines = font.split(issueText(issue), inner - 8);
             int count = Math.min(lines.size(), 2);
@@ -583,6 +599,11 @@ final class SignHintPanel extends AbstractWidget {
             rows.add(new Row(LINE, p -> text(p, ellipsize(f, inner), C_ACCENT)));
         }
         return rows;
+    }
+
+    /** Настройку читаем каждый кадр, чтобы панель переключалась сразу после сохранения. */
+    private static boolean minimal() {
+        return PpltradesConfig.get().panelStyle != PpltradesConfig.PanelStyle.DETAILED;
     }
 
     /** Кнопка «Заполнить» правым краем в {@code right}; возвращает ширину. */
@@ -787,6 +808,12 @@ final class SignHintPanel extends AbstractWidget {
     @Override
     protected void extractWidgetRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         refresh();
+        if (minimal() && slider != PriceAdvisor.OPTIMAL_AT) {
+            // без ползунка всегда советуем оптимальную цену
+            slider = PriceAdvisor.OPTIMAL_AT;
+            dragging = false;
+            updateQuote();
+        }
         Rect r = place();
         if (r == null) {
             setSize(0, 0);

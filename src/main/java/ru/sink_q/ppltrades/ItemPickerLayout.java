@@ -62,6 +62,18 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
                 results, stacked, compact, bodyTop);
     }
 
+    /**
+     * «Мои бочки» в правой части шапки. Если подпись не помещается правее заголовка, остаётся только иконка.
+     *
+     * @param fullWidth ширина кнопки с подписью
+     * @param titleEnd  правый край заголовка
+     */
+    Rect myBarrels(int fullWidth, int titleEnd) {
+        int right = panel.right() - 12;
+        int width = right - fullWidth >= titleEnd + GAP * 2 ? fullWidth : CONTROL_HEIGHT;
+        return new Rect(Math.max(close.right() + GAP, right - width), close.y(), width, CONTROL_HEIGHT);
+    }
+
     int contentWidth() {
         return Math.max(1, results.width() - SCROLLBAR - 2 * INSET);
     }

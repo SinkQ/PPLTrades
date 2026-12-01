@@ -63,6 +63,9 @@ public final class ItemPickerScreen extends Screen {
     private PickerButton clear;
     private PickerButton price;
     private PickerButton toggle;
+    private PickerButton barrels;
+    /** Создаётся с экраном: до привязки компонентов предметов статический ItemStack ломает запуск. */
+    private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
     private boolean categoryMenuOpen;
     private Runnable pending;
     private int scroll;
@@ -92,6 +95,12 @@ public final class ItemPickerScreen extends Screen {
 
         Component closeLabel = Component.translatable("ppltrades.config.close");
         addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
+        Component barrelsLabel = text("my_barrels");
+        barrels = addButton(layout.myBarrels(font.width(barrelsLabel) + 30, titleX() + font.width(title)),
+                barrelsLabel, Control.BARRELS, null,
+                () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.shop.ShopScreen(this)));
+        barrels.setTooltip(Tooltip.create(Component.translatable("ppltrades.picker.my_barrels.tooltip",
+                ru.sink_q.ppltrades.shop.ShopScreen.keyName())));
         Rect field = layout.search();
         Component searchLabel = text("search");
         search = new TradeEditBox(font, field.x(), field.y(), field.width(), field.height(), searchLabel);
@@ -253,7 +262,8 @@ public final class ItemPickerScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
         Rect close = layout.close();
-        g.text(font, title, close.right() + 8, close.y() + (close.height() - font.lineHeight) / 2, TEXT, false);
+        g.text(font, fit(title, Math.max(0, barrels.getX() - 6 - titleX())), titleX(),
+                close.y() + (close.height() - font.lineHeight) / 2, TEXT, false);
         if (categoryMenuOpen || layout.results().height() == 0) {
             return;
         }
@@ -308,6 +318,10 @@ public final class ItemPickerScreen extends Screen {
             fill(g, cell, hasPrice || hovered ? highlightFill(hasPrice, hovered) : SURFACE);
             g.item(stackAt.apply(i), cell.x() + (cell.width() - 16) / 2, cell.y() + (cell.height() - 16) / 2);
         }
+    }
+
+    private int titleX() {
+        return layout.close().right() + 8;
     }
 
     private boolean hasPrice(String key) {
@@ -453,7 +467,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY
+        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
@@ -502,7 +516,7 @@ public final class ItemPickerScreen extends Screen {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
-                case PRICE -> ButtonStyle.STANDARD;
+                case PRICE, BARRELS -> ButtonStyle.STANDARD;
             };
             boolean marked = control == Control.TOGGLE || selected;
             var colors = buttonColors(style, marked, isHovered(), active, false);
@@ -526,6 +540,14 @@ public final class ItemPickerScreen extends Screen {
                     }
                 }
                 case CATEGORY -> drawCategory(g, color);
+                case BARRELS -> {
+                    boolean iconOnly = getWidth() <= getHeight();
+                    int iconX = iconOnly ? getX() + (getWidth() - 16) / 2 : getX() + 4;
+                    g.item(barrelIcon, iconX, getY() + (getHeight() - 16) / 2);
+                    if (!iconOnly) {
+                        g.text(font, fit(getMessage(), getWidth() - 26), getX() + 23, y, color, false);
+                    }
+                }
             }
         }
 
