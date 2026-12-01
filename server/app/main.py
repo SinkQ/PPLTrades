@@ -1,0 +1,1506 @@
+"""PPLTrades price collection service."""
+
+# No `from __future__ import annotations` here: FastAPI must resolve the
+# Annotated[..., Depends(local_function)] hints at definition time.
+import asyncio
+import base64
+import binascii
+import hashlib
+import hmac
+import ipaddress
+import io
+import json
+import logging
+import math
+import os
+import re
+import tempfile
+import threading
+import time
+import unicodedata
+from contextlib import asynccontextmanager
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, AsyncIterator
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Path as ApiPath, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from PIL import Image
+from starlette.background import BackgroundTask
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from . import config
+from .avatars import BROWSER_TTL_SECONDS, NEGATIVE_TTL_SECONDS, AvatarOverloaded, AvatarService, normalize_avatar_uuid
+from .auth import ChallengeStore, Identity, derive_session_server_id, issue_token, verify_token
+from .comment_moderation import contains_blocked_word
+from .config import Settings
+from .db import Database
+from .market import key_analysis, market_stats
+from .matching import EMPTY_ITEM, resolve_offer
+from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
+from .ratelimit import RateLimiter
+from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
+from .spot import OrderIn as SpotOrderIn, SpotStore
+from .stats import HISTORY_RANGES, WINDOWS, compute_stats, history, history_updates
+from .vault import EmptyIn as VaultEmptyIn, MemberIn as VaultMemberIn, OperationIn as VaultOperationIn
+from .vault import MAX_SAFE_INTEGER, VaultStore, value_vault
+from .vault import PlayerWithdrawalIn
+
+log = logging.getLogger("ppltrades")
+
+ITEM_RE = re.compile(r"^[a-z0-9_./-]{1,64}$")
+# comma-separated "name" or "name=level" parts; names may carry a namespace for modded entries
+VARIANT_RE = re.compile(r"^[a-z0-9_./:-]+(=\d{1,3})?(,[a-z0-9_./:-]+(=\d{1,3})?)*$")
+DIMENSION_RE = re.compile(r"^[a-z0-9_.-]+:[a-z0-9_./-]+$")
+UUID_RE = re.compile(r"^[0-9a-f]{32}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
+SERVER_ID_RE = re.compile(r"^[0-9a-f]{40}$")
+CLIENT_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_MAP_PREVIEW_CHARS = 32_768
+MAX_MAP_PREVIEW_BYTES = MAX_MAP_PREVIEW_CHARS // 4 * 3
+
+
+# --- request models --------------------------------------------------------------
+
+
+class CandidateIn(BaseModel):
+    """One distinct item of the barrel (the server picks the product by the sign text)."""
+
+    item: str
+    variant: str = Field(default="", max_length=160)
+    count: int = Field(ge=1, le=100_000)
+    maxStack: int = Field(ge=1, le=99)
+    # items per barrel slot when all slots of this item hold the same amount (e.g. 8): "слот" on the sign
+    slotSize: int | None = Field(default=None, ge=1, le=99)
+
+    @field_validator("item")
+    @classmethod
+    def _item(cls, v: str) -> str:
+        v = v.removeprefix("minecraft:")
+        if not ITEM_RE.match(v):
+            raise ValueError("invalid item")
+        return v
+
+    @field_validator("variant")
+    @classmethod
+    def _variant(cls, v: str) -> str:
+        if v and not VARIANT_RE.match(v):
+            raise ValueError("invalid variant")
+        return v
+
+
+class ReportIn(BaseModel):
+    dimension: str = Field(max_length=64)
+    x: int = Field(ge=-30_000_000, le=30_000_000)
+    y: int = Field(ge=-2048, le=2048)
+    z: int = Field(ge=-30_000_000, le=30_000_000)
+    # The barrel holds nothing but payment (or nothing at all): sold out, item fields are omitted.
+    empty: bool = False
+    item: str = EMPTY_ITEM
+    # enchanted_book: "mending=1,unbreaking=3"; potions/tipped arrows: "strong_swiftness"
+    variant: str = Field(default="", max_length=160)
+    count: int = Field(default=0, ge=0, le=100_000)
+    maxStack: int = Field(default=64, ge=1, le=99)
+    distinctItems: int = Field(default=0, ge=0, le=54)
+    signs: list[list[str]] = Field(min_length=1, max_length=4)
+    candidates: list[CandidateIn] = Field(default_factory=list, max_length=27)
+    # This is deliberately untyped/uncapped at model validation: an invalid optional
+    # preview must not invalidate the containing report.
+    mapPreview: Any = None
+    # world id = hashed seed in hex (all PepeLand worlds are "minecraft:overworld"); '' from old mods
+    world: str = Field(default="", pattern=r"^[0-9a-f]{0,16}$")
+
+    @model_validator(mode="after")
+    def _empty_or_stocked(self) -> "ReportIn":
+        if self.empty:
+            if self.candidates or self.count or self.distinctItems:
+                raise ValueError("an empty barrel can't have items")
+        elif self.item == EMPTY_ITEM or self.count < 1 or self.distinctItems < 1:
+            raise ValueError("item, count and distinctItems are required")
+        return self
+
+    @field_validator("variant")
+    @classmethod
+    def _variant(cls, v: str) -> str:
+        if v and not VARIANT_RE.match(v):
+            raise ValueError("invalid variant")
+        return v
+
+    @field_validator("dimension")
+    @classmethod
+    def _dimension(cls, v: str) -> str:
+        if not DIMENSION_RE.match(v):
+            raise ValueError("invalid dimension")
+        return v
+
+    @field_validator("item")
+    @classmethod
+    def _item(cls, v: str) -> str:
+        if v.startswith("minecraft:"):
+            v = v[len("minecraft:"):]
+        if not ITEM_RE.match(v):
+            raise ValueError("invalid item")
+        return v
+
+    @field_validator("signs")
+    @classmethod
+    def _signs(cls, v: list[list[str]]) -> list[list[str]]:
+        out = []
+        for sign in v:
+            if len(sign) > 4:
+                raise ValueError("a sign has at most 4 lines")
+            if any(len(line) > 90 for line in sign):
+                raise ValueError("sign line too long")
+            out.append(list(sign) + [""] * (4 - len(sign)))
+        return out
+
+
+class ReportsIn(BaseModel):
+    modVersion: str = Field(max_length=32)
+    server: str = Field(max_length=255)
+    reports: list[ReportIn] = Field(min_length=1, max_length=50)
+
+
+class VerifyIn(BaseModel):
+    username: str
+    serverId: str
+    clientNonce: str | None = None
+
+    @field_validator("clientNonce")
+    @classmethod
+    def _client_nonce(cls, value: str | None) -> str:
+        # Only an omitted nonce selects legacy auth; malformed v2 must not downgrade.
+        if value is None or not CLIENT_NONCE_RE.fullmatch(value):
+            raise ValueError("clientNonce must be 64 lowercase hex characters")
+        return value
+
+
+class BanIn(BaseModel):
+    uuid: str
+    reason: str = Field(default="", max_length=500)
+
+
+class CommentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(max_length=230)
+    text: str
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        value = unicodedata.normalize("NFC", value)
+        if any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value):
+            raise ValueError("text must be a single line without control characters")
+        value = value.strip()
+        if not value or len(value) > 280:
+            raise ValueError("text must contain 1 to 280 characters")
+        return value
+
+
+class CommentReportReason(str, Enum):
+    prohibited_words = "prohibited_words"
+    harassment = "harassment"
+    spam = "spam"
+    other = "other"
+
+
+class CommentReportIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: CommentReportReason
+
+
+class SiteLoginEmptyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SiteLoginStartIn(SiteLoginEmptyIn):
+    nickname: str
+
+    @field_validator("nickname")
+    @classmethod
+    def _nickname(cls, value: str) -> str:
+        if not USERNAME_RE.fullmatch(value):
+            raise ValueError("invalid nickname")
+        return value
+
+
+class SiteLoginCodeIn(SiteLoginEmptyIn):
+    code: str
+
+
+# --- helpers ---------------------------------------------------------------------
+
+
+def normalize_uuid(value: str) -> str:
+    v = value.strip().lower().replace("-", "")
+    if not UUID_RE.match(v):
+        raise HTTPException(400, "invalid uuid")
+    return v
+
+
+def normalize_map_preview(value: Any) -> str | None:
+    """Validate and metadata-strip one optional 128x128 PNG preview."""
+    if not isinstance(value, str) or not value or len(value) > MAX_MAP_PREVIEW_CHARS:
+        return None
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if (
+        len(data) > MAX_MAP_PREVIEW_BYTES
+        or base64.b64encode(data).decode("ascii") != value
+    ):
+        return None
+
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != "PNG" or image.size != (128, 128):
+                return None
+            image.verify()
+
+        # Verify checks PNG structure before pixel decoding. Re-open and fully load
+        # only after the format and dimensions have passed, then create a fresh image
+        # so Pillow has no source ancillary metadata to carry into the re-encoded PNG.
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != "PNG" or image.size != (128, 128):
+                return None
+            image.load()
+            rgba = image.convert("RGBA")
+            clean = Image.frombytes("RGBA", (128, 128), rgba.tobytes())
+            output = io.BytesIO()
+            clean.save(output, format="PNG")
+        normalized = output.getvalue()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None
+
+    if len(normalized) > MAX_MAP_PREVIEW_BYTES:
+        return None
+    return base64.b64encode(normalized).decode("ascii")
+
+
+class BodySizeLimit:
+    """Pure ASGI middleware rejecting request bodies larger than `limit` bytes."""
+
+    def __init__(self, app: ASGIApp, limit: int) -> None:
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        length = headers.get(b"content-length")
+        if length is not None:
+            try:
+                too_big = int(length) > self.limit
+            except ValueError:
+                too_big = True
+            if too_big:
+                await self._reject(scope, receive, send)
+                return
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > self.limit:
+                await self._reject(scope, receive, send)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        sent = False
+
+        async def replay() -> Message:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({"error": "request body too large"}, status_code=413)
+        await response(scope, receive, send)
+
+
+class SiteSessionGuard:
+    """CSRF/content-type policy and no-store even on validation/limit failures."""
+
+    def __init__(self, app: ASGIApp, local_site: bool) -> None:
+        self.app = app
+        self.local_site = local_site
+        self.origins = {config.SITE_LOGIN_ORIGIN}
+        if local_site:
+            self.origins.add(config.SITE_LOGIN_LOCAL_ORIGIN)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        login = path == "/v1/site-login" or path.startswith("/v1/site-login/")
+        comment = path == "/v1/comments" and scope["method"] == "POST"
+        portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/")
+        admin_portfolio = path == "/v1/admin/portfolio/assets" or path.startswith("/v1/admin/portfolio/assets/")
+        vault = path == "/v1/vault" or path.startswith("/v1/vault/")
+        admin_vault = path == "/v1/admin/vault" or path.startswith("/v1/admin/vault/")
+        if not login and not comment and not portfolio and not admin_portfolio and not vault and not admin_vault:
+            await self.app(scope, receive, send)
+            return
+
+        async def no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    (k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"
+                ] + [(b"cache-control", b"no-store")]
+            await send(message)
+
+        raw_headers = scope.get("headers") or []
+        headers = dict(raw_headers)
+        if vault or admin_vault:
+            await self._vault(scope, receive, no_store)
+            return
+        if admin_portfolio:
+            # Admin credentials are not browser cookies; never expose these
+            # routes through the website's session/CSRF authentication.
+            if scope["method"] == "PUT" and (
+                sum(k == b"content-type" for k, _ in raw_headers) != 1
+                or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
+            ):
+                await JSONResponse({"error": "application/json required"}, status_code=415)(
+                    scope, receive, no_store,
+                )
+                return
+            await self.app(scope, receive, no_store)
+            return
+        # Only cookie-based posts need CSRF checks; the existing mod uses
+        # Authorization, and requests without credentials cannot write.
+        if comment and (b"authorization" in headers or b"cookie" not in headers):
+            await self.app(scope, receive, no_store)
+            return
+        origin = headers.get(b"origin")
+        fetch_site = headers.get(b"sec-fetch-site")
+        mod = path in {"/v1/site-login/inspect", "/v1/site-login/approve"}
+        error: tuple[int, str] | None = None
+        if sum(k == b"origin" for k, _ in raw_headers) > 1:
+            error = (403, "origin not allowed")
+        elif portfolio and sum(k == b"sec-fetch-site" for k, _ in raw_headers) > 1:
+            error = (403, "cross-origin request not allowed")
+        elif fetch_site is not None and fetch_site != b"same-origin":
+            error = (403, "cross-origin request not allowed")
+        elif mod:
+            if origin is not None:
+                error = (403, "native client required")
+        elif origin is not None:
+            if origin.decode("latin-1") not in self.origins:
+                error = (403, "origin not allowed")
+        elif scope["method"] != "GET":
+            error = (403, "origin required")
+        if error is None and (scope["method"] == "POST" or (portfolio and scope["method"] == "PUT")):
+            media_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
+            if media_type != b"application/json" or (
+                portfolio and sum(k == b"content-type" for k, _ in raw_headers) != 1
+            ):
+                error = (415, "application/json required")
+        if error:
+            await JSONResponse({"error": error[1]}, status_code=error[0])(scope, receive, no_store)
+            return
+        await self.app(scope, receive, no_store)
+
+    async def _vault(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Fail closed before routing/body parsing; forwarded headers are not authority."""
+        raw_headers = scope.get("headers") or []
+        headers = dict(raw_headers)
+        local_origin = config.SITE_LOGIN_LOCAL_ORIGIN
+        origin_url = urlsplit(local_origin)
+        client = scope.get("client")
+        try:
+            loopback = bool(client) and ipaddress.ip_address(client[0]).is_loopback
+        except ValueError:
+            loopback = False
+        if (
+            not self.local_site or not loopback or scope.get("scheme") != "http"
+            or origin_url.scheme != "http" or origin_url.path or origin_url.query or origin_url.fragment
+            or origin_url.username is not None or origin_url.password is not None
+            or sum(k == b"host" for k, _ in raw_headers) != 1
+            or headers.get(b"host", b"").decode("latin-1") != origin_url.netloc
+        ):
+            await JSONResponse({"error": "Not Found"}, status_code=404)(scope, receive, send)
+            return
+        origin = headers.get(b"origin")
+        fetch_site = headers.get(b"sec-fetch-site")
+        write = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        if (
+            sum(k == b"origin" for k, _ in raw_headers) > 1
+            or sum(k == b"sec-fetch-site" for k, _ in raw_headers) > 1
+            or (origin is not None and origin.decode("latin-1") != local_origin)
+            or (write and origin is None)
+            or (fetch_site is not None and fetch_site != b"same-origin")
+        ):
+            await JSONResponse({"error": "same local origin required"}, status_code=403)(scope, receive, send)
+            return
+        if scope["method"] == "POST":
+            if (
+                sum(k == b"content-type" for k, _ in raw_headers) != 1
+                or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
+            ):
+                await JSONResponse({"error": "application/json required"}, status_code=415)(scope, receive, send)
+                return
+            # FastAPI's normal JSON parser accepts duplicate keys and NaN. A
+            # custody mutation must have exactly one unambiguous JSON meaning.
+            length = headers.get(b"content-length")
+            try:
+                too_big = length is not None and int(length) > config.MAX_BODY_BYTES
+                invalid_length = length is not None and int(length) < 0
+            except ValueError:
+                too_big, invalid_length = False, True
+            if sum(k == b"content-length" for k, _ in raw_headers) > 1 or invalid_length:
+                await JSONResponse({"error": "invalid content length"}, status_code=400)(scope, receive, send)
+                return
+            if too_big:
+                await BodySizeLimit._reject(scope, receive, send)
+                return
+            chunks: list[bytes] = []
+            size = 0
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                size += len(chunk)
+                if size > config.MAX_BODY_BYTES:
+                    await BodySizeLimit._reject(scope, receive, send)
+                    return
+                chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            body = b"".join(chunks)
+
+            def unique_object(pairs: list[tuple[str, Any]]) -> dict:
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate JSON key")
+                    result[key] = value
+                return result
+
+            def invalid_constant(_: str) -> None:
+                raise ValueError("invalid JSON constant")
+
+            try:
+                parsed = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
+                                    parse_constant=invalid_constant)
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON object required")
+            except (ValueError, RecursionError):
+                await JSONResponse({"error": "invalid JSON object"}, status_code=400)(scope, receive, send)
+                return
+            original_receive = receive
+            sent = False
+
+            async def replay() -> Message:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await original_receive()
+
+            receive = replay
+        started = False
+
+        async def mark_started(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, mark_started)
+        except Exception:
+            # ServerErrorMiddleware sits outside user middleware. Handle private
+            # failures here so its generic 500 cannot lose the no-store policy.
+            if started:
+                raise
+            log.exception("local vault request failed")
+            await JSONResponse({"error": "vault temporarily unavailable"}, status_code=500)(scope, receive, send)
+
+
+class PricesCache:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._value: dict | None = None
+        self._at = 0.0
+
+    def get(self, max_age: int) -> dict | None:
+        with self._lock:
+            if self._value is not None and time.monotonic() - self._at < max_age:
+                return self._value
+            return None
+
+    def set(self, value: dict) -> None:
+        with self._lock:
+            self._value = value
+            self._at = time.monotonic()
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._value = None
+
+
+class KeyedCache:
+    """Small TTL cache for public read endpoints (history/listings/overview)."""
+
+    MAX_ENTRIES = 2000
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: dict[tuple, tuple[float, dict]] = {}
+
+    def get(self, key: tuple, max_age: int) -> dict | None:
+        with self._lock:
+            hit = self._values.get(key)
+            return hit[1] if hit and time.monotonic() - hit[0] < max_age else None
+
+    def set(self, key: tuple, value: dict) -> None:
+        with self._lock:
+            if len(self._values) >= self.MAX_ENTRIES:
+                self._values.clear()
+            self._values[key] = (time.monotonic(), value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._values.clear()
+
+
+PUBLIC_PER_MINUTE_PER_IP = 240
+COMMENT_REPORTS_PER_MINUTE_PER_IP = 5
+# price key: item id, optionally "@variant" (enchanted_book@mending=1,unbreaking=3)
+PRICE_KEY_RE = re.compile(r"^(?P<item>[a-z0-9_./-]{1,64})(?:@(?P<variant>[a-z0-9_./:=,-]{1,160}))?$")
+LISTINGS_DEFAULT_LIMIT = 200
+LISTINGS_MAX_LIMIT = 250
+LISTINGS_PREVIEW_MAX_LIMIT = 30
+
+
+# --- application -----------------------------------------------------------------
+
+
+def create_app(
+    settings: Settings | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    db = Database(settings.db_path, settings.trading_worlds)
+    site_logins = SiteLoginStore(db, settings.secret)
+    portfolio_store = PortfolioStore(db)
+    local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
+    vault_store = VaultStore(db) if local_site else None
+    spot_store = SpotStore(db) if vault_store is not None else None
+    vault_point = os.environ.get("PPLTRADES_VAULT_POINT", "").strip()[:120] or None
+    challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
+    limiter = RateLimiter()
+    cache = PricesCache()
+    public_cache = KeyedCache()
+    avatars = AvatarService()
+
+    def purge() -> None:
+        cutoff = int(time.time()) - settings.retention_days * 86400
+        deleted = db.purge_older_than(cutoff)
+        if deleted:
+            cache.invalidate()
+            public_cache.clear()
+            log.info("purged %d old reports", deleted)
+
+    async def purge_loop() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(purge)
+            except Exception:  # keep the loop alive
+                log.exception("purge failed")
+            await asyncio.sleep(3600)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.http = httpx.AsyncClient(transport=http_transport, timeout=10.0)
+        task = asyncio.create_task(purge_loop()) if settings.retention_days > 0 else None
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+            await app.state.http.aclose()
+            db.close()
+
+    app = FastAPI(title="PPLTrades", lifespan=lifespan, docs_url=None, redoc_url=None,
+                  openapi_url=None)
+    app.add_middleware(BodySizeLimit, limit=config.MAX_BODY_BYTES)
+    app.add_middleware(SiteSessionGuard, local_site=local_site)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.avatars = avatars
+    app.state.site_logins = site_logins
+    app.state.vault = vault_store
+    app.state.spot = spot_store
+
+    @app.exception_handler(HTTPException)
+    async def http_error(_: Request, exc: HTTPException) -> JSONResponse:
+        return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code,
+                            headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [
+            f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}"
+            for e in exc.errors()[:10]
+        ]
+        return JSONResponse({"error": "invalid request", "details": details}, status_code=400)
+
+    def client_ip(request: Request) -> str:
+        if settings.trust_proxy_headers:
+            fwd = request.headers.get("x-forwarded-for")
+            if fwd:
+                first = fwd.split(",")[0].strip()
+                if first:
+                    return first[:64]
+        return request.client.host if request.client else "unknown"
+
+    def rate_limit(bucket: str, key: str, limit: int, window: int, cost: int = 1) -> None:
+        if not limiter.hit(bucket, key, limit, window, cost):
+            raise HTTPException(429, "rate limit exceeded")
+
+    def require_identity(authorization: Annotated[str | None, Header()] = None) -> Identity:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(401, "missing token")
+        ident = verify_token(settings.secret, authorization[len("Bearer "):].strip())
+        if ident is None:
+            raise HTTPException(401, "invalid token")
+        if db.is_banned(ident.uuid):
+            raise HTTPException(403, "banned")
+        return ident
+
+    def require_admin(x_admin_token: Annotated[str | None, Header()] = None) -> None:
+        if not settings.admin_token:
+            raise HTTPException(404, "Not Found")
+        if not x_admin_token or not hmac.compare_digest(
+            x_admin_token.encode("utf-8"), settings.admin_token.encode("utf-8")
+        ):
+            raise HTTPException(401, "invalid admin token")
+
+    # --- website sessions (deliberately separate from Minecraft bearer tokens) ---
+
+    @app.exception_handler(PairingNotFound)
+    async def pairing_not_found(_: Request, exc: PairingNotFound) -> JSONResponse:
+        return JSONResponse({"error": "pairing not found"}, status_code=404)
+
+    @app.exception_handler(PairingUnavailable)
+    async def pairing_unavailable(_: Request, exc: PairingUnavailable) -> JSONResponse:
+        return JSONResponse({"error": "login temporarily unavailable"}, status_code=503,
+                            headers={"Retry-After": "5"})
+
+    def site_cookie_options(request: Request) -> tuple[str, str, bool]:
+        preview = local_site and (
+            f"{request.url.scheme}://{request.url.netloc}" == config.SITE_LOGIN_LOCAL_ORIGIN
+        )
+        prefix = "" if preview else "__Host-"
+        return f"{prefix}ppltrades_pair", f"{prefix}ppltrades_site", not preview
+
+    def site_cookies(request: Request) -> tuple[str | None, str | None]:
+        pair_name, session_name, _ = site_cookie_options(request)
+        return request.cookies.get(pair_name), request.cookies.get(session_name)
+
+    def clear_site_cookie(request: Request, response: Response, *, session: bool = False) -> None:
+        pair_name, session_name, secure = site_cookie_options(request)
+        response.delete_cookie(session_name if session else pair_name, path="/",
+                               secure=secure, httponly=True, samesite="strict")
+
+    def set_site_cookie(request: Request, response: Response, value: str, *, session: bool = False) -> None:
+        pair_name, session_name, secure = site_cookie_options(request)
+        response.set_cookie(
+            session_name if session else pair_name, value,
+            max_age=config.SITE_SESSION_TTL_SECONDS if session else config.SITE_LOGIN_TTL_SECONDS,
+            path="/", secure=secure, httponly=True, samesite="strict",
+        )
+
+    def site_mod_ip_limit(request: Request) -> None:
+        rate_limit("site-mod-ip", client_ip(request), 120, 60)
+
+    @app.post("/v1/site-login/start")
+    def site_login_start(body: SiteLoginStartIn, request: Request, response: Response) -> dict:
+        nickname_key = hmac.new(settings.secret.encode(), body.nickname.lower().encode(),
+                                hashlib.sha256).hexdigest()
+        if not limiter.hit_all([
+            ("site-start-ip", client_ip(request), settings.auth_per_minute_per_ip, 60),
+            ("site-start-nickname", nickname_key, 5, 60),
+        ]):
+            raise HTTPException(429, "rate limit exceeded")
+        pairing, session = site_cookies(request)
+        code, secret, expires_at = site_logins.start(
+            body.nickname, request.headers["origin"], pairing, session,
+        )
+        set_site_cookie(request, response, secret)
+        # A fresh login supersedes both pending attempts and the old account.
+        clear_site_cookie(request, response, session=True)
+        return {"code": code, "expiresAt": expires_at}
+
+    @app.post("/v1/site-login/status")
+    def site_login_status(body: SiteLoginEmptyIn, request: Request, response: Response) -> dict:
+        pairing, session = site_cookies(request)
+        browser_key = hashlib.sha256((pairing or session or "")[:128].encode()).hexdigest()
+        if not limiter.hit_all([
+            ("site-status-ip", client_ip(request), 180, 60),
+            ("site-status-browser", browser_key, 90, 60),
+        ]):
+            raise HTTPException(429, "rate limit exceeded")
+        status, account, secret = site_logins.status(pairing, session)
+        if status != "pending":
+            clear_site_cookie(request, response)
+        if secret is not None:
+            set_site_cookie(request, response, secret, session=True)
+        return {"status": status, **({"account": account} if account is not None else {})}
+
+    @app.post("/v1/site-login/cancel")
+    def site_login_cancel(body: SiteLoginEmptyIn, request: Request, response: Response) -> dict:
+        rate_limit("site-control", client_ip(request), 60, 60)
+        pairing, _ = site_cookies(request)
+        site_logins.cancel(pairing)
+        clear_site_cookie(request, response)
+        return {"ok": True}
+
+    @app.get("/v1/site-login/session")
+    def site_login_session(request: Request, response: Response) -> dict:
+        rate_limit("site-session", client_ip(request), 120, 60)
+        _, session = site_cookies(request)
+        account = site_logins.session(session)
+        if account is None and session is not None:
+            clear_site_cookie(request, response, session=True)
+        return {"account": account}
+
+    @app.post("/v1/site-login/logout")
+    def site_login_logout(body: SiteLoginEmptyIn, request: Request, response: Response) -> dict:
+        rate_limit("site-control", client_ip(request), 60, 60)
+        site_logins.logout(*site_cookies(request))
+        clear_site_cookie(request, response)
+        clear_site_cookie(request, response, session=True)
+        return {"ok": True}
+
+    @app.post("/v1/site-login/inspect", dependencies=[Depends(site_mod_ip_limit)])
+    def site_login_inspect(
+        body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
+    ) -> dict:
+        rate_limit("site-mod-account", ident.uuid, 60, 60)
+        return site_logins.inspect(body.code, ident)
+
+    @app.post("/v1/site-login/approve", dependencies=[Depends(site_mod_ip_limit)])
+    def site_login_approve(
+        body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
+    ) -> dict:
+        rate_limit("site-mod-account", ident.uuid, 60, 60)
+        site_logins.approve(body.code, ident)
+        return {"ok": True}
+
+    # --- public --------------------------------------------------------------
+
+    @app.get("/v1/health")
+    def health() -> dict:
+        return {"ok": True}
+
+    @app.get("/v1/config")
+    def client_config() -> dict:
+        """Settings the mod reads on join: barrels are collected only in these worlds (empty = all),
+        plus the latest mod release for the in-game update notice (omitted when not configured)."""
+        result: dict[str, Any] = {"tradingWorlds": list(settings.trading_worlds)}
+        if settings.latest_mod_version and settings.mod_download_url.startswith("https://"):
+            result["latestVersion"] = settings.latest_mod_version
+            result["downloadUrl"] = settings.mod_download_url
+        return result
+
+    @app.get("/v1/auth/challenge")
+    def challenge(request: Request) -> dict:
+        rate_limit("auth", client_ip(request), settings.auth_per_minute_per_ip, 60)
+        return {"serverId": challenges.create(), "authVersion": 2}
+
+    @app.post("/v1/auth/verify")
+    async def verify(body: VerifyIn, request: Request) -> dict:
+        rate_limit("auth", client_ip(request), settings.auth_per_minute_per_ip, 60)
+        if not USERNAME_RE.fullmatch(body.username) or not SERVER_ID_RE.fullmatch(body.serverId):
+            raise HTTPException(401, "invalid username or serverId")
+        if not challenges.consume(body.serverId):
+            raise HTTPException(401, "unknown or expired serverId")
+        # Derive only from a live, single-use challenge, never a supplied Mojang proof.
+        session_server_id = (
+            derive_session_server_id(body.serverId, body.clientNonce)
+            if body.clientNonce is not None else body.serverId
+        )
+        try:
+            resp = await request.app.state.http.get(
+                settings.mojang_has_joined_url,
+                params={"username": body.username, "serverId": session_server_id},
+            )
+        except httpx.HTTPError:
+            log.warning("mojang request failed", exc_info=True)
+            raise HTTPException(503, "session server unavailable")
+        if resp.status_code != 200 or not resp.content:
+            raise HTTPException(401, "session not verified")
+        try:
+            data = resp.json()
+            uuid = normalize_uuid(str(data["id"]))
+            name = str(data["name"])[:32]
+        except (ValueError, KeyError, TypeError, HTTPException):
+            raise HTTPException(401, "session not verified")
+        if db.is_banned(uuid):
+            raise HTTPException(403, "banned")
+        exp = int(time.time()) + settings.token_ttl_seconds
+        return {"token": issue_token(settings.secret, uuid, name, exp), "expiresAt": exp,
+                "uuid": uuid, "name": name}
+
+    @app.post("/v1/reports")
+    def reports(
+        body: ReportsIn,
+        request: Request,
+        ident: Annotated[Identity, Depends(require_identity)],
+    ) -> dict:
+        if settings.allowed_server_substring not in body.server.lower():
+            raise HTTPException(400, "server not allowed")
+        ip = client_ip(request)
+        n = len(body.reports)
+        if not limiter.hit_all(
+            [("reports-acc", ident.uuid, settings.reports_per_hour_per_account, 3600),
+             ("reports-ip", ip, settings.reports_per_hour_per_ip, 3600)],
+            cost=n,
+        ):
+            raise HTTPException(429, "rate limit exceeded")
+        now = int(time.time())
+        rows: list[dict[str, Any]] = []
+        ignored = 0
+        for r in body.reports:
+            if settings.trading_worlds and r.world and r.world not in settings.trading_worlds:
+                ignored += 1  # barrel outside the trading world: not stored at all
+                continue
+            candidates = [c.model_dump(exclude_none=True) for c in r.candidates]
+            item, variant, count, max_stack, price, error = resolve_offer(
+                candidates, r.signs,
+                {"item": r.item, "variant": r.variant, "count": r.count, "maxStack": r.maxStack},
+                empty=r.empty,
+            )
+            rows.append({
+                "ts": now, "uuid": ident.uuid, "name": ident.name,
+                "server": body.server, "world": r.world, "dimension": r.dimension,
+                "x": r.x, "y": r.y, "z": r.z,
+                "item": item, "variant": variant, "count": count, "max_stack": max_stack,
+                "candidates_json": json.dumps(candidates, ensure_ascii=False) if candidates else "",
+                "distinct_items": r.distinctItems,
+                "signs_json": json.dumps(r.signs, ensure_ascii=False),
+                "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
+                "price_per_item": price, "parse_error": error,
+                "mod_version": body.modVersion,
+            })
+        accepted, duplicates, unparsed = db.insert_reports(rows, settings.duplicate_window_seconds) \
+            if rows else (0, 0, 0)
+        return {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed, "ignored": ignored}
+
+    def price_snapshot() -> dict:
+        """Shared canonical statistics/cache; internal consumers spend no public quota."""
+        cached = cache.get(settings.prices_cache_seconds)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        rows = db.price_rows_since(now - 2 * max(WINDOWS.values()))  # + previous periods
+        items = compute_stats(
+            rows,
+            now=now,
+            min_reporters=settings.min_reporters,
+            max_solo=settings.max_solo_listings_per_account,
+            outlier_factor=settings.outlier_factor,
+        )
+        result = {"generatedAt": now, "unit": "diamond_per_item", "items": items}
+        cache.set(result)
+        return result
+
+    @app.get("/v1/prices")
+    def prices(request: Request) -> dict:
+        rate_limit("prices", client_ip(request), config.PRICES_PER_MINUTE_PER_IP, 60)
+        return price_snapshot()
+
+    # --- private website portfolio -------------------------------------------
+
+    @app.get("/v1/portfolio")
+    def get_portfolio(request: Request) -> dict:
+        rate_limit("portfolio-read-ip", client_ip(request), 240, 60)
+        _, session = site_cookies(request)
+
+        def read(conn, account: dict) -> dict:
+            rate_limit("portfolio-read-account", account["uuid"], 120, 60)
+            return portfolio_store.snapshot(conn, account["uuid"])
+
+        snapshot = site_logins.with_session(session, read)
+        if snapshot is None:
+            raise HTTPException(401, "website login required")
+        return value_portfolio(snapshot, price_snapshot()["items"])
+
+    @app.put("/v1/portfolio/positions/{asset_id}")
+    def put_portfolio_position(asset_id: str, body: PositionIn, request: Request) -> dict:
+        rate_limit("portfolio-write-ip", client_ip(request), 240, 60)
+        validate_asset_id(asset_id)
+        _, session = site_cookies(request)
+
+        def write(conn, account: dict) -> dict:
+            rate_limit("portfolio-write-account", account["uuid"], 120, 60)
+            return portfolio_store.put_position(conn, account["uuid"], asset_id, body.quantity)
+
+        result = site_logins.with_session(session, write)
+        if result is None:
+            raise HTTPException(401, "website login required")
+        return result
+
+    # --- local-only physical vault (authority/CSRF/no-store guarded above) ------
+
+    def require_vault_store() -> VaultStore:
+        if vault_store is None:
+            raise HTTPException(404, "Not Found")
+        return vault_store
+
+    def vault_admin(request: Request) -> None:
+        # Never authorize a custody administrator from a website session.
+        rate_limit("vault-admin-ip", request.client.host, 180, 60)
+        tokens = request.headers.getlist("x-admin-token")
+        if len(tokens) > 1:
+            raise HTTPException(401, "invalid admin token")
+        require_admin(tokens[0] if tokens else None)
+        if request.method != "GET":
+            rate_limit("vault-admin-write", request.client.host, 120, 60)
+
+    @app.get("/v1/vault")
+    def get_vault(request: Request) -> dict:
+        store = require_vault_store()
+        rate_limit("vault-read-ip", request.client.host, 180, 60)
+        _, session = site_cookies(request)
+
+        def read(conn, account: dict) -> dict:
+            rate_limit("vault-read-account", account["uuid"], 120, 60)
+            return store.snapshot(conn, account)
+
+        snapshot = site_logins.with_session(session, read)
+        if snapshot is None:
+            raise HTTPException(401, "website login required")
+        # price_snapshot uses the database too: never call it inside with_session.
+        return {**value_vault(snapshot, price_snapshot()["items"]), "pickupPoint": vault_point}
+
+    @app.post("/v1/vault/withdrawals")
+    def submit_vault_withdrawal(body: PlayerWithdrawalIn, request: Request) -> dict:
+        store = require_vault_store()
+        rate_limit("vault-submit-ip", request.client.host, 60, 60)
+        _, session = site_cookies(request)
+
+        def reserve(conn, account: dict) -> dict:
+            rate_limit("vault-submit-account", account["uuid"], 20, 60)
+            return store.player_withdrawal(conn, account["uuid"], body)
+
+        operation = site_logins.with_session(session, reserve)
+        if operation is None:
+            raise HTTPException(401, "website login required")
+        return {"operation": operation}
+
+    @app.post("/v1/vault/withdrawals/{operation_id}/received")
+    def vault_received(
+        operation_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)],
+        body: VaultEmptyIn, request: Request,
+    ) -> dict:
+        store = require_vault_store()
+        rate_limit("vault-receive-ip", request.client.host, 60, 60)
+        _, session = site_cookies(request)
+
+        def receive(conn, account: dict) -> dict:
+            rate_limit("vault-receive-account", account["uuid"], 30, 60)
+            return store.transition(conn, operation_id, "completed", owner=account["uuid"])
+
+        operation = site_logins.with_session(session, receive)
+        if operation is None:
+            raise HTTPException(401, "website login required")
+        return {"operation": operation}
+
+    vault_admin_dependencies = [Depends(vault_admin)]
+
+    # --- local-only, fully collateralized NTH/DIA spot exchange ----------------
+
+    def require_spot_store() -> SpotStore:
+        if spot_store is None:
+            raise HTTPException(404, "Not Found")
+        return spot_store
+
+    @app.get("/v1/vault/exchange")
+    def get_spot_exchange(request: Request) -> dict:
+        store = require_spot_store()
+        rate_limit("spot-read-ip", request.client.host, 180, 60)
+        _, session = site_cookies(request)
+
+        def read(conn, account: dict) -> dict:
+            rate_limit("spot-read-account", account["uuid"], 120, 60)
+            return store.snapshot(conn, account["uuid"])
+
+        snapshot = site_logins.with_session(session, read)
+        if snapshot is None:
+            raise HTTPException(401, "website login required")
+        return snapshot
+
+    @app.post("/v1/vault/exchange/orders")
+    def place_spot_order(body: SpotOrderIn, request: Request) -> dict:
+        store = require_spot_store()
+        rate_limit("spot-write-ip", request.client.host, 120, 60)
+        _, session = site_cookies(request)
+
+        def write(conn, account: dict) -> dict:
+            rate_limit("spot-write-account", account["uuid"], 60, 60)
+            return store.place(conn, account["uuid"], body)
+
+        order = site_logins.with_session(session, write)
+        if order is None:
+            raise HTTPException(401, "website login required")
+        return {"order": order}
+
+    @app.post("/v1/vault/exchange/orders/{order_id}/cancel")
+    def cancel_spot_order(
+        order_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)],
+        body: VaultEmptyIn, request: Request,
+    ) -> dict:
+        store = require_spot_store()
+        rate_limit("spot-write-ip", request.client.host, 120, 60)
+        _, session = site_cookies(request)
+
+        def write(conn, account: dict) -> dict:
+            rate_limit("spot-write-account", account["uuid"], 60, 60)
+            return store.cancel(conn, account["uuid"], order_id)
+
+        order = site_logins.with_session(session, write)
+        if order is None:
+            raise HTTPException(401, "website login required")
+        return {"order": order}
+
+    @app.get("/v1/admin/vault", dependencies=vault_admin_dependencies)
+    def admin_vault(uuid: Annotated[str | None, Query(max_length=36)] = None) -> dict:
+        return require_vault_store().admin_snapshot(normalize_uuid(uuid) if uuid is not None else None)
+
+    @app.post("/v1/admin/vault/members", dependencies=vault_admin_dependencies)
+    def admin_vault_member(body: VaultMemberIn) -> dict:
+        return {"member": require_vault_store().put_member(body)}
+
+    @app.post("/v1/admin/vault/deposits", dependencies=vault_admin_dependencies)
+    def admin_vault_deposit(body: VaultOperationIn) -> dict:
+        return {"operation": require_vault_store().create_operation(body, "deposit")}
+
+    @app.post("/v1/admin/vault/withdrawals", dependencies=vault_admin_dependencies)
+    def admin_vault_withdrawal(body: VaultOperationIn) -> dict:
+        return {"operation": require_vault_store().create_operation(body, "withdrawal")}
+
+    @app.post("/v1/admin/vault/withdrawals/{operation_id}/{action}", dependencies=vault_admin_dependencies)
+    def admin_vault_transition(
+        operation_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)],
+        action: str, body: VaultEmptyIn,
+    ) -> dict:
+        target = {"ready": "ready", "complete": "completed", "cancel": "cancelled"}.get(action)
+        if target is None:
+            raise HTTPException(404, "Not Found")
+        return {"operation": require_vault_store().admin_transition(operation_id, target)}
+
+    # --- public read API for the website --------------------------------------
+
+    def parse_key(key: str) -> tuple[str, str]:
+        match = PRICE_KEY_RE.match(key)
+        if not match:
+            raise HTTPException(400, "invalid key")
+        return match.group("item"), match.group("variant") or ""
+
+    @app.get("/v1/overview")
+    def overview(request: Request) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        cached = public_cache.get(("overview",), settings.prices_cache_seconds)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        week = WINDOWS["week"]
+        prices_now = prices(request)["items"]  # cached; counts keys with week data
+        result = {"generatedAt": now, **db.overview(now - week),
+                  "items": sum(1 for v in prices_now.values() if "week" in v)}
+        public_cache.set(("overview",), result)
+        return result
+
+    @app.get("/v1/history")
+    def price_history(
+        request: Request,
+        key: Annotated[str, Query(max_length=230)],
+        range: Annotated[str, Query(pattern="^(day|week|month)$")] = "week",  # noqa: A002
+        resolution: str = "sampled",
+    ) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        item, variant = parse_key(key)
+        cache_key = (("history-updates", key, range) if resolution == "updates"
+                     else ("history", key, range))
+        cached = public_cache.get(cache_key, settings.prices_cache_seconds)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        span, _, lookback = HISTORY_RANGES[range]
+        rows = db.price_rows_for_key(item, variant, now - span - lookback)
+        if resolution == "updates":
+            result = {"key": key, "range": range, "resolution": "updates", **history_updates(
+                rows, key=key, now=now, range_name=range,
+                min_reporters=settings.min_reporters,
+                max_solo=settings.max_solo_listings_per_account,
+                outlier_factor=settings.outlier_factor,
+            )}
+        else:
+            result = {"key": key, "range": range, **history(
+                rows, key=key, now=now, range_name=range,
+                min_reporters=settings.min_reporters,
+                max_solo=settings.max_solo_listings_per_account,
+                outlier_factor=settings.outlier_factor,
+            )}
+        public_cache.set(cache_key, result)
+        return result
+
+    def encode_listings_cursor(
+        key: str, after: tuple[float, str, str, int, int, int],
+    ) -> str:
+        payload = json.dumps(
+            {"v": 1, "key": key, "after": after},
+            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+        signature = hmac.new(
+            settings.secret.encode("utf-8"), b"listings-cursor\0" + payload, hashlib.sha256,
+        ).digest()
+        token = base64.urlsafe_b64encode(payload).rstrip(b"=")
+        return f"{token.decode('ascii')}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode('ascii')}"
+
+    def decode_listings_cursor(
+        value: str, key: str,
+    ) -> tuple[float, str, str, int, int, int]:
+        def invalid() -> HTTPException:
+            return HTTPException(400, "invalid cursor")
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", value):
+            raise invalid()
+        encoded_payload, encoded_signature = value.split(".", 1)
+        try:
+            payload = base64.b64decode(
+                encoded_payload + "=" * (-len(encoded_payload) % 4), altchars=b"-_", validate=True,
+            )
+            signature = base64.b64decode(
+                encoded_signature + "=" * (-len(encoded_signature) % 4), altchars=b"-_", validate=True,
+            )
+        except (binascii.Error, ValueError):
+            raise invalid()
+        expected = hmac.new(
+            settings.secret.encode("utf-8"), b"listings-cursor\0" + payload, hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(signature, expected):
+            raise invalid()
+        try:
+            decoded = json.loads(payload)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise invalid()
+        if not isinstance(decoded, dict) or decoded.get("v") != 1 or decoded.get("key") != key:
+            raise invalid()
+        after = decoded.get("after")
+        if (
+            not isinstance(after, list) or len(after) != 6
+            or isinstance(after[0], bool) or not isinstance(after[0], (int, float))
+            or not math.isfinite(after[0])
+            or not isinstance(after[1], str) or not isinstance(after[2], str)
+            or any(type(value) is not int for value in after[3:])
+        ):
+            raise invalid()
+        return float(after[0]), after[1], after[2], after[3], after[4], after[5]
+
+    @app.get("/v1/listings")
+    def listings(
+        request: Request,
+        key: Annotated[str, Query(max_length=230)],
+        limit: Annotated[int | None, Query(ge=1, le=LISTINGS_MAX_LIMIT)] = None,
+        cursor: Annotated[str | None, Query(max_length=1024)] = None,
+        include_map_previews: Annotated[bool, Query(alias="includeMapPreviews")] = False,
+    ) -> dict:
+        """Return a bounded price-ordered page; concurrent changes are not snapshot-isolated."""
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        item, variant = parse_key(key)
+        if include_map_previews and item != "filled_map":
+            raise HTTPException(400, "map previews are only available for filled_map")
+        if include_map_previews and limit is not None and limit > LISTINGS_PREVIEW_MAX_LIMIT:
+            raise HTTPException(400, f"limit must be at most {LISTINGS_PREVIEW_MAX_LIMIT} with map previews")
+        page_limit = limit if limit is not None else (
+            LISTINGS_PREVIEW_MAX_LIMIT if include_map_previews else LISTINGS_DEFAULT_LIMIT
+        )
+        after = decode_listings_cursor(cursor, key) if cursor is not None else None
+        cache_key = ("listings", key, page_limit, cursor, include_map_previews)
+        cached = public_cache.get(cache_key, settings.prices_cache_seconds)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        rows, next_after = db.latest_listings(
+            item, variant, now - WINDOWS["week"], page_limit, after, include_map_previews,
+        )
+        result = {
+            "key": key,
+            "listings": rows,
+            "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
+        }
+        public_cache.set(cache_key, result)
+        return result
+
+    @app.get("/v1/comments")
+    def get_comments(
+        request: Request,
+        key: Annotated[str, Query(max_length=230)],
+        before: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+    ) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        parse_key(key)
+        rows = db.list_comments(key, before, 31)
+        has_more = len(rows) > 30
+        comments = rows[:30]
+        next_before = comments[-1]["id"] if has_more else None
+        return {"key": key, "comments": comments, "nextBefore": next_before}
+
+    @app.get("/v1/comments/avatar/{uuid}")
+    async def comment_avatar(uuid: str, request: Request) -> Response:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        try:
+            normalized_uuid = normalize_avatar_uuid(uuid)
+        except ValueError:
+            raise HTTPException(400, "invalid uuid")
+        try:
+            avatar = await avatars.get(normalized_uuid, request.app.state.http)
+        except AvatarOverloaded:
+            raise HTTPException(503, "avatar service busy", headers={"Retry-After": "5"})
+        except httpx.HTTPError:
+            raise HTTPException(503, "avatar service unavailable")
+        if avatar is None:
+            raise HTTPException(
+                404, "no custom skin available",
+                headers={"Cache-Control": f"public, max-age={NEGATIVE_TTL_SECONDS}"},
+            )
+        return Response(
+            content=avatar,
+            media_type="image/png",
+            headers={
+                "Cache-Control": f"public, max-age={BROWSER_TTL_SECONDS}",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/v1/comments", status_code=201)
+    def post_comment(
+        body: CommentIn,
+        request: Request,
+    ) -> dict:
+        ip = client_ip(request)
+
+        def check(uuid: str) -> None:
+            parse_key(body.key)
+            if contains_blocked_word(body.text, settings.comment_extra_blocked_words):
+                raise HTTPException(422, "comment_blocked")
+            if not limiter.hit_all([
+                ("comments-acc", uuid, settings.comments_per_minute_per_account, 60),
+                ("comments-ip", ip, settings.comments_per_minute_per_ip, 60),
+            ]):
+                raise HTTPException(429, "rate limit exceeded")
+
+        authorization = request.headers.getlist("authorization")
+        if authorization:
+            if len(authorization) != 1:
+                raise HTTPException(401, "invalid token")
+            ident = require_identity(authorization[0])
+            check(ident.uuid)
+            comment = db.create_comment(body.key, ident.uuid, ident.name, body.text, int(time.time()))
+        else:
+            _, session = site_cookies(request)
+            comment = site_logins.create_comment(session, body.key, body.text, check)
+            if comment is None:
+                raise HTTPException(401, "website login required")
+        return {"comment": comment}
+
+    @app.post("/v1/comments/{comment_id}/reports")
+    def report_comment(
+        comment_id: Annotated[int, ApiPath(gt=0, le=2**63 - 1)],
+        body: CommentReportIn,
+        request: Request,
+    ) -> dict:
+        # Do not accept simple cross-origin browser writes to the anonymous report queue.
+        # The mod sends JSON directly, without browser Fetch Metadata.
+        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type != "application/json":
+            raise HTTPException(415, "application/json required")
+        if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+            raise HTTPException(403, "cross-origin report not allowed")
+        ip = client_ip(request)
+        rate_limit("comment-reports", ip, COMMENT_REPORTS_PER_MINUTE_PER_IP, 60)
+        fingerprint = hmac.new(
+            settings.secret.encode("utf-8"),
+            b"comment-report-ip\0" + ip.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        exists = db.create_comment_report(
+            comment_id, fingerprint, body.reason.value, int(time.time())
+        )
+        if not exists:
+            raise HTTPException(404, "comment not found")
+        return {"reported": True}
+
+    # rows for the market statistics: 30 daily points, each looking 3 days back (+ a day of margin)
+    market_span = HISTORY_RANGES["month"][0] + HISTORY_RANGES["month"][2] + 86400
+
+    @app.get("/v1/stats")
+    def market_stats_endpoint(request: Request) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        ttl = max(settings.prices_cache_seconds, 300)  # heavier than the other endpoints, changes slowly
+        cached = public_cache.get(("stats",), ttl)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        result = market_stats(
+            db.market_rows_since(now - market_span), now=now,
+            min_reporters=settings.min_reporters,
+            max_solo=settings.max_solo_listings_per_account,
+            outlier_factor=settings.outlier_factor,
+        )
+        public_cache.set(("stats",), result)
+        return result
+
+    @app.get("/v1/analysis")
+    def analysis(request: Request, key: Annotated[str, Query(max_length=230)]) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        item, variant = parse_key(key)
+        cached = public_cache.get(("analysis", key), settings.prices_cache_seconds)
+        if cached is not None:
+            return cached
+        now = int(time.time())
+        result = key_analysis(
+            db.market_rows_since(now - market_span, item, variant), key=key, now=now,
+            min_reporters=settings.min_reporters,
+            max_solo=settings.max_solo_listings_per_account,
+            outlier_factor=settings.outlier_factor,
+        )
+        public_cache.set(("analysis", key), result)
+        return result
+
+    # --- admin ---------------------------------------------------------------
+
+    admin = [Depends(require_admin)]
+
+    @app.get("/v1/admin/portfolio/assets", dependencies=admin)
+    def admin_portfolio_assets() -> dict:
+        # These are configured manual fallback prices, not resolved market quotes.
+        return {"assets": portfolio_store.list_assets()}
+
+    @app.put("/v1/admin/portfolio/assets/{asset_id}", dependencies=admin)
+    def admin_put_portfolio_asset(asset_id: str, body: AssetIn) -> dict:
+        return portfolio_store.put_asset(validate_asset_id(asset_id), body)
+
+    @app.post("/v1/admin/bans", dependencies=admin)
+    def add_ban(body: BanIn) -> dict:
+        uuid = normalize_uuid(body.uuid)
+        db.add_ban(uuid, body.reason, int(time.time()))
+        if spot_store is not None:
+            # The ban is already committed; another worker's matcher also checks
+            # bans under BEGIN IMMEDIATE. Release resting collateral immediately
+            # so the existing operator custody flow can return physical items.
+            spot_store.reconcile()
+        cache.invalidate()
+        public_cache.clear()
+        return {"ok": True, "uuid": uuid}
+
+    @app.delete("/v1/admin/bans/{uuid}", dependencies=admin)
+    def remove_ban(uuid: str) -> dict:
+        removed = db.remove_ban(normalize_uuid(uuid))
+        cache.invalidate()
+        public_cache.clear()
+        return {"ok": True, "removed": removed}
+
+    @app.get("/v1/admin/bans", dependencies=admin)
+    def list_bans() -> dict:
+        return {"bans": db.list_bans()}
+
+    @app.get("/v1/admin/reports", dependencies=admin)
+    def list_reports(
+        uuid: str | None = None,
+        item: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    ) -> dict:
+        uuid_n = normalize_uuid(uuid) if uuid else None
+        if item and item.startswith("minecraft:"):
+            item = item[len("minecraft:"):]
+        return {"reports": db.list_reports(uuid_n, item or None, limit)}
+
+    @app.delete("/v1/admin/reports", dependencies=admin)
+    def delete_reports(uuid: str) -> dict:
+        deleted = db.delete_reports_of(normalize_uuid(uuid))
+        cache.invalidate()
+        public_cache.clear()
+        return {"deleted": deleted}
+
+    @app.post("/v1/admin/reparse", dependencies=admin)
+    def reparse() -> dict:
+        counts = db.reparse_all()
+        cache.invalidate()
+        public_cache.clear()
+        return counts
+
+    @app.get("/v1/admin/snapshot", dependencies=admin)
+    def snapshot() -> FileResponse:
+        """Download a consistent copy of the whole SQLite database."""
+        fd, path = tempfile.mkstemp(prefix="ppltrades-snapshot-", suffix=".db")
+        os.close(fd)
+        db.snapshot(path)
+        name = time.strftime("ppltrades-%Y%m%d-%H%M%S.db", time.gmtime())
+        return FileResponse(path, filename=name, media_type="application/vnd.sqlite3",
+                            background=BackgroundTask(os.remove, path))
+
+    @app.get("/v1/admin/worlds", dependencies=admin)
+    def admin_worlds(days: Annotated[int, Query(ge=1, le=60)] = 7) -> dict:
+        """Reports per world id over the last `days`: shows which id is the trading world."""
+        return {"tradingWorlds": list(settings.trading_worlds),
+                "worlds": db.worlds(int(time.time()) - days * 86400)}
+
+    @app.get("/v1/admin/unparsed", dependencies=admin)
+    def unparsed(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> dict:
+        return {"unparsed": db.unparsed(limit)}
+
+    @app.delete("/v1/admin/comments/{comment_id}", dependencies=admin)
+    def delete_comment(comment_id: Annotated[int, ApiPath(gt=0, le=2**63 - 1)]) -> dict:
+        return {"ok": True, "removed": db.delete_comment(comment_id)}
+
+    @app.get("/v1/admin/comment-reports", dependencies=admin)
+    def list_comment_reports(
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> dict:
+        return {"reports": db.list_comment_reports(limit)}
+
+    @app.delete("/v1/admin/comment-reports/{report_id}", dependencies=admin)
+    def dismiss_comment_report(
+        report_id: Annotated[int, ApiPath(gt=0, le=2**63 - 1)],
+    ) -> dict:
+        return {"ok": True, "removed": db.delete_comment_report(report_id)}
+
+    if local_site:
+        site_path = Path(__file__).resolve().parent.parent / "site"
+        app.mount("/", StaticFiles(directory=site_path, html=True), name="local-site")
+
+    return app
+
+
+def app_factory() -> FastAPI:
+    """Entry point for `uvicorn app.main:app_factory --factory`."""
+    logging.basicConfig(level=logging.INFO)
+    return create_app()

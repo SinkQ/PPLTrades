@@ -1,0 +1,387 @@
+"""Market-wide statistics for the website (/v1/stats, /v1/analysis). Pure functions over report rows."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import math
+import re
+import statistics
+from collections import defaultdict
+from datetime import datetime, timezone
+from functools import lru_cache
+from typing import Iterable, NamedTuple
+
+from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT
+from .stats import CURRENCY_ITEMS, HISTORY_RANGES, PriceRow, current_state, history, round_sig, window_stats
+
+DAY = 86400
+WEEK = 7 * DAY
+MSK_OFFSET = 3 * 3600  # Moscow time: UTC+3, no DST
+# weekly revenue per seller (diamonds), highest tier first; max is exclusive
+REVENUE_TIERS: list[tuple[float, float | None]] = [(450, None), (90, 450), (9, 90), (0, 9)]
+NICK_RE = re.compile(r"[A-Za-z0-9_]{3,16}")
+
+
+class MarketRow(NamedTuple):
+    ts: int
+    uuid: str
+    place: str  # dimension#world
+    x: int
+    y: int
+    z: int
+    key: str  # item or item@variant (the price key)
+    item: str
+    variant: str
+    price: float | None
+    count: int
+    signs: str  # signs_json: the barrel's state together with the key
+
+
+class Sale(NamedTuple):
+    ts: int
+    seller: str | None
+    key: str
+    items: int
+    revenue: float
+
+
+Barrel = tuple[str, int, int, int]
+
+
+def barrel(row: MarketRow) -> Barrel:
+    return row.place, row.x, row.y, row.z
+
+
+def is_hidden_market_item(item: str, variant: str = "") -> bool:
+    """Hide bundle listings except the client's canonical map-art bundle variant."""
+    if item == "bundle" and variant == "map_art":
+        return False
+    return item == "bundle" or item.endswith("_bundle")
+
+
+def is_gallery_item(row: MarketRow) -> bool:
+    return row.item == "filled_map" or (row.item == "bundle" and row.variant == "map_art")
+
+
+def is_goods(row: MarketRow) -> bool:
+    """A priced listing of something other than the currency."""
+    return (row.price is not None and row.item not in CURRENCY_ITEMS and row.item != EMPTY_ITEM
+            and not is_hidden_market_item(row.item, row.variant))
+
+
+def is_sold_out(row: MarketRow) -> bool:
+    return row.variant == SOLD_OUT_VARIANT
+
+
+def seller_from_signs(signs: Iterable[Iterable[str]]) -> str | None:
+    """The shop owner's nickname: the LAST sign line that is entirely a Minecraft username."""
+    found = None
+    for sign in signs:
+        for line in sign:
+            text = str(line).strip()
+            if NICK_RE.fullmatch(text):
+                found = text
+    return found
+
+
+@lru_cache(maxsize=65536)
+def seller_of(signs_json: str) -> str | None:
+    try:
+        signs = json.loads(signs_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(signs, list):
+        return None
+    return seller_from_signs(s for s in signs if isinstance(s, list))
+
+
+def to_price_row(row: MarketRow) -> PriceRow:
+    price = None if is_hidden_market_item(row.item, row.variant) else row.price
+    return PriceRow(row.ts, row.uuid, row.place, row.x, row.y, row.z, row.key, price, row.signs)
+
+
+# --- building blocks ---------------------------------------------------------------
+
+
+def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
+    """Items sold, inferred from consecutive observations of each barrel (rows in ts, id order).
+
+    Same state (key + sign text) and the count went down -> the difference was sold at that price.
+    A sold-out observation right after a priced one -> the whole previous stock was sold.
+    Restocks (count up) and state changes are ignored. A sale is dated by the later observation and
+    attributed to the seller on the sign of the earlier (priced) one.
+    """
+    prev_of: dict[Barrel, MarketRow] = {}
+    sales: list[Sale] = []
+    for cur in rows:
+        b = barrel(cur)
+        prev = prev_of.get(b)
+        prev_of[b] = cur
+        if prev is None or not is_goods(prev) or is_hidden_market_item(cur.item, cur.variant):
+            continue
+        if is_sold_out(cur):
+            sold = prev.count
+        elif cur.key == prev.key and cur.signs == prev.signs and cur.count < prev.count:
+            sold = prev.count - cur.count
+        else:
+            continue
+        if sold > 0:
+            sales.append(Sale(cur.ts, seller_of(prev.signs), prev.key, sold, sold * prev.price))  # type: ignore[operator]
+    return sales
+
+
+def latest_states(rows: Iterable[MarketRow], start: int, end: int) -> dict[Barrel, MarketRow]:
+    """Each barrel's last observation with start <= ts < end (rows in ts, id order)."""
+    latest: dict[Barrel, MarketRow] = {}
+    for row in rows:
+        if start <= row.ts < end:
+            latest[barrel(row)] = row
+    return latest
+
+
+def seller_changes(rows: Iterable[MarketRow], *, exclude_gallery: bool = False) -> list[tuple[int, Barrel]]:
+    """(ts, barrel) whenever the nickname on a barrel's sign differs from the previous known one.
+    Observations without a nickname are skipped, so an unreadable sign in between doesn't hide a change."""
+    last: dict[Barrel, str] = {}
+    changes = []
+    for row in rows:
+        if is_hidden_market_item(row.item, row.variant) or (exclude_gallery and is_gallery_item(row)):
+            last.pop(barrel(row), None)
+            continue
+        seller = seller_of(row.signs)
+        if seller is None:
+            continue
+        b = barrel(row)
+        if b in last and last[b] != seller:
+            changes.append((row.ts, b))
+        last[b] = seller
+    return changes
+
+
+def gini(values: list[float]) -> float | None:
+    """Gini coefficient (0 = everyone equal, ->1 = one takes all); None for fewer than 2 values."""
+    n = len(values)
+    if n < 2:
+        return None
+    xs = sorted(values)
+    total = sum(xs)
+    if total <= 0:
+        return 0.0
+    weighted = sum(i * x for i, x in enumerate(xs, start=1))
+    return max(0.0, 2 * weighted / (n * total) - (n + 1) / n)
+
+
+def top_share(values: list[float], fraction: float = 0.1) -> float | None:
+    """% of the total held by the top ceil(fraction * n) values."""
+    total = sum(values)
+    if not values or total <= 0:
+        return None
+    k = math.ceil(len(values) * fraction)
+    return 100 * sum(sorted(values, reverse=True)[:k]) / total
+
+
+def revenue_tiers(per_seller: dict[str, float]) -> list[dict]:
+    tiers = []
+    for lo, hi in REVENUE_TIERS:
+        inside = [v for v in per_seller.values() if v >= lo and (hi is None or v < hi)]
+        tiers.append({"min": lo, "max": hi, "sellers": len(inside), "revenue": round(sum(inside), 2)})
+    return tiers
+
+
+def activity(rows: Iterable[MarketRow], now: int, first_ts: int | None) -> tuple[list[list[int]], float]:
+    """Average reports per week by weekday (Mon..Sun) and hour in Moscow time over the last 28 days."""
+    grid = [[0] * 24 for _ in range(7)]
+    start = now - 4 * WEEK
+    for row in rows:
+        if start < row.ts <= now:
+            moment = datetime.fromtimestamp(row.ts + MSK_OFFSET, timezone.utc)
+            grid[moment.weekday()][moment.hour] += 1
+    weeks = 1.0 if first_ts is None else max(1.0, min(4.0, (now - first_ts) / WEEK))
+    return [[round(c / weeks) for c in day] for day in grid], round(weeks, 2)
+
+
+def _pct(value: float | None, digits: int = 1) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def _median(values: list[float]) -> float | None:
+    return statistics.median(values) if values else None
+
+
+# --- /v1/stats -----------------------------------------------------------------------
+
+
+def daily_medians(
+    rows: list[MarketRow], *, now: int, min_reporters: int, max_solo: int, outlier_factor: float,
+) -> list[dict]:
+    """Median price of every key per day over the last 30 days, computed like history(range="month")."""
+    span, step, lookback = HISTORY_RANGES["month"]
+    price_rows = [to_price_row(r) for r in rows]
+    times = [r.ts for r in price_rows]
+    points = []
+    first = (now - span) // step * step + step
+    for t in range(first, now + step, step):
+        end = min(t, now)
+        lo, hi = bisect.bisect_right(times, end - lookback), bisect.bisect_right(times, end)
+        in_window = [r for r in current_state(price_rows[lo:hi])
+                     if r.price is not None and r.item.split("@", 1)[0] not in CURRENCY_ITEMS]
+        summary = window_stats(in_window, min_reporters=min_reporters, max_solo=max_solo,
+                               outlier_factor=outlier_factor)
+        medians = {k: round_sig(s["median"], 4) for k, s in sorted(summary.items())}
+        points.append({"t": end, "medians": medians})
+    return points
+
+
+def _kpi(rows: list[MarketRow], start: int, end: int, changes: list[tuple[int, Barrel]]) -> dict:
+    latest = {b: r for b, r in latest_states(rows, start, end).items()
+              if r.item not in CURRENCY_ITEMS and not is_hidden_market_item(r.item, r.variant)
+              and not is_gallery_item(r)}
+    priced = [r for r in latest.values() if is_goods(r)]
+    sold_out = sum(1 for r in latest.values() if is_sold_out(r))
+    return {
+        "listings": len(priced),
+        "sellers": len({s for r in priced if (s := seller_of(r.signs))}),
+        "soldOutPct": _pct(100 * sold_out / len(latest)) if latest else None,
+        "shopsChanged": len({b for ts, b in changes if start <= ts < end}),
+    }
+
+
+def _week_revenue(rows: list[MarketRow], sales: list[Sale], start: int, end: int) -> tuple[dict[str, float], float]:
+    """Revenue per seller in [start, end): sellers with a priced observation but no sales count as 0.
+    The total also includes sales whose sign has no recognizable nickname."""
+    per_seller: dict[str, float] = {}
+    for row in rows:
+        if start <= row.ts < end and is_goods(row) and (s := seller_of(row.signs)):
+            per_seller.setdefault(s, 0.0)
+    total = 0.0
+    for sale in sales:
+        if start <= sale.ts < end:
+            total += sale.revenue
+            if sale.seller:
+                per_seller[sale.seller] = per_seller.get(sale.seller, 0.0) + sale.revenue
+    return per_seller, total
+
+
+def _revenue_summary(per_seller: dict[str, float], total: float) -> dict:
+    values = list(per_seller.values())
+    # median among sellers who actually sold something: most listed shops sell nothing in a week,
+    # so over everyone it is almost always 0 and says nothing; Gini keeps the zeros (that IS inequality)
+    med, g = _median([v for v in values if v > 0]), gini(values)
+    return {"total": round(total, 2), "median": None if med is None else round(med, 2),
+            "gini": None if g is None else round(g, 3)}
+
+
+def market_stats(
+    rows: list[MarketRow], *, now: int, min_reporters: int = 1, max_solo: int = 25, outlier_factor: float = 8.0,
+) -> dict:
+    """Everything /v1/stats returns. Rows: all observations of the last ~34 days in (ts, id) order."""
+    week_start, prev_start = now - WEEK, now - 2 * WEEK
+    end = now + 1  # windows are [start, end): include reports of this very second
+    changes = seller_changes(rows, exclude_gallery=True)
+    # Keep gallery observations as transitions: they still replace whatever the
+    # barrel used to sell, but cannot count as stock, sales, or a sellout.
+    rows = [r._replace(price=None, variant="" if r.variant == SOLD_OUT_VARIANT else r.variant)
+            if is_gallery_item(r) else r for r in rows]
+    sales = estimate_sales(rows)
+
+    cur, prev = _kpi(rows, week_start, end, changes), _kpi(rows, prev_start, week_start, changes)
+    kpi = {}
+    for name in ("listings", "sellers", "soldOutPct", "shopsChanged"):
+        kpi[name], kpi[name + "Prev"] = cur[name], prev[name]
+
+    stock: dict[str, int] = defaultdict(int)
+    for row in latest_states(rows, week_start, end).values():
+        if is_goods(row):
+            stock[row.key] += row.count
+
+    # revenue per UTC calendar day; t = the day's start (the last day is today, still in progress)
+    today = now // DAY * DAY
+    day_starts = [today - i * DAY for i in range(29, -1, -1)]
+    first_day = day_starts[0]
+    day_total = [0.0] * 30
+    day_active: list[set[str]] = [set() for _ in range(30)]
+    for sale in sales:
+        if first_day <= sale.ts < today + DAY:
+            day_total[(sale.ts - first_day) // DAY] += sale.revenue
+    for row in rows:
+        if first_day <= row.ts < today + DAY and is_goods(row) and (s := seller_of(row.signs)):
+            day_active[(row.ts - first_day) // DAY].add(s)
+    days = [{"t": t, "total": round(total, 2), "active": len(active),
+             "perSeller": round(total / len(active), 2) if active else None}
+            for t, total, active in zip(day_starts, day_total, day_active)]
+
+    week_sellers, week_total = _week_revenue(rows, sales, week_start, end)
+    prev_sellers, prev_total = _week_revenue(rows, sales, prev_start, week_start)
+    week = _revenue_summary(week_sellers, week_total)
+    share = top_share(list(week_sellers.values()))
+    week.update({"top10Share": _pct(share), "sellers": len(week_sellers)})
+
+    visible_rows = [r for r in rows if not is_hidden_market_item(r.item, r.variant) and not is_gallery_item(r)]
+    grid, weeks = activity(visible_rows, now, visible_rows[0].ts if visible_rows else None)
+    return {
+        "generatedAt": now,
+        "days": daily_medians(rows, now=now, min_reporters=min_reporters, max_solo=max_solo,
+                              outlier_factor=outlier_factor),
+        "kpi": kpi,
+        "stock": dict(sorted(stock.items())),
+        "revenue": {
+            "tiers": revenue_tiers(week_sellers),
+            "days": days,
+            "week": week,
+            "prev": _revenue_summary(prev_sellers, prev_total),
+        },
+        "activity": grid,
+        "activityWeeks": weeks,
+    }
+
+
+# --- /v1/analysis --------------------------------------------------------------------
+
+
+def key_analysis(
+    rows: list[MarketRow], *, key: str, now: int,
+    min_reporters: int = 1, max_solo: int = 25, outlier_factor: float = 8.0,
+) -> dict:
+    """Market indicators of one key. Rows: all observations (any key) at barrels that sold the key,
+    covering the last ~34 days, in (ts, id) order."""
+    points = history([to_price_row(r) for r in rows], key=key, now=now, range_name="month",
+                     min_reporters=min_reporters, max_solo=max_solo, outlier_factor=outlier_factor)["points"]
+    medians = [p["median"] for p in points]
+
+    vs_avg = None
+    if len(medians) >= 2 and (mean := statistics.fmean(medians)) > 0:
+        vs_avg = 100 * (medians[-1] / mean - 1)
+    changes = [100 * (b / a - 1) for a, b in zip(medians, medians[1:]) if a > 0]
+    volatility = statistics.pstdev(changes) if len(changes) >= 3 else None
+
+    listings = [r for r in latest_states(rows, now - WEEK, now + 1).values() if is_goods(r) and r.key == key]
+    prices = [r.price for r in listings if r.price is not None]
+    spread = None
+    if prices and (med := statistics.median(prices)) > 0:
+        spread = 100 * (med - min(prices)) / med
+    stock = sum(r.count for r in listings)
+    by_seller: dict[str, int] = defaultdict(int)
+    for r in listings:
+        if s := seller_of(r.signs):
+            by_seller[s] += r.count
+    top3 = 100 * sum(sorted(by_seller.values(), reverse=True)[:3]) / stock if stock and by_seller else None
+
+    # items sold per day over the last 14 days (or since the first observation, if more recent)
+    since = now - 2 * WEEK
+    sold = sum(s.items for s in estimate_sales(rows) if s.key == key and since <= s.ts <= now)
+    covered = max(1.0, min(14.0, (now - rows[0].ts) / DAY)) if rows else 14.0
+    sold_per_day = sold / covered if sold else None
+
+    return {
+        "key": key,
+        "vsAvg": _pct(vs_avg),
+        "spread": _pct(spread),
+        "volatility": _pct(volatility),
+        "stock": stock,
+        "soldPerDay": None if sold_per_day is None else round_sig(sold_per_day, 3),
+        "supplyDays": round(stock / sold_per_day, 1) if sold_per_day else None,
+        "sellers": len(by_seller),
+        "top3": _pct(top3),
+        "days": len(medians),
+    }

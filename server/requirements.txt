@@ -1,0 +1,10 @@
+fastapi==0.163.2
+starlette==1.10.0
+pydantic==2.14.3
+uvicorn==0.54.0
+httpx==0.28.1
+Pillow==13.0.0
+# Pin the patched transitive dependencies used by HTTPX/Starlette.
+anyio==4.14.2
+certifi==2026.10.18
+idna==3.15

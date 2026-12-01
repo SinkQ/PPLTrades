@@ -1,0 +1,197 @@
+import json
+import time
+from calendar import timegm
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.market import (
+    MarketRow, activity, estimate_sales, gini, key_analysis, market_stats, revenue_tiers,
+    seller_changes, seller_from_signs, seller_of, top_share,
+)
+from tests.test_api import ADMIN, UUID, body, empty_report, report, token
+from tests.test_api import client, joined, settings  # noqa: F401  (pytest fixtures)
+
+SIGN = ["Редстоун", "2 ст - 1 алм", "", "MrGrand434"]
+
+
+def row(ts: int, *, x: int = 0, key: str = "redstone", price: float | None = 0.5, count: int = 64,
+        sign: list[str] | None = None, variant: str = "", uuid: str = UUID) -> MarketRow:
+    item = key.split("@", 1)[0]
+    if variant:
+        key = f"{item}@{variant}"
+    return MarketRow(ts, uuid, "minecraft:overworld#", x, 64, 0, key, item, variant, price, count,
+                     json.dumps([sign or SIGN], ensure_ascii=False))
+
+
+def sold_out(ts: int, *, x: int = 0, sign: list[str] | None = None) -> MarketRow:
+    return row(ts, x=x, key="air", price=None, count=0, sign=sign, variant="sold_out")
+
+
+# --- unit ----------------------------------------------------------------------------
+
+
+def test_seller_is_last_nickname_line() -> None:
+    assert seller_from_signs([SIGN]) == "MrGrand434"
+    assert seller_from_signs([["Shop_One", "1 ст - 2 алм"], ["===============", "  Kiozort  "]]) == "Kiozort"
+    assert seller_from_signs([["Редстоун", "1 ст - 2 алм", "pw", "==============="]]) is None
+    assert seller_from_signs([["a" * 17]]) is None
+    assert seller_of(json.dumps([["x", "", "", "Steve_1"]])) == "Steve_1"
+    assert seller_of("not json") is None
+
+
+def test_sales_decrease_restock_and_sold_out() -> None:
+    rows = [
+        row(100, count=64), row(200, count=40),     # 24 sold at 0.5
+        row(300, count=64),                          # restock: ignored
+        sold_out(400),                               # whole stock (64) sold
+        row(500, count=10), row(600, count=5, price=1.0, sign=["other", "1 - 1", "", "Kiozort"]),  # new state
+        row(700, count=5, x=1), row(800, count=2, x=1, key="redstone_block"),  # key changed
+    ]
+    sales = estimate_sales(rows)
+    assert [(s.ts, s.items, s.revenue, s.seller) for s in sales] == [
+        (200, 24, 12.0, "MrGrand434"), (400, 64, 32.0, "MrGrand434")]
+
+
+def test_sold_out_after_unpriced_is_not_a_sale() -> None:
+    assert estimate_sales([row(100, price=None), sold_out(200)]) == []
+    assert estimate_sales([row(100, key="diamond", price=1.0), sold_out(200)]) == []
+
+
+def test_seller_changes() -> None:
+    other = ["Редстоун", "2 ст - 1 алм", "", "Kiozort"]
+    rows = [row(1), row(2, price=None, sign=["???"]), row(3, sign=other), row(4, sign=other), row(5, x=9)]
+    assert seller_changes(rows) == [(3, ("minecraft:overworld#", 0, 64, 0))]
+
+
+def test_gini_and_top_share() -> None:
+    assert gini([5, 5, 5]) == 0.0
+    assert gini([7]) is None
+    assert gini([0, 0, 0, 10]) == pytest.approx(0.75)
+    assert gini([0, 0]) == 0.0
+    assert top_share([10, 30, 60]) == pytest.approx(60.0)  # ceil(0.3) = 1 seller
+    assert top_share([1.0] * 11) == pytest.approx(200 / 11)  # ceil(1.1) = 2 sellers
+    assert top_share([]) is None and top_share([0, 0]) is None
+
+
+def test_revenue_tiers() -> None:
+    tiers = revenue_tiers({"a": 500, "b": 450, "c": 100, "d": 9, "e": 8.99, "f": 0})
+    assert [(t["min"], t["max"], t["sellers"], t["revenue"]) for t in tiers] == [
+        (450, None, 2, 950), (90, 450, 1, 100), (9, 90, 1, 9), (0, 9, 2, 8.99)]
+
+
+def test_activity_in_moscow_time() -> None:
+    now = timegm((2026, 11, 28, 12, 0, 0))  # Saturday
+    monday_2130_utc = timegm((2026, 11, 23, 21, 30, 0))  # = Tuesday 00:30 MSK
+    rows = [row(monday_2130_utc), row(monday_2130_utc + 60), row(now - 40 * 86400)]
+    grid, weeks = activity(rows, now, first_ts=now - 10 * 86400)
+    assert weeks == pytest.approx(10 / 7, abs=0.01)
+    assert grid[1][0] == round(2 / (10 / 7))  # 1.4 -> 1
+    assert sum(map(sum, grid)) == 1
+    grid, weeks = activity(rows, now, first_ts=now - 100 * 86400)
+    assert weeks == 4.0 and grid[1][0] == 0  # 2 / 4 rounds to 0
+    assert activity([], now, None) == ([[0] * 24 for _ in range(7)], 1.0)
+
+
+def test_market_stats_kpis_and_revenue() -> None:
+    now = int(time.time())
+    week = 7 * 86400
+    kio = ["Алмазка", "1 ст - 1 алм", "", "Kiozort"]
+    rows = [
+        # previous week: barrel 0 listed by MrGrand434
+        row(now - week - 5000, count=64),
+        # this week: barrel 0 sells 24, then sells out; barrel 1 listed by Kiozort, barrel 2 changes owner
+        row(now - 4000, count=64), row(now - 3000, count=40), sold_out(now - 2000),
+        row(now - 3500, x=1, key="glass", price=0.25, count=100, sign=kio),
+        row(now - 3400, x=2, count=10), row(now - 1000, x=2, count=10, sign=kio),
+    ]
+    rows.sort(key=lambda r: r.ts)
+    stats = market_stats(rows, now=now)
+    kpi = stats["kpi"]
+    assert (kpi["listings"], kpi["listingsPrev"]) == (2, 1)
+    assert (kpi["sellers"], kpi["sellersPrev"]) == (1, 1)  # only Kiozort's barrels are listed now
+    assert (kpi["soldOutPct"], kpi["soldOutPctPrev"]) == (pytest.approx(33.3), 0.0)
+    assert (kpi["shopsChanged"], kpi["shopsChangedPrev"]) == (1, 0)
+    assert stats["stock"] == {"glass": 100, "redstone": 10}
+    week_rev = stats["revenue"]["week"]
+    assert week_rev["total"] == 32.0 and week_rev["sellers"] == 2  # 12 + 20 (40 left sold out)
+    assert week_rev["top10Share"] == 100.0 and week_rev["gini"] == 0.5
+    # no sales in the previous week: the median of sellers with sales is unknown, not 0
+    assert stats["revenue"]["prev"] == {"total": 0.0, "median": None, "gini": None}
+    tiers = stats["revenue"]["tiers"]
+    assert [t["sellers"] for t in tiers] == [0, 0, 1, 1]
+    days = stats["revenue"]["days"]
+    assert len(days) == 30 and days[-1]["t"] == now // 86400 * 86400
+    assert sum(d["total"] for d in days) == 32.0
+    # same points as /v1/history?range=month: every UTC midnight of the last 30 days, then now
+    assert len(stats["days"]) == (30 if now % 86400 == 0 else 31) and stats["days"][-1]["t"] == now
+    assert all(p["t"] % 86400 == 0 for p in stats["days"][:-1])
+    assert stats["days"][-1]["medians"] == {"glass": 0.25, "redstone": 0.5}
+    assert len(stats["activity"]) == 7 and all(len(h) == 24 for h in stats["activity"])
+
+
+def test_key_analysis() -> None:
+    now = int(time.time())
+    day = 86400
+    rows = []
+    for i, price in enumerate([1.0, 1.0, 2.0, 1.0, 1.0]):  # daily medians over 5 days
+        rows.append(row(now - (4 - i) * day - 60, x=0, price=price, count=100 - 10 * i))
+    rows.append(row(now - 30, x=1, price=0.5, count=50, sign=["", "", "", "Kiozort"]))
+    rows.sort(key=lambda r: r.ts)
+    a = key_analysis(rows, key="redstone", now=now)
+    assert a["days"] >= 4 and a["volatility"] is not None
+    assert a["stock"] == 110 and a["sellers"] == 2
+    assert a["spread"] == pytest.approx(33.3, abs=0.1)  # median 0.75, min 0.5
+    assert a["top3"] == 100.0
+    assert a["soldPerDay"] is not None and a["supplyDays"] is not None
+    empty = key_analysis([], key="nothing", now=now)
+    assert empty == {"key": "nothing", "vsAvg": None, "spread": None, "volatility": None, "stock": 0,
+                     "soldPerDay": None, "supplyDays": None, "sellers": 0, "top3": None, "days": 0}
+
+
+# --- API -----------------------------------------------------------------------------
+
+
+STATS_KEYS = {"generatedAt", "days", "kpi", "stock", "revenue", "activity", "activityWeeks"}
+
+
+def test_stats_endpoint(client: TestClient) -> None:
+    other = "e" * 32
+    client.post("/v1/reports", headers=token(), json=body(report(x=1)))
+    client.post("/v1/reports", headers=token(), json=body(empty_report(1)))
+    client.post("/v1/reports", headers=token(uuid=other), json=body(report(x=2, item="glass")))
+    prices_before = client.get("/v1/prices").json()["items"]
+
+    r = client.get("/v1/stats")
+    assert r.status_code == 200
+    stats = r.json()
+    assert set(stats) == STATS_KEYS
+    assert stats["kpi"]["listings"] == 1 and stats["stock"] == {"glass": 1280}
+    assert stats["revenue"]["week"]["total"] == 10.0  # 1280 redstone at 2 stacks per diamond sold out
+    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev"}
+    assert client.get("/v1/stats").json() == stats  # cached
+
+    # a ban drops the caches and the banned account's reports
+    client.post("/v1/admin/bans", headers={"X-Admin-Token": ADMIN}, json={"uuid": other})
+    stats = client.get("/v1/stats").json()
+    assert stats["stock"] == {} and stats["kpi"]["listings"] == 0
+    # existing endpoints are unaffected
+    assert client.get("/v1/prices").json()["items"] == {k: v for k, v in prices_before.items() if k != "glass"}
+
+
+def test_analysis_endpoint(client: TestClient) -> None:
+    client.post("/v1/reports", headers=token(), json=body(report(x=1), report(x=2, sign=SIGN[:3] + ["Kiozort"])))
+    a = client.get("/v1/analysis", params={"key": "redstone"}).json()
+    assert set(a) == {"key", "vsAvg", "spread", "volatility", "stock", "soldPerDay", "supplyDays",
+                      "sellers", "top3", "days"}
+    assert a["key"] == "redstone" and a["stock"] == 2560 and a["sellers"] == 2 and a["days"] == 1
+    assert a["spread"] == 0.0 and a["soldPerDay"] is None
+    assert client.get("/v1/analysis", params={"key": "redstone"}).json() == a
+
+    unknown = client.get("/v1/analysis", params={"key": "enchanted_book@mending=1"})
+    assert unknown.status_code == 200 and unknown.json()["stock"] == 0 and unknown.json()["days"] == 0
+    assert client.get("/v1/analysis", params={"key": "BAD KEY"}).status_code == 400
+    assert client.get("/v1/analysis").status_code == 400
+    # the existing per-key endpoints still answer the same way
+    assert len(client.get("/v1/listings", params={"key": "redstone"}).json()["listings"]) == 2
+    assert client.get("/v1/history", params={"key": "redstone"}).json()["points"]

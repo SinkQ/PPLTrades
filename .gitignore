@@ -4,7 +4,17 @@
 /run/
 /logs/
 /out/
-/server/
+# Backend: only the API logic and its tests are published. Deployment (Docker, Caddy, Cloudflare),
+# the website, tools, secrets, databases and snapshots stay local.
+/server/*
+!/server/app/
+!/server/tests/
+!/server/requirements.txt
+!/server/requirements-dev.txt
+!/server/pytest.ini
+/server/tests/test_telegram_comment_reports.py
+__pycache__/
+*.pyc
 *.iml
 .env
 .env.*
