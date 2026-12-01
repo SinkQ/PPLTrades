@@ -392,10 +392,17 @@ public final class PriceApi {
         PpltradesConfig config = PpltradesConfig.get();
         boolean includeMapPreviews = config.collectPrices && config.uploadMapPreviews;
         List<JsonObject> reports = new ArrayList<>(batch.size());
+        long now = System.currentTimeMillis();
         for (JsonObject report : batch) {
             JsonObject copy = report.deepCopy();
             if (!includeMapPreviews) {
                 copy.remove("mapPreview");
+            }
+            // Время наблюдения уходит как «сколько секунд назад»: часы клиента и сервера не сравниваются.
+            JsonElement observed = copy.remove("observedAtMs");
+            if (observed != null && observed.isJsonPrimitive() && observed.getAsJsonPrimitive().isNumber()) {
+                long age = (now - observed.getAsLong()) / 1000L;
+                copy.addProperty("age", Math.clamp(age, 0L, 60L * 86400L));
             }
             reports.add(copy);
         }
@@ -415,6 +422,14 @@ public final class PriceApi {
                 }
             }
             if (largestPreviewReport == null) {
+                // Превью бочки для продавца необязательно: убираем раскладки, но не сами наблюдения.
+                boolean removed = false;
+                for (JsonObject report : reports) {
+                    removed |= report.remove("slots") != null;
+                }
+                if (removed) {
+                    body = reportsBody(version, serverAddress, reports);
+                }
                 break;
             }
             largestPreviewReport.remove("mapPreview");
@@ -704,6 +719,11 @@ public final class PriceApi {
      * Включён ли локальный предпросмотр комментариев (JVM-флаг {@code -Dppltrades.commentsPreview=true}).
      * Тогда чтение и отправка комментариев идут только на {@code http://127.0.0.1:8788}, без отката на основной сервер.
      */
+    /** Все запросы идут на локальный бэкенд разработки ({@code -Dppltrades.localBackend=true}). */
+    public static boolean localBackend() {
+        return ApiTransport.localBackend();
+    }
+
     public static boolean commentsPreview() {
         return COMMENTS_PREVIEW;
     }
@@ -836,6 +856,43 @@ public final class PriceApi {
             }
             int doneStatus = status;
             Minecraft.getInstance().execute(() -> onDone.accept(doneStatus));
+        });
+    }
+
+    /**
+     * Запрос панели продавца ({@code /v1/shop...}) от имени подтверждённого аккаунта: GET, если {@code body}
+     * равен null, иначе POST с JSON. Одна попытка на адрес, выдавший токен. Колбэк в игровом потоке:
+     * {@code (status, json)}, где status 0 — ошибка сети, 401 — аккаунт не подтверждён.
+     */
+    public static void shopRequest(String path, JsonObject body, BiConsumer<Integer, JsonObject> onDone) {
+        java.util.Objects.requireNonNull(onDone, "onDone");
+        String json = body == null ? null : GSON.toJson(body);
+        EXECUTOR.execute(() -> {
+            int status = 0;
+            JsonObject result = null;
+            try {
+                if (!ensureToken()) {
+                    status = 401;
+                } else {
+                    Session s = session;
+                    java.util.function.Function<String, HttpRequest> req = json != null
+                            ? jsonPost(path, json, s.token())
+                            : base -> request(base, path).header("Authorization", "Bearer " + s.token()).GET().build();
+                    HttpResponse<String> response = ApiTransport.sendOnce(s.base(), req).http();
+                    status = response.statusCode();
+                    result = parseObject(response.body());
+                    if (status == 401) {
+                        forgetToken();
+                    }
+                }
+            } catch (Exception e) {
+                status = 0;
+                result = null;
+                Ppltrades.LOGGER.warn("Не удалось загрузить данные бочек: {}", e.toString());
+            }
+            int doneStatus = status;
+            JsonObject done = result;
+            Minecraft.getInstance().execute(() -> onDone.accept(doneStatus, done));
         });
     }
 

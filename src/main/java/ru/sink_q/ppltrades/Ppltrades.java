@@ -42,6 +42,7 @@ public class Ppltrades implements ClientModInitializer {
         settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.open_settings",
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_F7, KEY_CATEGORY));
         SiteLoginCommand.register();
+        ru.sink_q.ppltrades.shop.ShopScreen.register();
         BarrelHighlight.register();
         ru.sink_q.ppltrades.sign.SignHints.register();
         if (LitematicaMixinPlugin.supported()) {
@@ -72,12 +73,14 @@ public class Ppltrades implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             ticks = 0;
+            ru.sink_q.ppltrades.shop.ShopNotifier.onJoin();
             refreshVisiblePrices();
             if (isPriceTrackingActive()) {
                 PriceApi.refreshConfig();
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });
@@ -93,9 +96,14 @@ public class Ppltrades implements ClientModInitializer {
                 mc.gui.setScreen(new PpltradesConfigScreen(null));
             }
         }
+        ru.sink_q.ppltrades.shop.ShopScreen.tick(mc);
+        if (PriceApi.localBackend() && !PepeLand.isConnected()) {
+            ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc); // проверка уведомлений в одиночной игре
+        }
         if (!isPriceTrackingActive()) {
             return;
         }
+        ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc);
         ticks++;
         if (ticks % PRICES_REFRESH_TICKS == 0 || PriceApi.retryDue()) {
             refreshVisiblePrices();

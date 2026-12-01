@@ -1,0 +1,257 @@
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.shop import sign_mentions
+from tests.test_api import MOJANG_URL, SECRET, mojang_handler, token
+
+SELLER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+BUYER = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+OTHER = "cccccccccccccccccccccccccccccccc"
+SIGN = ["Незерит", "1 шт - 9 алм", "", "Seller_1"]
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[TestClient]:
+    settings = Settings(secret=SECRET, db_path=str(tmp_path / "t.db"), mojang_has_joined_url=MOJANG_URL,
+                        prices_cache_seconds=0, duplicate_window_seconds=600)
+    app = create_app(settings, http_transport=httpx.MockTransport(mojang_handler({})))
+    with TestClient(app) as c:
+        yield c
+
+
+def barrel(count: int | None, *, payment: int | None = None, sign: list[str] | None = None,
+           phase: str = "open", x: int = 10, age: int = 0, item: str = "netherite_ingot") -> dict:
+    r: dict = {"dimension": "minecraft:overworld", "x": x, "y": 64, "z": -5,
+               "signs": [sign or SIGN], "phase": phase, "age": age}
+    if count is None:
+        r["empty"] = True
+    else:
+        r.update({"item": item, "count": count, "maxStack": 64, "distinctItems": 1,
+                  "candidates": [{"item": item, "count": count, "maxStack": 64}],
+                  "slots": [{"slot": 0, "item": item, "count": min(count, 64)}]})
+    if payment is not None:
+        r["payment"] = payment
+    return r
+
+
+def send(client: TestClient, uuid: str, name: str, *reports: dict) -> dict:
+    resp = client.post("/v1/reports", headers=token(uuid, name),
+                       json={"modVersion": "1.0.7", "server": "mc.pepeland.net", "reports": list(reports)})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def shop(client: TestClient, uuid: str = SELLER, name: str = "Seller_1") -> dict:
+    resp = client.get("/v1/shop", headers=token(uuid, name))
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def events(client: TestClient, **params) -> list[dict]:
+    resp = client.get("/v1/shop/events", headers=token(SELLER, "Seller_1"), params=params)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["events"]
+
+
+def test_sign_mentions_whole_word_only() -> None:
+    assert sign_mentions([["", "", "", "seller_1"]], "Seller_1")
+    assert sign_mentions([["Продавец: Seller_1!"]], "Seller_1")
+    assert not sign_mentions([["Seller_12"]], "Seller_1")
+    assert not sign_mentions([["xSeller_1"]], "Seller_1")
+
+
+def test_owner_claims_barrel_and_sees_preview(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    data = shop(client)
+    assert len(data["barrels"]) == 1
+    b = data["barrels"][0]
+    assert (b["item"], b["count"], b["payment"], b["price"]) == ("netherite_ingot", 10, 0, 9.0)
+    assert b["slots"] == [{"slot": 0, "item": "netherite_ingot", "count": 10}]
+    assert b["soldOut"] is False
+    # Other players see nothing of it.
+    assert shop(client, BUYER, "Buyer")["barrels"] == []
+
+
+def test_barrel_without_reporter_name_is_not_claimed(client: TestClient) -> None:
+    send(client, BUYER, "Buyer", barrel(10))
+    assert shop(client)["barrels"] == []
+    assert shop(client, BUYER, "Buyer")["barrels"] == []
+
+
+def test_buyer_purchase_creates_sale_with_exact_revenue(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    send(client, BUYER, "Buyer", barrel(10, payment=0), barrel(7, payment=27, phase="close"))
+    [sale] = events(client)
+    assert (sale["kind"], sale["quantity"], sale["revenue"], sale["estimated"]) == ("sale", 3, 27.0, False)
+    assert sale["delivered"] is False
+    data = shop(client)
+    assert data["barrels"][0]["count"] == 7
+    assert data["totals"]["day"] == {"quantity": 3, "revenue": 27.0, "sales": 1, "buyers": 1,
+                                     "anonymousSales": 0}
+    assert data["barrels"][0]["sales"]["week"]["revenue"] == 27.0
+    assert data["unread"] == 1
+
+
+def test_revenue_is_estimated_from_sign_without_payment(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, BUYER, "Buyer", barrel(8))
+    [sale] = events(client)
+    assert (sale["quantity"], sale["revenue"], sale["estimated"]) == (2, 18.0, True)
+
+
+def test_sold_out_raises_alert_and_keeps_product(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(4, payment=0))
+    send(client, BUYER, "Buyer", barrel(4, payment=0), barrel(None, payment=36, phase="close"))
+    kinds = [(e["kind"], e["quantity"], e["revenue"]) for e in events(client, unread=True)]
+    assert kinds == [("sale", 4, 36.0), ("sold_out", 0, None)]
+    b = shop(client)["barrels"][0]
+    assert (b["item"], b["count"], b["soldOut"]) == ("netherite_ingot", 0, True)
+    # Seeing it empty again is not a second alert.
+    send(client, OTHER, "Other", barrel(None, payment=36))
+    assert len(events(client)) == 2
+
+
+def test_owner_actions_are_not_sales(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=50))
+    # The owner takes items back and collects diamonds.
+    send(client, SELLER, "Seller_1", barrel(10, payment=50), barrel(5, payment=0, phase="close"))
+    assert events(client) == []
+    # Restock is not a sale either; a later purchase compares with the restocked state.
+    send(client, SELLER, "Seller_1", barrel(64, payment=0, phase="close"))
+    send(client, BUYER, "Buyer", barrel(60, payment=36))
+    [sale] = events(client)
+    assert (sale["quantity"], sale["revenue"]) == (4, 36.0)
+
+
+def test_unseen_purchase_detected_by_next_observer(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    # Someone without the mod bought; another mod user opens the barrel later.
+    send(client, OTHER, "Other", barrel(6, payment=36))
+    [sale] = events(client)
+    assert sale["since"] is not None and sale["since"] <= sale["ts"]
+    assert sale["quantity"] == 4
+
+
+def test_stale_queued_report_is_ignored(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    send(client, BUYER, "Buyer", barrel(2, age=7200))
+    assert events(client) == []
+    assert shop(client)["barrels"][0]["count"] == 10
+
+
+def test_ack_marks_events_delivered(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    send(client, BUYER, "Buyer", barrel(9, payment=9))
+    send(client, BUYER, "Buyer", barrel(8, payment=18, phase="close"))
+    unread = events(client, unread=True)
+    assert len(unread) == 2
+    resp = client.post("/v1/shop/events/ack", headers=token(SELLER, "Seller_1"), json={"upTo": unread[0]["id"]})
+    assert resp.json() == {"acked": 1}
+    assert [e["id"] for e in events(client, unread=True)] == [unread[1]["id"]]
+    # Someone else cannot acknowledge the seller's events.
+    client.post("/v1/shop/events/ack", headers=token(BUYER, "Buyer"), json={"upTo": 10**9})
+    assert len(events(client, unread=True)) == 1
+
+
+def test_third_party_sign_change_cannot_drop_or_take_the_claim(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, OTHER, "Other", barrel(3, sign=["Незерит", "1 шт - 9 алм", "", "Other"]))
+    assert shop(client)["barrels"][0]["count"] == 10
+    assert events(client) == []
+    assert shop(client, OTHER, "Other")["barrels"] == []
+
+
+def test_other_named_player_cannot_take_over(client: TestClient) -> None:
+    both = ["Незерит 1 шт - 9 алм", "", "Seller_1", "Other"]
+    send(client, SELLER, "Seller_1", barrel(10, sign=both))
+    send(client, OTHER, "Other", barrel(7, sign=both))
+    assert len(shop(client)["barrels"]) == 1
+    assert shop(client, OTHER, "Other")["barrels"] == []
+    assert events(client)[0]["quantity"] == 3
+
+
+def test_remove_stops_tracking(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    body = {"world": "", "dimension": "minecraft:overworld", "x": 10, "y": 64, "z": -5}
+    assert client.post("/v1/shop/barrels/remove", headers=token(BUYER, "Buyer"), json=body).json() == {"removed": False}
+    assert client.post("/v1/shop/barrels/remove", headers=token(SELLER, "Seller_1"), json=body).json() == {"removed": True}
+    assert shop(client)["barrels"] == []
+
+
+def test_close_reports_do_not_add_price_observations(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    result = send(client, BUYER, "Buyer", barrel(5, phase="close"))
+    assert result["accepted"] == 0 and result["duplicates"] == 0
+
+
+def test_shop_requires_token(client: TestClient) -> None:
+    assert client.get("/v1/shop").status_code == 401
+    assert client.get("/v1/shop/events").status_code == 401
+
+
+COMPETITOR_SIGN = ["Незерит", "1 шт - 7 алм", "", "Rival"]
+
+
+def test_cheaper_competitor_creates_undercut_once(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    send(client, OTHER, "Rival", barrel(20, x=30, sign=COMPETITOR_SIGN))
+    [undercut] = events(client)
+    assert undercut["kind"] == "undercut"
+    assert (undercut["price"], undercut["myPrice"]) == (7.0, 9.0)
+    assert undercut["competitor"] == {"x": 30, "y": 64, "z": -5}
+    # Seen again at the same price: no repeated alert.
+    send(client, BUYER, "Buyer", barrel(19, x=30, sign=COMPETITOR_SIGN))
+    assert len(events(client)) == 1
+    # Drops even lower: alert again.
+    send(client, OTHER, "Rival", barrel(19, x=30, sign=["Незерит", "1 шт - 5 алм", "", "Rival"]))
+    assert [e["price"] for e in events(client)] == [5.0, 7.0]
+
+
+def test_more_expensive_competitor_is_not_an_undercut(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, OTHER, "Rival", barrel(20, x=30, sign=["Незерит", "1 шт - 12 алм", "", "Rival"]))
+    assert events(client) == []
+
+
+def test_own_barrels_do_not_compete(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, SELLER, "Seller_1", barrel(10, x=11, sign=["Незерит", "1 шт - 7 алм", "", "Seller_1"]))
+    assert events(client) == []
+    comp = shop(client)["barrels"][0]["competition"]
+    assert comp["offers"] == 0
+
+
+def test_competition_summary_ranks_my_offer(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, OTHER, "Rival", barrel(20, x=30, sign=COMPETITOR_SIGN))
+    send(client, OTHER, "Rival", barrel(20, x=31, sign=["Незерит", "1 шт - 12 алм", "", "Rival"]))
+    comp = shop(client)["barrels"][0]["competition"]
+    assert (comp["offers"], comp["cheaper"], comp["rank"]) == (2, 1, 2)
+    assert comp["cheapest"]["price"] == 7.0 and comp["cheapest"]["x"] == 30
+    assert comp["median"] == 9.5
+    assert comp["undercutSince"] is not None
+    # The owner lowers the price below the rival: no longer undercut.
+    send(client, SELLER, "Seller_1", barrel(10, sign=["Незерит", "1 шт - 6 алм", "", "Seller_1"]))
+    comp = shop(client)["barrels"][0]["competition"]
+    assert (comp["cheaper"], comp["rank"], comp["undercutSince"]) == (0, 1, None)
+
+
+def test_buyers_are_counted_anonymously(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(20, payment=0))
+    send(client, BUYER, "Buyer", barrel(20, payment=0), barrel(18, payment=18, phase="close"))
+    send(client, BUYER, "Buyer", barrel(18, payment=18), barrel(17, payment=27, phase="close"))
+    send(client, OTHER, "Other", barrel(17, payment=27), barrel(15, payment=45, phase="close"))
+    # A purchase noticed later by an observer has no known buyer.
+    send(client, OTHER, "Other", barrel(12, payment=72))
+    data = shop(client)
+    day = data["totals"]["day"]
+    assert (day["sales"], day["quantity"], day["buyers"], day["anonymousSales"]) == (4, 8, 2, 1)
+    assert [h["buyer"] for h in data["history"]] == [1, 1, 2, None]
+    assert all(h["barrel"] == 0 for h in data["history"])
+    assert "Buyer" not in str(data) and BUYER not in str(data)

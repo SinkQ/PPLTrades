@@ -1,0 +1,132 @@
+package ru.sink_q.ppltrades.shop;
+
+import com.google.gson.JsonParser;
+import java.time.DayOfWeek;
+import java.time.ZoneOffset;
+
+public final class ShopStatsTest {
+    public static void main(String[] args) {
+        parsesOverview();
+        summarizesWindowsBuyersAndPeaks();
+        forecastsSellOut();
+        comparesSalesBeforeAndAfterUndercut();
+        tooRecentUndercutIsNotCompared();
+        System.out.println("ShopStatsTest: OK");
+    }
+
+    private static void assertEquals(Object expected, Object actual) {
+        if (!java.util.Objects.equals(expected, actual)) {
+            throw new AssertionError("expected " + expected + ", got " + actual);
+        }
+    }
+
+    private static void assertEquals(double expected, double actual, double delta) {
+        if (Math.abs(expected - actual) > delta) {
+            throw new AssertionError("expected " + expected + ", got " + actual);
+        }
+    }
+
+    private static void assertNull(Object value) {
+        assertEquals(null, value);
+    }
+
+    private static void assertNotNull(Object value) {
+        assertTrue(value != null);
+    }
+
+    private static void assertTrue(boolean value) {
+        if (!value) {
+            throw new AssertionError("expected true");
+        }
+    }
+
+    // 2026-12-01 12:00 UTC, Tuesday
+    private static final long NOW = 1_796_126_400L;
+    private static final long H = 3600, D = 86400;
+
+    private static ShopData.Overview overview(String history, String competition) {
+        String json = """
+                {"generatedAt": %d, "firstSale": %d, "unread": 2,
+                 "totals": {"day": {"quantity": 3, "revenue": 27, "sales": 1, "buyers": 1, "anonymousSales": 0}},
+                 "barrels": [{"world": "abc", "dimension": "minecraft:overworld", "x": 1, "y": 64, "z": 2,
+                   "item": "netherite_ingot", "variant": "", "count": 10, "maxStack": 64, "payment": 5,
+                   "price": 9.0, "signs": [["Незерит", "1 шт - 9 алм", "", "Seller"]],
+                   "slots": [{"slot": 0, "item": "netherite_ingot", "count": 10}],
+                   "soldOut": false, "lastSeen": %d, "since": %d, "competition": %s}],
+                 "history": [%s]}
+                """.formatted(NOW, NOW - 20 * D, NOW, NOW - 20 * D, competition, history);
+        return ShopData.overview(JsonParser.parseString(json).getAsJsonObject());
+    }
+
+    private static String sale(long ts, int quantity, double revenue, Integer buyer) {
+        return """
+                {"ts": %d, "barrel": 0, "quantity": %d, "revenue": %s, "estimated": false, "buyer": %s}"""
+                .formatted(ts, quantity, revenue, buyer);
+    }
+
+    private static void parsesOverview() {
+        ShopData.Overview o = overview(sale(NOW - H, 3, 27, 1), "{\"offers\": 2, \"cheaper\": 1, \"rank\": 2, "
+                + "\"median\": 9.5, \"cheapest\": {\"price\": 7, \"x\": 30, \"y\": 64, \"z\": -5}, \"undercutSince\": null}");
+        ShopData.Barrel b = o.barrels().getFirst();
+        assertEquals((Object) 10, b.count());
+        assertEquals(1, b.slots().size());
+        assertEquals(2, b.competition().rank());
+        assertEquals(7.0, b.competition().cheapest().price());
+        assertNull(b.competition().undercutSince());
+        assertEquals(1, o.totals().day().buyers());
+        assertEquals(1, o.history().size());
+    }
+
+    private static void summarizesWindowsBuyersAndPeaks() {
+        String history = String.join(",",
+                sale(NOW - 2 * H, 2, 18, 1),          // today 10:00
+                sale(NOW - D - 2 * H, 4, 36, 1),      // yesterday 10:00, same buyer
+                sale(NOW - 2 * D + 6 * H, 1, 9, 2),   // 2 days ago 18:00
+                sale(NOW - 10 * D, 5, 45, null));     // previous week, unknown buyer
+        ShopStats.Summary s = ShopStats.summarize(overview(history, "null"), NOW, ZoneOffset.UTC);
+        assertEquals(30, s.days().size());
+        assertEquals(new ShopStats.Bucket(1, 2, 18), s.today());
+        assertEquals(3, s.week().sales());
+        assertEquals(63, s.week().revenue(), 1e-9);
+        assertEquals(45, s.previousWeek().revenue(), 1e-9);
+        assertEquals(40.0, s.weekOverWeek(), 1e-9);
+        assertEquals(2, s.buyers());
+        assertEquals(1, s.returningBuyers());
+        assertEquals(1, s.anonymousSales());
+        assertEquals(10, s.bestHour());
+        assertEquals(3.0 / 7, s.salesPerDay(), 1e-9);
+        assertEquals(3, s.averageQuantity(), 1e-9);
+        assertEquals(3, s.streakDays());
+        assertEquals(0, s.bestBarrel());
+        assertEquals(2 + 4, s.daily()[29].quantity() + s.daily()[28].quantity());
+        assertNotNull(s.bestWeekday());
+        assertTrue(s.bestWeekday() instanceof DayOfWeek);
+    }
+
+    private static void forecastsSellOut() {
+        // 7 items over the last week = 1 per day; 10 left -> 240 hours.
+        ShopData.Overview o = overview(sale(NOW - D, 7, 63, null), "null");
+        assertEquals(1.0, ShopStats.itemsPerDay(o, 0, NOW), 1e-9);
+        assertEquals(240.0, ShopStats.hoursUntilSoldOut(o, 0, NOW), 1e-9);
+    }
+
+    private static void comparesSalesBeforeAndAfterUndercut() {
+        long since = NOW - 2 * D;
+        String history = String.join(",",
+                sale(since - 3 * D, 7, 63, null), sale(since - D, 7, 63, null), // 14 items in 7 days before
+                sale(since + D, 1, 9, null));                                   // 1 item in 2 days after
+        ShopData.Overview o = overview(history, "{\"offers\": 1, \"cheaper\": 1, \"rank\": 2, \"undercutSince\": "
+                + since + "}");
+        ShopStats.UndercutImpact impact = ShopStats.undercutImpact(o, 0, NOW);
+        assertNotNull(impact);
+        assertEquals(2.0, impact.beforePerDay(), 1e-9);
+        assertEquals(0.5, impact.afterPerDay(), 1e-9);
+        assertEquals(-75.0, impact.changePercent(), 1e-9);
+    }
+
+    private static void tooRecentUndercutIsNotCompared() {
+        ShopData.Overview o = overview(sale(NOW - D, 1, 9, null),
+                "{\"offers\": 1, \"cheaper\": 1, \"rank\": 2, \"undercutSince\": " + (NOW - H) + "}");
+        assertNull(ShopStats.undercutImpact(o, 0, NOW));
+    }
+}

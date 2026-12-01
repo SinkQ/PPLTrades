@@ -179,9 +179,14 @@ class Database:
     # --- reports -------------------------------------------------------------
 
     def insert_reports(
-        self, rows: list[dict[str, Any]], duplicate_window: int
+        self, rows: list[dict[str, Any]], duplicate_window: int, *,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[int, int, int]:
-        """Insert rows unless duplicate. Returns (accepted, duplicates, unparsed)."""
+        """Insert rows unless duplicate. Returns (accepted, duplicates, unparsed).
+
+        ``connection`` is an already locked transaction owned by the caller, allowing shop
+        ingestion and public observations to commit together. Otherwise this method owns the tx.
+        """
 
         def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
             accepted = duplicates = unparsed = 0
@@ -231,7 +236,7 @@ class Database:
                     unparsed += 1
             return accepted, duplicates, unparsed
 
-        return self._tx(run)
+        return run(connection) if connection is not None else self._tx(run)
 
     # stats key: "enchanted_book@sharpness=1" for items with a variant, else the item id
     _KEY_SQL = "CASE WHEN variant='' THEN item ELSE item || '@' || variant END"
