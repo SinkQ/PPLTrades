@@ -120,6 +120,8 @@ final class DealPanel extends AbstractWidget {
     private String offerText;
     private String seller;
     private boolean own;
+    /** В бочке есть предметы, но не товар с таблички: это декорация. */
+    private boolean decor;
     private DealMath.Verdict verdict;
     private boolean loading;
     private Double weekMedian;
@@ -267,6 +269,7 @@ final class DealPanel extends AbstractWidget {
         maxStack = sample != null ? sample.getMaxStackSize() : SignNames.maxStack(key);
         Integer slotSize = BarrelMemory.uniformSlot(slots.get(key));
         int stock = counts.getOrDefault(key, 0);
+        decor = stock == 0 && !counts.isEmpty();
 
         weekMedian = null;
         trend = null;
@@ -444,48 +447,58 @@ final class DealPanel extends AbstractWidget {
         }
         rows.add(new Row(HEADER_H, 0, p -> drawHeader(p, inner)));
         if (collapsed) {
-            if (verdict != null && verdict.hasMarket()) {
-                rows.add(new Row(LINE, 0, p -> text(p, clip(summaryLine(), inner), C_MUTED)));
+            if (rated()) {
+                addText(rows, summaryLine(), C_MUTED, 0, inner, 0, 1);
+            } else if (soldOut()) {
+                addText(rows, soldOutSummary(), C_WARN, 0, inner, 0, 1);
             }
             return rows;
         }
         switch (status) {
-            case NO_ITEM -> rows.add(new Row(LINE, 0, p -> text(p, clip(tr("empty"), inner), C_MUTED)));
-            case NO_PRICE -> rows.add(new Row(LINE * 2, 0, p -> wrap(p, tr(offer == null ? "no_price" : "bad_pack"),
-                    inner, C_WARN, 2)));
-            default -> readyRows(rows, inner);
+            case NO_ITEM -> addText(rows, tr("empty"), C_MUTED, 0, inner);
+            case NO_PRICE -> addText(rows, tr(offer == null ? "no_price" : "bad_pack"), C_WARN, 0, inner);
+            default -> {
+                if (soldOut()) {
+                    soldOutRows(rows, inner);
+                } else {
+                    readyRows(rows, inner);
+                }
+            }
         }
         if (flash != null && System.currentTimeMillis() < flashUntil) {
-            Component f = flash;
-            rows.add(new Row(LINE + 2, 0, p -> text(new int[]{p[0], p[1] + 2}, clip(f, inner), C_GOOD)));
+            addText(rows, flash, C_GOOD, 0, inner, 2, 2);
         }
         return rows;
+    }
+
+    /** Есть что купить и есть с чем сравнить: можно ставить оценку. */
+    private boolean rated() {
+        return status == Status.READY && verdict != null && verdict.hasMarket() && !soldOut();
+    }
+
+    /** Товара с таблички в бочке меньше одной партии: купить здесь нечего, оценки нет. */
+    private boolean soldOut() {
+        return status == Status.READY && verdict != null && verdict.here().stock() < verdict.here().pack();
     }
 
     private void readyRows(List<Row> rows, int inner) {
         DealMath.Verdict v = verdict;
         if (own) {
-            rows.add(new Row(LINE, 0, p -> text(p, clip(tr("own"), inner), C_INFO)));
-        }
-        if (v.here().stock() < v.here().pack()) {
-            // на табличке одно, а в бочке этого нет: декорация или раскупили
-            Component out = v.here().stock() == 0 ? tr("out_of_stock") : tr("short_stock", v.here().stock());
-            rows.add(new Row(LINE * 2, 0, p -> wrap(p, out, inner, C_WARN, 2)));
+            addText(rows, tr("own"), C_INFO, 0, inner);
         }
         if (!v.hasMarket()) {
-            Component msg = tr(loading ? "loading" : "no_market");
-            rows.add(new Row(LINE, 0, p -> text(p, clip(msg, inner), C_MUTED)));
+            addText(rows, tr(loading ? "loading" : "no_market"), C_MUTED, 0, inner);
             rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
             return;
         }
         // вердикт
-        rows.add(new Row(LINE + 1, 0, p -> text(p, clip(verdictLine(v), inner), C_TEXT)));
+        addText(rows, verdictLine(v), C_TEXT, 0, inner, 1, 2);
         if (!v.competitors().isEmpty()) {
-            rows.add(new Row(LINE + 1, 1, p -> text(p, clip(rankLine(v), inner), C_MUTED)));
+            addText(rows, rankLine(v), C_MUTED, 1, inner);
             rows.add(new Row(HIST_H + 18, 3, p -> drawHistogram(p, inner, v)));
             Component spread = spreadLine(v);
             if (spread != null) {
-                rows.add(new Row(LINE, 6, p -> text(p, clip(spread, inner), C_MUTED)));
+                addText(rows, spread, C_MUTED, 6, inner);
             }
         }
         if (history.size() >= 2) {
@@ -493,32 +506,63 @@ final class DealPanel extends AbstractWidget {
         }
         // где дешевле
         if (!v.alternatives().isEmpty()) {
-            rows.add(new Row(LINE + 3, 2, p -> text(new int[]{p[0], p[1] + 3},
-                    clip(tr("cheaper_header", v.cheaper()), inner), C_WARN)));
-            for (int i = 0; i < v.alternatives().size(); i++) {
-                int index = i;
-                rows.add(new Row(LINE + 1, 2 + i, p -> drawAlternative(p, inner, index, v.alternatives().get(index))));
-            }
+            addText(rows, tr("cheaper_header", v.cheaper()), C_WARN, 2, inner, 3, 2);
+            alternativeRows(rows, inner, v.alternatives());
             if (v.overpayPerPack() >= 0.5) {
-                rows.add(new Row(LINE, 2, p -> text(p, clip(tr("overpay", money(v.overpayPerPack()),
-                        PriceAdvisor.quantityText(v.here().pack(), maxStack)), inner), C_BAD)));
+                addText(rows, tr("overpay", money(v.overpayPerPack()),
+                        PriceAdvisor.quantityText(v.here().pack(), maxStack)), C_BAD, 2, inner);
             }
         } else if (v.competitors().size() >= 1) {
-            rows.add(new Row(LINE + 3, 1, p -> text(new int[]{p[0], p[1] + 3}, clip(cheapestLine(v), inner), C_GOOD)));
+            addText(rows, cheapestLine(v), C_GOOD, 1, inner, 3, 2);
         }
         // выкуп бочки и кошелёк
         DealMath.Fill fill = v.fill();
         if (fill != null && !own) {
-            rows.add(new Row(LINE, 4, p -> text(p, clip(fillLine(fill), inner), C_MUTED)));
+            addText(rows, fillLine(fill), C_MUTED, 4, inner);
         }
         if (!own) {
-            rows.add(new Row(LINE, 7, p -> text(p, clip(walletLine(v), inner), C_MUTED)));
+            addText(rows, walletLine(v), C_MUTED, 7, inner);
         }
         Component trendLine = trendAdvice();
         if (trendLine != null) {
-            rows.add(new Row(LINE, 8, p -> text(p, clip(trendLine, inner), C_MUTED)));
+            addText(rows, trendLine, C_MUTED, 8, inner);
         }
         rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
+    }
+
+    /**
+     * Пустая бочка (или товара меньше партии): оценки нет — купить тут нечего. Вместо неё — где этот товар
+     * сейчас есть и почём, и общая картина рынка.
+     */
+    private void soldOutRows(List<Row> rows, int inner) {
+        DealMath.Verdict v = verdict;
+        int stock = v.here().stock();
+        addText(rows, stock > 0 ? tr("short_stock", stock) : decor ? tr("sold_out_decor") : tr("sold_out"), C_WARN, 0, inner, 1, 3);
+        if (!v.hasMarket() || v.competitors().isEmpty()) {
+            addText(rows, tr(loading ? "loading" : "no_market"), C_MUTED, 0, inner);
+            rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
+            return;
+        }
+        addText(rows, marketLine(v), C_MUTED, 1, inner);
+        rows.add(new Row(HIST_H + 18, 3, p -> drawHistogram(p, inner, v)));
+        if (history.size() >= 2) {
+            rows.add(new Row(SPARK_H + 3, 5, p -> drawSparkline(p, inner, v)));
+        }
+        List<DealMath.Lot> where = v.competitors().subList(0, Math.min(DealMath.MAX_ALTERNATIVES, v.competitors().size()));
+        addText(rows, tr("where_to_buy", v.competitors().size()), C_INFO, 2, inner, 3, 2);
+        alternativeRows(rows, inner, where);
+        Component trendLine = trendAdvice();
+        if (trendLine != null) {
+            addText(rows, trendLine, C_MUTED, 8, inner);
+        }
+        rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
+    }
+
+    private void alternativeRows(List<Row> rows, int inner, List<DealMath.Lot> lots) {
+        for (int i = 0; i < lots.size(); i++) {
+            int index = i;
+            rows.add(new Row(LINE + 1, 2 + i, p -> drawAlternative(p, inner, index, lots.get(index))));
+        }
     }
 
     private void compactRows(List<Row> rows, int inner) {
@@ -526,19 +570,59 @@ final class DealPanel extends AbstractWidget {
             return;
         }
         DealMath.Verdict v = verdict;
+        if (soldOut()) {
+            addText(rows, soldOutSummary(), C_WARN, 0, inner, 0, 1);
+            return;
+        }
         if (!v.hasMarket()) {
             if (loading) {
-                rows.add(new Row(LINE, 0, p -> text(p, clip(tr("loading"), inner), C_MUTED)));
+                addText(rows, tr("loading"), C_MUTED, 0, inner, 0, 1);
             }
             return;
         }
-        rows.add(new Row(LINE, 0, p -> text(p, clip(Component.literal("[" + v.grade() + "] ").withColor(gradeColor(v.grade()))
-                .append(summaryLine()), inner), C_TEXT)));
+        addText(rows, Component.literal("[" + v.grade() + "] ").withColor(gradeColor(v.grade())).append(summaryLine()),
+                C_TEXT, 0, inner, 0, 1);
         DealMath.Lot best = v.best();
         if (best != null) {
-            rows.add(new Row(LINE, 1, p -> text(p, clip(tr("compact_best", sellerName(best), price(best.unit()),
-                    percent(best.unit() / v.here().unit() - 1)), inner), C_WARN)));
+            addText(rows, tr("compact_best", sellerName(best), price(best.unit()),
+                    percent(best.unit() / v.here().unit() - 1)), C_WARN, 1, inner, 0, 1);
         }
+    }
+
+    /**
+     * Строка текста, которая переносится по словам, если не помещается (до {@code maxLines} строк;
+     * дальше — многоточие).
+     */
+    private void addText(List<Row> rows, Component c, int color, int priority, int inner) {
+        addText(rows, c, color, priority, inner, 0, 3);
+    }
+
+    private void addText(List<Row> rows, Component c, int color, int priority, int inner, int topPad, int maxLines) {
+        List<net.minecraft.util.FormattedCharSequence> lines = font.split(c, inner);
+        if (lines.size() > maxLines) {
+            List<net.minecraft.util.FormattedCharSequence> cut = new ArrayList<>(lines.subList(0, maxLines - 1));
+            // последняя строка — всё оставшееся с многоточием
+            String rest = c.getString();
+            int used = 0;
+            for (var l : cut) {
+                StringBuilder sb = new StringBuilder();
+                l.accept((i, style, cp) -> {
+                    sb.appendCodePoint(cp);
+                    return true;
+                });
+                used += sb.length();
+            }
+            rest = rest.substring(Math.min(rest.length(), used)).stripLeading();
+            cut.add(clip(Component.literal(rest).withStyle(c.getStyle()), inner).getVisualOrderText());
+            lines = cut;
+        }
+        List<net.minecraft.util.FormattedCharSequence> finalLines = lines;
+        int n = Math.max(1, lines.size());
+        rows.add(new Row(topPad + n * LINE, priority, p -> {
+            for (int i = 0; i < finalLines.size(); i++) {
+                g.text(font, finalLines.get(i), p[0], p[1] + topPad + i * LINE, color, false);
+            }
+        }));
     }
 
     // --- строки ---
@@ -566,6 +650,21 @@ final class DealPanel extends AbstractWidget {
                     .withColor(deltaColor(v.vsMedian())));
         }
         return c;
+    }
+
+    private Component soldOutSummary() {
+        DealMath.Verdict v = verdict;
+        MutableComponent c = tr("sold_out_short");
+        if (v.hasMarket() && !v.competitors().isEmpty()) {
+            DealMath.Lot first = v.competitors().getFirst();
+            c.append(Component.literal(" · ")).append(tr("compact_best", sellerName(first), price(first.unit()),
+                    signedPercent(first.unit() / v.here().unit() - 1)));
+        }
+        return c;
+    }
+
+    private Component marketLine(DealMath.Verdict v) {
+        return tr("market_line", v.competitors().size(), price(v.competitors().getFirst().unit()), price(v.median()));
     }
 
     private Component rankLine(DealMath.Verdict v) {
@@ -639,7 +738,7 @@ final class DealPanel extends AbstractWidget {
         int y = p[1];
         headerRect = new Rect(x - PAD, y - PAD, inner + PAD * 2, HEADER_H + PAD);
         int badge = 22;
-        DealMath.Grade grade = verdict != null && verdict.hasMarket() ? verdict.grade() : null;
+        DealMath.Grade grade = rated() ? verdict.grade() : null;
         int right = x + inner;
         if (grade != null) {
             int bx = right - badge;
@@ -720,7 +819,9 @@ final class DealPanel extends AbstractWidget {
         // эта бочка
         int hx = x0 + (int) Math.round(hereT * (inner - 1));
         g.fill(hx, y0 - 1, hx + 1, y0 + h + 1, 0xFFFFFFFF);
-        g.text(font, Component.literal("▼"), hx - font.width("▼") / 2 + 1, y0 - 8, C_TEXT, false);
+        int tw = font.width("▼");
+        int tx = Math.max(x0, Math.min(x0 + inner - tw, hx - tw / 2 + 1));
+        g.text(font, Component.literal("▼"), tx, y0 - 8, C_TEXT, false);
         // подписи шкалы
         int ly = y0 + h + 2;
         g.text(font, Component.literal(price(lo)), x0, ly, C_DIM, false);
@@ -813,8 +914,8 @@ final class DealPanel extends AbstractWidget {
             tip.add(tr("tip.stock", lot.count()));
             tip.add(tr("tip.pos", lot.x(), lot.y(), lot.z()));
             tip.add(tr("tip.seen", age(lot.ageSeconds())));
-            if (verdict.here().pack() > 0) {
-                double save = (verdict.here().unit() - lot.unit()) * verdict.here().pack();
+            double save = (verdict.here().unit() - lot.unit()) * verdict.here().pack();
+            if (save >= 0.5 && !soldOut()) {
                 tip.add(tr("tip.save", money(save), PriceAdvisor.quantityText(verdict.here().pack(), maxStack)).withColor(C_GOOD));
             }
             tip.add(tr("tip.click").withColor(C_DIM));
@@ -883,8 +984,8 @@ final class DealPanel extends AbstractWidget {
         g.pose().translate(pl.x(), pl.y());
         g.pose().scale(s, s);
         g.fill(0, 0, r.w(), r.h(), C_BG);
-        int border = verdict != null && verdict.hasMarket() && !compact ? (gradeColor(verdict.grade()) & 0x00FFFFFF) | 0x90000000
-                : C_BORDER;
+        int border = rated() && !compact ? (gradeColor(verdict.grade()) & 0x00FFFFFF) | 0x90000000
+                : soldOut() ? 0xFF6A5A30 : C_BORDER;
         if (pressed && moved) {
             border = 0xFFFFFFFF;
         }
@@ -1092,7 +1193,7 @@ final class DealPanel extends AbstractWidget {
         double target = Math.toDegrees(Math.atan2(-dx, dz));
         double rel = net.minecraft.util.Mth.wrapDegrees(target - player.getYRot());
         int sector = Math.floorMod((int) Math.round(rel / 45), 8);
-        return new String[]{"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"}[sector];
+        return new String[]{"↑", "↑→", "→", "↓→", "↓", "↓←", "←", "↑←"}[sector];
     }
 
     private String distance(DealMath.Lot lot) {
