@@ -91,7 +91,7 @@ final class BarrelMemory {
     }
 
     /** Как в BarrelCollector: самое частое количество в ячейке, если им заполнено 2/3 ячеек и оно наибольшее. */
-    private static Integer uniformSlot(List<Integer> counts) {
+    static Integer uniformSlot(List<Integer> counts) {
         if (counts == null || counts.size() < 2) {
             return null;
         }

@@ -1,6 +1,11 @@
 package ru.sink_q.ppltrades.compat.rei;
 
 import me.shedaniel.math.Point;
+import me.shedaniel.math.Rectangle;
+import me.shedaniel.rei.api.client.registry.screen.ExclusionZones;
+import net.minecraft.client.gui.screens.inventory.ContainerScreen;
+import ru.sink_q.ppltrades.sign.SignHints;
+import java.util.List;
 import me.shedaniel.rei.api.client.REIRuntime;
 import me.shedaniel.rei.api.client.gui.widgets.TextField;
 import me.shedaniel.rei.api.client.overlay.OverlayListWidget;
@@ -18,6 +23,15 @@ import net.minecraft.world.item.ItemStack;
  * обращается к этому классу, только если REI установлен, поэтому без REI мод работает как обычно.
  */
 public class PpltradesReiPlugin implements REIClientPlugin {
+    /** Список REI обходит панель оценки сделки у торговой бочки. */
+    @Override
+    public void registerExclusionZones(ExclusionZones zones) {
+        zones.register(ContainerScreen.class, (ContainerScreen screen) -> {
+            int[] r = SignHints.dealPanelArea(screen);
+            return r == null ? List.<Rectangle>of() : List.of(new Rectangle(r[0], r[1], r[2], r[3]));
+        });
+    }
+
     /** Предмет под курсором в списке REI, избранном или окне рецептов; null, если нет. */
     public static ItemStack getStackUnderMouse(Screen screen) {
         REIRuntime rt = REIRuntime.getInstance();

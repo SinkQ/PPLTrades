@@ -196,6 +196,12 @@ tasks.register('testSignHintLogic', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.sign.SignHintLogicTest'
 }
 
+tasks.register('testDealMath', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.sign.DealMathTest'
+}
+
 tasks.register('testItemVariantsBundle', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -228,7 +234,7 @@ tasks.named('test') {
     dependsOn 'testSignSearchMasks', 'testConfigScreenValues', 'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
             'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',
-            'testSignHintLogic', 'testShopStats', 'testShopNotifier'
+            'testSignHintLogic', 'testShopStats', 'testShopNotifier', 'testDealMath'
 }
 
 jar {
