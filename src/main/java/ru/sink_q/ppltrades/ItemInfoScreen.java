@@ -3,50 +3,67 @@ package ru.sink_q.ppltrades;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.ConfirmLinkScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.item.ItemStack;
+import ru.sink_q.ppltrades.ItemInfoLayout.LotTable;
+import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
+import ru.sink_q.ppltrades.ItemInfoLayout.Scroll;
+import ru.sink_q.ppltrades.ItemInfoLayout.Section;
+import ru.sink_q.ppltrades.ItemInfoPrices.Data;
+import ru.sink_q.ppltrades.ItemInfoPrices.Table;
+import ru.sink_q.ppltrades.ItemInfoPrices.Toolbar;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
+import ru.sink_q.ppltrades.sign.PriceAdvisor;
+import ru.sink_q.ppltrades.sign.PriceSlider;
 
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
-/**
- * Окно предмета, как страница на сайте: цены за час/день/неделю со сравнением, график истории,
- * текущие лоты (бочки) с координатами. Открывается клавишей (по умолчанию I) над предметом.
- */
+import static ru.sink_q.ppltrades.ItemInfoLayout.*;
+import static ru.sink_q.ppltrades.TradeScreenTheme.*;
+
 public final class ItemInfoScreen extends Screen {
-    private static final int WIDTH = 380;
-    private static final int ROW = 11;
-    private static final int C_TEXT = 0xFFE6E6E6;
-    private static final int C_MUTED = 0xFF8A8A8A;
-    private static final int C_ACCENT = 0xFF2DD4BF;
-    private static final int C_PANEL = 0xC0101012;
-    private static final int C_BORDER = 0xFF2A2A2E;
-    // The API's largest history window (month) contains at most 31 daily samples.
+    private static final int CHART_HEIGHT = 72;
     private static final int MAX_HISTORY_POINTS = 32;
     private static final int MAX_LISTINGS = 500;
     private static final int MAX_CHART_LINE_STEPS = 4096;
-    // The server parser accepts amounts up to 100,000 and at most nine diamond blocks.
     private static final double MAX_PRICE = 900_000.0;
     private static final int INVALID_COORDINATE = Integer.MIN_VALUE;
+    private static final Pattern NICK = Pattern.compile("[A-Za-z0-9_]{3,16}");
+    private static final Pattern SIGN_CONTROL = Pattern.compile("[§\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
 
-    private enum Range {
+    private static final Component PRICES = text("prices");
+    private static final Component HISTORY = text("history");
+    private static final List<Component> TAB_LABELS = List.of(PRICES, Component.translatable("ppltrades.comments.lots"),
+            Component.translatable("ppltrades.comments.tab"), text("sell.tab"));
+    private static final List<Component> LOT_LABELS = List.of(text("col.price"), text("col.count"), text("col.coords"),
+            text("col.seller"), text("col.sign"), text("col.age"));
+
+    enum Range {
         DAY("day", 86_400), WEEK("week", 604_800), MONTH("month", 2_592_000);
 
         final String api;
@@ -56,201 +73,269 @@ public final class ItemInfoScreen extends Screen {
             this.api = api;
             this.spanSeconds = spanSeconds;
         }
+
+        Component label() {
+            return text("range." + api);
+        }
     }
 
-    /** Нижняя граница панели (под ней ряд кнопок). */
-    private int panelBottom() {
-        return height - 32;
+    static final class ViewState {
+        private Section section;
+        private Section work = Section.LOTS;
+        Range range = Range.WEEK;
+        boolean perStack;
+        PriceCurrency currency;
+
+        ViewState(boolean perStack, PriceCurrency currency) {
+            this.perStack = perStack;
+            this.currency = currency;
+        }
+
+        void open(ItemInfoLayout layout) {
+            if (section == null) {
+                select(layout.compact() ? Section.PRICES : Section.LOTS);
+            }
+        }
+
+        Section active(ItemInfoLayout layout) {
+            return layout.compact() ? section : work;
+        }
+
+        void select(Section section) {
+            this.section = section;
+            if (section != Section.PRICES) {
+                work = section;
+            }
+        }
     }
 
     private record Point(long t, double median, double min, double avg) {
     }
 
-    private record Listing(net.minecraft.core.BlockPos pos, double price, int count, int maxStack, String sign,
-                           String seller, long lastSeen, int packSize) {
+    private record History(List<Point> points, boolean failed) {
+    }
+
+    private record Listing(BlockPos pos, String world, String dimension, double price, int count,
+                           String sign, String seller, long lastSeen, int packSize) {
         String coords() {
             return pos.getX() + " " + pos.getY() + " " + pos.getZ();
         }
     }
 
-    /** Ник Minecraft на табличке — обычно отдельная строка (продавец). */
-    private static final java.util.regex.Pattern NICK = java.util.regex.Pattern.compile("[A-Za-z0-9_]{3,16}");
+    private record PricePane(Scroll scroll, Toolbar controls, Table table, int tableY,
+                             Toolbar ranges, int chartY, Data data, List<Point> points) {
+    }
+
+    private record SellText(int x, int y, int color, List<FormattedCharSequence> lines) {
+    }
+
+    private record SellPane(Scroll scroll, List<SellText> lines, int sliderY, int[] track, PriceAdvisor.Quote quote) {
+    }
 
     private final Screen parent;
     private final ItemStack stack;
     private final String key;
     private final ItemCommentsPane comments;
-    private final Button[] ranges = new Button[Range.values().length];
-    private Button lotsTab, commentsTab, sellTab, copyButton;
-    private boolean commentsOpen;
-    /** Вкладка «Продать»: рекомендуемая цена с ползунком, как на табличке бочки. */
-    private boolean sellOpen;
-    private double sellSlider = ru.sink_q.ppltrades.sign.PriceAdvisor.OPTIMAL_AT;
-    private int[] sellTrack;
+    private final ViewState view;
+    private final Map<Range, History> histories = new EnumMap<>(Range.class);
+    private final Map<Range, TradeScreenButton> rangeButtons = new EnumMap<>(Range.class);
+    private final Map<Section, TradeScreenButton> tabButtons = new EnumMap<>(Section.class);
+    private List<Listing> listings;
+    private boolean listingsRequested, listingsFailed;
+    private int lotOffset, priceOffset, sellOffset;
+    private double sellSlider = PriceAdvisor.OPTIMAL_AT;
     private boolean sellDragging;
-    private ru.sink_q.ppltrades.sign.PriceAdvisor.Quote sellQuote;
-    private boolean chartVisible = true;
-    private Range range = Range.WEEK;
-    private boolean perStack;
-    private PriceCurrency currency;
-    private List<Point> history;     // null = загрузка
-    private boolean historyFailed;
-    private List<Listing> listings;  // null = загрузка
-    private boolean listingsFailed;
-    private int listScroll;
-    private int left;
-    private int chartTop;
-    private int listTop;
-    private int listRows;
+    private ItemInfoLayout layout;
+    private Component metadata;
+    private int[] lotWidths;
+    private int unitWidth, currencyWidth;
+    private int[] rangeWidths;
+    private TradeScreenButton unitButton, currencyButton, siteButton, copyButton, retryLotsButton;
+    private Runnable pending;
+    private PricePane prices;
+    private LotTable lots;
+    private List<Listing> visibleListings = List.of();
+    private SellPane sell;
+    private List<Component> hoverTip = List.of();
+    private Table priceTable;
+    private Map<PriceStats.Window, PriceStats.Trend> tableStats;
+    private int tableWidth, tableUnit;
+    private PriceCurrency tableCurrency;
+    private PriceAdvisor.Anchors cachedAnchors;
+    private List<Listing> anchorListings;
+    private long anchorMinute = Long.MIN_VALUE;
+    private Map<PriceStats.Window, PriceStats.Trend> anchorStats;
 
     public ItemInfoScreen(Screen parent, ItemStack stack) {
         super(stack.getHoverName());
         this.parent = parent;
         this.stack = stack.copyWithCount(1);
-        this.key = ItemVariants.priceKey(stack);
-        this.comments = new ItemCommentsPane(key);
-        int max = stack.getMaxStackSize();
-        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
+        key = ItemVariants.priceKey(stack);
+        comments = new ItemCommentsPane(key);
+        Map<PriceStats.Window, PriceStats.Trend> prices = priceStats();
         double ref = prices == null ? 1 : referenceMedian(prices);
         PpltradesConfig config = PpltradesConfig.get();
         PpltradesConfig.PriceUnit unit = config.priceUnit;
-        this.currency = config.priceCurrency;
-        this.perStack = max > 1 && (unit == PpltradesConfig.PriceUnit.STACK
-                || (unit == PpltradesConfig.PriceUnit.AUTO && ref < 1));
+        view = new ViewState(stack.getMaxStackSize() > 1 && (unit == PpltradesConfig.PriceUnit.STACK
+                || (unit == PpltradesConfig.PriceUnit.AUTO && ref < 1)), config.priceCurrency);
     }
 
     @Override
     protected void init() {
-        left = (width - WIDTH) / 2;
-        int top = 12;
-        chartTop = top + 102;
+        int searchWidth = buttonWidth(text("search"));
+        int siteWidth = buttonWidth(text("site"));
+        metadata = metadata();
+        lotWidths = LOT_LABELS.stream().mapToInt(font::width).toArray();
+        lotWidths[0] = Math.max(43, lotWidths[0]);
+        lotWidths[2] = Math.max(64, lotWidths[2]);
+        lotWidths[4] = Math.max(65, lotWidths[4]);
+        lotWidths[5] = Math.max(30, lotWidths[5]);
+        layout = ItemInfoLayout.fit(width, height, new Metrics(font.lineHeight,
+                Math.max(font.width(title), font.width(metadata)), searchWidth, siteWidth,
+                ItemInfoPrices.preferredWidth(font::width), lotMinimum(), TAB_LABELS.stream().mapToInt(this::buttonWidth).toArray()));
+        view.open(layout);
+        sellDragging = false;
+        priceTable = null;
 
-        int x = left + WIDTH - 3 * 34;
-        for (Range r : Range.values()) {
-            Range target = r;
-            ranges[r.ordinal()] = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.range." + r.api), b -> {
-                range = target;
-                loadHistory();
-            }).bounds(x, chartTop - 2, 32, 14).build());
-            x += 34;
-        }
-        lotsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.lots"), b -> {
-            commentsOpen = false;
-            sellOpen = false;
-            layoutLowerPane();
-        }).bounds(left, 0, 70, 16).build());
-        commentsTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.comments.tab"), b -> {
-            commentsOpen = true;
-            sellOpen = false;
-            layoutLowerPane();
-        }).bounds(left + 74, 0, 106, 16).build());
-        sellTab = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.sell.tab"), b -> {
-            commentsOpen = false;
-            sellOpen = true;
-            layoutLowerPane();
-        }).bounds(left + 184, 0, 80, 16)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.sell.tab.tooltip"))).build());
-        copyButton = addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.sell.copy"), b -> {
-            if (sellQuote != null) {
-                String line = ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(sellQuote, stack.getMaxStackSize());
-                minecraft.keyboardHandler.setClipboard(line);
-                if (minecraft.player != null) {
-                    minecraft.player.sendOverlayMessage(Component.translatable("ppltrades.info.sell.copied", line));
-                }
+        addButton(Component.translatable("gui.back"), null, ButtonStyle.CLOSE, this::onClose).place(layout.close(), true);
+        addButton(text("search"), text("search.tooltip"), ButtonStyle.PRIMARY, () -> {
+            if (SignSearch.search(stack) && minecraft.gui.screen() == this) {
+                onClose();
             }
-        }).bounds(left + WIDTH - 80, 0, 80, 16)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.sell.copy.tooltip"))).build());
+        }).place(layout.search(), true);
+        siteButton = addButton(text("site"), text("site.tooltip"), ButtonStyle.STANDARD, () -> {
+            URI uri = itemUrl();
+            if (uri != null) {
+                ConfirmLinkScreen.confirmLinkNow(this, uri, false);
+            }
+        });
+        siteButton.place(layout.site(), true);
+
+        tabButtons.clear();
+        rangeButtons.clear();
+        for (int i = 0; i < layout.sections().size(); i++) {
+            Section section = layout.sections().get(i);
+            Component label = TAB_LABELS.get(section.ordinal());
+            TradeScreenButton button = addButton(label, section == Section.SELL ? text("sell.tab.tooltip") : null,
+                    ButtonStyle.NAV, () -> selectSection(section));
+            button.place(layout.tabs().get(i), true);
+            tabButtons.put(section, button);
+        }
+        unitWidth = Math.max(buttonWidth(text("unit.piece")), buttonWidth(text("unit.stack")));
+        currencyWidth = Arrays.stream(PriceCurrency.values()).map(PriceDisplay::currencyLabel)
+                .mapToInt(this::buttonWidth).max().orElseThrow();
+        rangeWidths = Arrays.stream(Range.values()).map(Range::label).mapToInt(this::buttonWidth).toArray();
+        unitButton = addButton(unitLabel(), text("unit.tooltip"), ButtonStyle.STANDARD, () -> view.perStack = !view.perStack);
+        currencyButton = addButton(PriceDisplay.currencyLabel(view.currency), text("currency.tooltip"), ButtonStyle.STANDARD, () ->
+                view.currency = switch (view.currency) {
+                    case DIAMONDS -> PriceCurrency.BLOCKS;
+                    case BLOCKS -> PriceCurrency.MIXED;
+                    case MIXED -> PriceCurrency.DIAMONDS;
+                });
+        for (Range range : Range.values()) {
+            rangeButtons.put(range, addButton(range.label(), null, ButtonStyle.STANDARD, () -> {
+                view.range = range;
+                requestHistory(true);
+            }));
+        }
+        copyButton = addButton(text("sell.copy"), text("sell.copy.tooltip"), ButtonStyle.PRIMARY, this::copySellLine);
+        retryLotsButton = addButton(text("retry_lots"), null, ButtonStyle.STANDARD, this::loadListings);
         comments.init(font, this::addRenderableWidget);
-        layoutLowerPane();
-
-        // Короткие подписи, полный текст — во всплывающей подсказке.
-        int by = height - 26;
-        int gap = 6;
-        int bw = (WIDTH - 4 * gap) / 5;
-        addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.unit." + (perStack ? "stack" : "piece")),
-                b -> {
-                    perStack = !perStack && stack.getMaxStackSize() > 1;
-                    b.setMessage(Component.translatable("ppltrades.info.unit." + (perStack ? "stack" : "piece")));
-                }).bounds(left, by, bw, 20)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.unit.tooltip"))).build());
-        addRenderableWidget(Button.builder(PriceDisplay.currencyLabel(currency), b -> {
-            currency = switch (currency) {
-                case DIAMONDS -> PriceCurrency.BLOCKS;
-                case BLOCKS -> PriceCurrency.MIXED;
-                case MIXED -> PriceCurrency.DIAMONDS;
-            };
-            b.setMessage(PriceDisplay.currencyLabel(currency));
-        }).bounds(left + bw + gap, by, bw, 20)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.currency.tooltip"))).build());
-        addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.search"), b -> {
-            onClose();
-            SignSearch.search(stack);
-        }).bounds(left + 2 * (bw + gap), by, bw, 20)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.search.tooltip"))).build());
-        addRenderableWidget(Button.builder(Component.translatable("ppltrades.info.site"), b -> {
-            String apiUrl = PriceApi.commentsSiteUrl();
-            if (key != null && apiUrl != null && !apiUrl.isBlank()) {
-                ConfirmLinkScreen.confirmLinkNow(this, URI.create(apiUrl + "/#/item/"
-                        + URLEncoder.encode(key, StandardCharsets.UTF_8).replace("+", "%20")), false);
-            }
-        }).bounds(left + 3 * (bw + gap), by, bw, 20)
-                .tooltip(Tooltip.create(Component.translatable("ppltrades.info.site.tooltip"))).build());
-        addRenderableWidget(Button.builder(Component.translatable("gui.back"), b -> onClose())
-                .bounds(left + 4 * (bw + gap), by, bw, 20).build());
-
-        if (history == null && !historyFailed) {
-            loadHistory();
-        }
-        if (listings == null && !listingsFailed) {
+        updateTabs();
+        syncContent();
+        requestHistory(false);
+        if (key != null && !listingsRequested) {
+            listingsRequested = true;
             loadListings();
         }
     }
 
-    private void layoutLowerPane() {
-        // При крупном масштабе GUI график в режиме обсуждения уступает место ленте.
-        chartVisible = !commentsOpen || panelBottom() >= 306;
-        int tabsY = chartVisible ? chartTop + 90 : chartTop - 2;
-        lotsTab.setY(tabsY);
-        commentsTab.setY(tabsY);
-        sellTab.setY(tabsY);
-        lotsTab.active = commentsOpen || sellOpen;
-        commentsTab.active = !commentsOpen;
-        sellTab.active = !sellOpen;
-        copyButton.visible = sellOpen;
-        copyButton.setY(tabsY + 21 + 40);
-        for (Button button : ranges) {
-            button.visible = chartVisible;
-        }
-        listTop = tabsY + 21;
-        int firstRow = listTop + 12 + ROW;
-        listRows = Math.max(1, (panelBottom() - 4 - ROW - firstRow) / ROW);
-        comments.layout(commentsOpen, left, WIDTH, tabsY, panelBottom());
+    private void selectSection(Section section) {
+        view.select(section);
+        updateTabs();
     }
 
-    private void loadHistory() {
-        history = null;
-        historyFailed = false;
-        if (key == null) {
-            historyFailed = true;
+    private void updateTabs() {
+        Section active = view.active(layout);
+        tabButtons.forEach((tab, button) -> button.selected = tab == active);
+        sellDragging = false;
+        comments.layout(active == Section.COMMENTS, layout.work());
+    }
+
+    private TradeScreenButton addButton(Component label, Component tip, ButtonStyle style, Runnable action) {
+        TradeScreenButton button = addRenderableWidget(new TradeScreenButton(font, label, style, () -> pending = action));
+        button.setTooltip(Tooltip.create(tip != null ? tip : label));
+        return button;
+    }
+
+    private int buttonWidth(Component label) {
+        return font.width(label) + 14;
+    }
+
+    private Component metadata() {
+        TradeCategories.Entry entry = TradeCategories.get(stack);
+        MutableComponent line = entry == null ? Component.empty()
+                : Component.translatable("ppltrades.category." + entry.categoryId());
+        if (key != null) {
+            if (entry != null) {
+                line.append(" · ");
+            }
+            line.append(key);
+        }
+        return line;
+    }
+
+    private URI itemUrl() {
+        String url = PriceApi.commentsSiteUrl();
+        if (key == null || url == null || url.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(url + "/#/item/" + enc(key).replace("+", "%20"));
+            return uri.getHost() != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    ? uri : null;
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private int unit() {
+        return view.perStack ? stack.getMaxStackSize() : 1;
+    }
+
+    private Component unitLabel() {
+        return text(view.perStack ? "unit.stack" : "unit.piece");
+    }
+
+    private Map<PriceStats.Window, PriceStats.Trend> priceStats() {
+        return key == null ? null : PriceApi.getPrices(key);
+    }
+
+    private void requestHistory(boolean retry) {
+        Range requested = view.range;
+        History last = histories.get(requested);
+        if (key == null || last != null && (!retry || !last.failed())) {
             return;
         }
-        Range requested = range;
+        histories.put(requested, new History(null, false));
+        loadHistory(requested);
+    }
+
+
+    private void loadHistory(Range requested) {
         PriceApi.fetchJson("/v1/history?range=" + requested.api + "&key=" + enc(key), json -> {
-            if (requested != range) {
-                return; // уже переключили диапазон
-            }
             if (json == null) {
-                historyFailed = true;
+                histories.put(requested, new History(null, true));
                 return;
             }
             JsonElement pointsElement = json.get("points");
             if (pointsElement == null || !pointsElement.isJsonArray()) {
-                historyFailed = true;
+                histories.put(requested, new History(null, true));
                 return;
             }
             JsonArray pointsJson = pointsElement.getAsJsonArray();
             if (pointsJson.size() > MAX_HISTORY_POINTS) {
-                historyFailed = true;
+                histories.put(requested, new History(null, true));
                 return;
             }
             long now = System.currentTimeMillis() / 1000;
@@ -284,22 +369,21 @@ public final class ItemInfoScreen extends Screen {
                     previousTime = point.t();
                 }
             }
-            history = ordered;
+            histories.put(requested, new History(List.copyOf(ordered), false));
         });
     }
 
     /** Партия на табличке лота (64 для «1 ст - 3 алм») или 0, если сервер её не распознал. */
     private static int packSize(JsonObject l) {
-        JsonElement e = l.get("packSize");
-        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber()
-                && e.getAsDouble() >= 1 && e.getAsDouble() <= 100_000 ? e.getAsInt() : 0;
+        try {
+            return (int) integer(l, "packSize", 1, 100_000);
+        } catch (IllegalArgumentException ignored) {
+            return 0;
+        }
     }
 
     private void loadListings() {
-        if (key == null) {
-            listingsFailed = true;
-            return;
-        }
+        listingsFailed = false;
         PriceApi.fetchJson("/v1/listings?key=" + enc(key), json -> {
             if (json == null) {
                 listingsFailed = true;
@@ -325,31 +409,16 @@ public final class ItemInfoScreen extends Screen {
                     int z = (int) integer(l, "z", -30_000_000, 30_000_000);
                     double price = price(l, "price");
                     int count = (int) integer(l, "count", 1, 100_000);
-                    int maxStack = (int) integer(l, "maxStack", 1, 99);
                     long lastSeen = integer(l, "lastSeen", Math.max(1, now - 8 * 86_400), now + 86_400);
                     List<String> lines = new ArrayList<>();
-                    JsonElement signsElement = l.get("signs");
-                    if (signsElement != null && !signsElement.isJsonNull()) {
-                        if (!signsElement.isJsonArray()) {
-                            continue;
-                        }
-                        JsonArray signs = signsElement.getAsJsonArray();
-                        if (!signs.isEmpty()) {
-                            JsonElement firstSign = signs.get(0);
-                            if (!firstSign.isJsonArray()) {
-                                continue;
-                            }
-                            JsonArray signLines = firstSign.getAsJsonArray();
-                            for (int j = 0; j < Math.min(signLines.size(), 4); j++) {
-                                JsonElement line = signLines.get(j);
-                                if (!line.isJsonPrimitive() || !line.getAsJsonPrimitive().isString()) {
-                                    continue;
-                                }
-                                String raw = line.getAsString();
-                                String s = raw.substring(0, Math.min(90, raw.length())).strip();
-                                if (!s.isEmpty()) {
-                                    lines.add(s);
-                                }
+                    JsonArray signLines = listingSign(l);
+                    for (int j = 0; j < Math.min(signLines.size(), 4); j++) {
+                        if (signLines.get(j).isJsonPrimitive() && signLines.get(j).getAsJsonPrimitive().isString()) {
+                            String raw = signLines.get(j).getAsString();
+                            String s = SIGN_CONTROL.matcher(raw.substring(0, Math.min(90, raw.length())))
+                                    .replaceAll(" ").strip();
+                            if (!s.isEmpty()) {
+                                lines.add(s);
                             }
                         }
                     }
@@ -361,455 +430,700 @@ public final class ItemInfoScreen extends Screen {
                             break;
                         }
                     }
-                    out.add(new Listing(new net.minecraft.core.BlockPos(x, y, z), price, count, maxStack,
-                            String.join(" / ", lines), seller, lastSeen, packSize(l)));
+                    out.add(new Listing(new BlockPos(x, y, z), optionalString(l, "world"),
+                            optionalString(l, "dimension"), price, count, String.join(" / ", lines),
+                            seller, lastSeen, packSize(l)));
                 } catch (RuntimeException ignored) {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
             }
-            listings = out;
+            listings = List.copyOf(out);
         });
     }
 
-    // --- отрисовка --------------------------------------------------------------------------------
+    static JsonArray listingSign(JsonObject listing) {
+        if (listing.get("signs") instanceof JsonArray signs && !signs.isEmpty()) {
+            int index = 0;
+            if (listing.has("signIndex")) {
+                try {
+                    index = (int) integer(listing, "signIndex", 0, signs.size() - 1);
+                } catch (IllegalArgumentException ignored) {
+                    return new JsonArray();
+                }
+            }
+            if (signs.get(index) instanceof JsonArray lines) {
+                return lines;
+            }
+        }
+        return new JsonArray();
+    }
 
-    /** Панель рисуется вместе с фоном — до кнопок, иначе полупрозрачная заливка их затемняет. */
+    private static String optionalString(JsonObject data, String field) {
+        return data.get(field) instanceof JsonPrimitive value && value.isString()
+                && value.getAsString().length() <= 128 ? value.getAsString() : "";
+    }
+
+    private void syncContent() {
+        Section active = view.active(layout);
+        boolean showPrices = layout.showsPrices(active);
+        siteButton.active = itemUrl() != null;
+        unitButton.setMessage(unitLabel());
+        unitButton.active = stack.getMaxStackSize() > 1;
+        currencyButton.setMessage(PriceDisplay.currencyLabel(view.currency));
+        if (showPrices) {
+            prices = pricePane();
+            priceOffset = prices.scroll().offset();
+            placeInScroll(unitButton, prices.scroll(), prices.controls().buttons().getFirst());
+            placeInScroll(currencyButton, prices.scroll(), prices.controls().buttons().getLast());
+            for (Range range : Range.values()) {
+                var button = rangeButtons.get(range);
+                button.selected = range == view.range;
+                placeInScroll(button, prices.scroll(), prices.ranges().buttons().get(range.ordinal()));
+            }
+        } else {
+            unitButton.visible = currencyButton.visible = false;
+            rangeButtons.values().forEach(button -> button.visible = false);
+        }
+        if (active == Section.LOTS) {
+            visibleListings = listings == null ? List.of() : listings;
+            lots = LotTable.fit(layout.work(), font.lineHeight, lotMinimum(), lotWidths, visibleListings.size(), lotOffset);
+            lotOffset = lots.scroll().offset();
+        }
+        Rect work = scrollContent(layout.work());
+        int retryWidth = Math.min(work.width(), buttonWidth(text("retry_lots")));
+        Rect retry = new Rect(work.right() - retryWidth, work.y(), retryWidth, Math.min(CONTROL, work.height()));
+        retryLotsButton.place(retry, active == Section.LOTS && listingsFailed);
+        if (active == Section.SELL) {
+            sell = sellPane();
+            sellOffset = sell.scroll().offset();
+        } else {
+            copyButton.visible = false;
+        }
+        if (getFocused() instanceof AbstractWidget widget && !widget.visible) {
+            clearFocus();
+        }
+    }
+
+    private static void placeInScroll(TradeScreenButton button, Scroll scroll, Rect local) {
+        Rect bounds = scroll.place(local);
+        button.place(bounds, scroll.accepts(bounds, true));
+    }
+
+    private PricePane pricePane() {
+        Rect clip = scrollContent(layout.prices());
+        int width = clip.width();
+        int line = font.lineHeight;
+        Toolbar controls = Toolbar.fit(0, width, line, font.width(PRICES), unitWidth, currencyWidth);
+        int tableY = controls.bottom() + 6;
+        var stats = priceStats();
+        if (priceTable == null || stats != tableStats || width != tableWidth || unit() != tableUnit
+                || view.currency != tableCurrency) {
+            tableStats = stats;
+            tableWidth = width;
+            tableUnit = unit();
+            tableCurrency = view.currency;
+            priceTable = ItemInfoPrices.table(stats, tableUnit, tableCurrency, width, line, font::width);
+        }
+        Toolbar ranges = Toolbar.fit(tableY + priceTable.height() + 9, width, line, font.width(HISTORY), rangeWidths);
+        int chartY = ranges.bottom() + 5;
+        History history = histories.get(view.range);
+        List<Point> points = history == null ? null : history.points();
+        Data data = Data.history(key != null, history != null && history.failed(), points == null ? -1 : points.size());
+        int chartHeight = data.height(line, CHART_HEIGHT);
+        return new PricePane(new Scroll(clip, chartY + chartHeight, priceOffset), controls, priceTable,
+                tableY, ranges, chartY, data, points);
+    }
+
+    private int lotMinimum() {
+        return Arrays.stream(lotWidths).sum() + lotWidths.length * 2 + (lotWidths.length - 1) * GAP;
+    }
+
     @Override
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-        super.extractBackground(g, mouseX, mouseY, partialTick);
-        panel(g, left - 6, 6, left + WIDTH + 6, panelBottom());
+        if (minecraft.level == null) {
+            super.extractBackground(g, mouseX, mouseY, partialTick);
+        }
+        Rect bounds = layout.panel();
+        panel(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), layout.bodyTop());
+        if (!layout.compact()) {
+            g.fill(bounds.x() + 1, layout.bodyTop(), layout.divider(), bounds.bottom() - 1, SIDEBAR);
+            g.fill(layout.divider(), layout.bodyTop(), layout.divider() + 1, bounds.bottom() - 1, ROW_BORDER);
+        }
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        syncContent();
     }
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
-        int top = 12;
-
-        // заголовок
-        g.item(stack, left, top);
-        g.text(font, title, left + 22, top, C_TEXT, true);
-        TradeCategories.Entry entry = TradeCategories.get(stack);
-        Component sub = Component.literal(key == null ? "—" : key).withStyle(ChatFormatting.DARK_GRAY);
-        if (entry != null) {
-            sub = Component.translatable("ppltrades.category." + entry.categoryId()).withStyle(ChatFormatting.GOLD)
-                    .append(Component.literal("  " + key).withStyle(ChatFormatting.DARK_GRAY));
+        hoverTip = List.of();
+        drawHeader(g, mouseX, mouseY);
+        Section active = view.active(layout);
+        if (layout.showsPrices(active)) {
+            drawPrices(g, mouseX, mouseY);
         }
-        g.text(font, sub, left + 22, top + 10, C_MUTED, false);
-
-        drawStats(g, top + 28);
-        if (chartVisible) {
-            drawChart(g, mouseX, mouseY);
+        switch (active) {
+            case LOTS -> drawListings(g, mouseX, mouseY);
+            case COMMENTS -> comments.draw(g, mouseX, mouseY);
+            case SELL -> drawSell(g);
+            case PRICES -> { }
         }
-        if (commentsOpen) {
-            comments.draw(g, mouseX, mouseY);
-        } else if (sellOpen) {
-            drawSell(g);
-        } else {
-            drawListings(g, mouseX, mouseY);
+        if (!hoverTip.isEmpty()) {
+            drawTooltip(g, mouseX, mouseY);
         }
     }
 
-    private void drawStats(GuiGraphicsExtractor g, int y) {
-        int unit = perStack ? stack.getMaxStackSize() : 1;
-        g.text(font, PriceDisplay.header(unit, currency), left, y, C_MUTED, false);
-        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
-        int colW = WIDTH / 3;
-        int i = 0;
-        for (PriceStats.Window w : PriceStats.Window.values()) {
-            int x = left + i++ * colW;
-            int cy = y + 12;
-            g.outline(x, cy, colW - 6, currency == PriceCurrency.MIXED ? 56 : 50, C_BORDER);
-            g.text(font, Component.translatable("ppltrades.tooltip.price.window." + w.key), x + 5, cy + 4, C_MUTED, false);
-            PriceStats.Trend t = prices == null ? null : prices.get(w);
-            PriceStats cur = t == null ? null : t.current();
-            if (cur == null) {
-                g.text(font, Component.translatable("ppltrades.info.no_data"), x + 5, cy + 18, C_MUTED, false);
-                continue;
-            }
-            Component median = priceText(cur.median(), unit).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD);
-            g.text(font, median, x + 5, cy + 16, C_TEXT, true);
-            PriceStats prev = t.previous();
-            if (prev != null && Double.isFinite(cur.median()) && cur.median() > 0
-                    && Double.isFinite(prev.median()) && prev.median() > 0) {
-                int cmp = Double.compare(cur.median(), prev.median());
-                if (cmp != 0) {
-                    double pct = (cur.median() / prev.median() - 1) * 100;
-                    if (Double.isFinite(pct)) {
-                        MutableComponent tr = Component.literal((cmp > 0 ? "▲ +" : "▼ ") + Math.round(pct) + "%")
-                                .withStyle(cmp > 0 ? ChatFormatting.RED : ChatFormatting.GREEN);
-                        int trendX = x + 10 + font.width(median);
-                        if (trendX + font.width(tr) <= x + colW - 9) {
-                            g.text(font, tr, trendX, cy + 16, C_TEXT, false);
-                        }
-                    }
+    private void drawHeader(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        Rect bounds = layout.identity();
+        int iconY = layout.close().y() + (layout.close().height() - 16) / 2;
+        g.item(stack, bounds.x() - 22, iconY);
+        boolean hasMetadata = !metadata.getString().isEmpty();
+        int nameY = hasMetadata ? bounds.y() : bounds.y() + (bounds.height() - font.lineHeight) / 2;
+        g.text(font, TradeScreenButton.elide(font, title, bounds.width()), bounds.x(), nameY, TEXT, false);
+        if (hasMetadata) {
+            g.text(font, TradeScreenButton.elide(font, metadata, bounds.width()),
+                    bounds.x(), bounds.y() + font.lineHeight + 2, MUTED, false);
+        }
+        if (bounds.contains(mouseX, mouseY) && (font.width(title) > bounds.width() || font.width(metadata) > bounds.width())) {
+            hoverTip = hasMetadata ? List.of(title, metadata) : List.of(title);
+        }
+    }
+
+    private void drawPrices(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        Scroll scroll = prices.scroll();
+        Rect clip = scroll.clip();
+        if (clip.height() == 0 || clip.width() == 0) {
+            return;
+        }
+        scissor(g, clip);
+        try {
+            drawToolbarTitle(g, PRICES, scroll.place(prices.controls().title()));
+            drawPriceTable(g);
+            drawToolbarTitle(g, HISTORY, scroll.place(prices.ranges().title()));
+            if (prices.data().plot()) {
+                drawChart(g, mouseX, mouseY);
+            } else {
+                Component state = switch (prices.data()) {
+                    case UNSUPPORTED -> text("key_unavailable");
+                    case LOADING -> text("loading");
+                    case FAILED -> text("load_failed");
+                    default -> text("history_empty");
+                };
+                int y = scroll.y(prices.chartY());
+                g.text(font, TradeScreenButton.elide(font, state, clip.width()), clip.x(), y, MUTED, false);
+                if (clip.contains(mouseX, mouseY) && mouseY >= y && mouseY < y + font.lineHeight
+                        && font.width(state) > clip.width()) {
+                    hoverTip = List.of(state);
                 }
             }
-            Component min = priceText(cur.min(), unit);
-            Component avg = priceText(cur.avg(), unit);
-            int lotsY = cy + 38;
-            if (currency == PriceCurrency.MIXED) {
-                g.text(font, Component.translatable("ppltrades.info.stat.min", min), x + 5, cy + 26, C_MUTED, false);
-                g.text(font, Component.translatable("ppltrades.info.stat.avg", avg), x + 5, cy + 35, C_MUTED, false);
-                lotsY = cy + 44;
-            } else {
-                g.text(font, Component.translatable("ppltrades.info.min_avg", min, avg), x + 5, cy + 28, C_MUTED, false);
+        } finally {
+            g.disableScissor();
+        }
+        drawThumb(g, scroll);
+    }
+
+    private void drawToolbarTitle(GuiGraphicsExtractor g, Component label, Rect bounds) {
+        g.text(font, TradeScreenButton.elide(font, label, bounds.width()), bounds.x(), bounds.y(), TEXT, false);
+    }
+
+    private void drawPriceTable(GuiGraphicsExtractor g) {
+        Scroll scroll = prices.scroll();
+        Rect clip = scroll.clip();
+        Table table = prices.table();
+        int y = scroll.y(prices.tableY());
+        if (table.rows().isEmpty()) {
+            Component empty = text(key == null ? "key_unavailable" : "prices_empty");
+            g.text(font, TradeScreenButton.elide(font, empty, clip.width()), clip.x(), y, MUTED, false);
+            return;
+        }
+        surface(g, clip.x(), y, clip.width(), table.headerHeight(), SURFACE, ROW_BORDER);
+        for (int i = 0; i < table.columns().size(); i++) {
+            Rect col = table.columns().get(i);
+            drawFit(g, ItemInfoPrices.HEADERS.get(i), clip.x() + col.x(), y + 2, col.width(), MUTED);
+        }
+        y += table.headerHeight();
+        for (var row : table.rows()) {
+            g.fill(clip.x(), y, clip.right(), y + 1, ROW_BORDER);
+            for (int i = 0; i < row.values().size(); i++) {
+                Rect col = table.columns().get(i);
+                int textY = y + 3;
+                for (Component value : row.values().get(i)) {
+                    drawFit(g, value, clip.x() + col.x(), textY, col.width(), i == 1 ? ACCENT_TEXT : TEXT);
+                    textY += font.lineHeight;
+                }
             }
-            g.text(font, Component.translatable("ppltrades.tooltip.price.listings", cur.n()), x + 5, lotsY, C_MUTED, false);
+            y += row.height();
         }
     }
 
-    // --- вкладка «Продать» -------------------------------------------------------------------------
+    private void drawChart(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        List<Point> points = prices.points();
+        Rect clip = prices.scroll().clip();
+        int y = prices.scroll().y(prices.chartY());
+        Rect bounds = new Rect(clip.x(), y, clip.width(), CHART_HEIGHT);
+        int unit = unit();
+        double lo = Double.MAX_VALUE;
+        double hi = 0;
+        for (Point point : points) {
+            lo = Math.min(lo, point.min() * unit);
+            hi = Math.max(hi, Math.max(point.median(), point.avg()) * unit);
+        }
+        if (hi - lo < 1e-9) {
+            hi = lo * 1.1 + 1e-6;
+            lo *= 0.9;
+        }
+        Component high = PriceDisplay.format(hi, view.currency);
+        Component low = PriceDisplay.format(lo, view.currency);
+        var geometry = ItemInfoPrices.Chart.fit(bounds, Math.max(font.width(high), font.width(low)));
+        Rect labels = geometry.labels();
+        Rect plot = geometry.plot();
+        if (plot.width() < 3) {
+            return;
+        }
+        surface(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), SURFACE, BORDER);
+        g.fill(plot.x() - 3, plot.y(), plot.x() - 2, plot.bottom(), ROW_BORDER);
+        drawFit(g, high, labels.x(), labels.y(), labels.width(), MUTED);
+        drawFit(g, low, labels.x(), labels.bottom() - font.lineHeight, labels.width(), MUTED);
 
-    private ru.sink_q.ppltrades.sign.PriceAdvisor.Anchors sellAnchors() {
-        if (key == null || listings == null) {
+        long t0 = points.getFirst().t();
+        long t1 = Math.max(t0 + 1, points.getLast().t());
+        int px = plot.x() + 1, rx = plot.right() - 2;
+        int py = plot.y() + 1, by = plot.bottom() - 2;
+        int prevX = -1, prevMedian = 0, prevMin = 0;
+        int nearest = 4;
+        Point hover = null;
+        boolean hovered = plot.contains(mouseX, mouseY) && clip.contains(mouseX, mouseY);
+        for (Point point : points) {
+            int x = points.size() == 1 ? (px + rx) / 2
+                    : chartCoordinate(px + (double) (point.t() - t0) / (t1 - t0) * (rx - px), px, rx);
+            int med = chartCoordinate(by - (point.median() * unit - lo) / (hi - lo) * (by - py), py, by);
+            int min = chartCoordinate(by - (point.min() * unit - lo) / (hi - lo) * (by - py), py, by);
+            if (x == INVALID_COORDINATE || med == INVALID_COORDINATE || min == INVALID_COORDINATE) {
+                continue;
+            }
+            if (prevX >= 0) {
+                line(g, prevX, prevMin, x, min, MUTED, px, rx, py, by);
+                line(g, prevX, prevMedian, x, med, ACCENT, px, rx, py, by);
+            } else if (points.size() == 1) {
+                g.fill(x - 1, min - 1, x + 2, min + 2, MUTED);
+            }
+            g.fill(x - 1, med - 1, x + 2, med + 2, ACCENT);
+            prevX = x;
+            prevMedian = med;
+            prevMin = min;
+            int distance = Math.abs(mouseX - x);
+            if (hovered && distance < nearest) {
+                nearest = distance;
+                hover = point;
+            }
+        }
+        if (prices.data() == Data.SINGLE_POINT) {
+            g.text(font, TradeScreenButton.elide(font, text("one_point"), bounds.width()),
+                    bounds.x(), bounds.bottom() + GAP, MUTED, false);
+        }
+        if (hover != null) {
+            hoverTip = List.of(text("point", ago(System.currentTimeMillis() / 1000 - hover.t()),
+                    priceText(hover.median()), priceText(hover.min())));
+        }
+    }
+
+    private Component priceText(double perItem) {
+        return PriceDisplay.format(perItem * unit(), view.currency);
+    }
+
+    private void drawListings(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        Rect pane = scrollContent(layout.work());
+        if (pane.width() == 0 || pane.height() == 0) {
+            return;
+        }
+        scissor(g, pane);
+        try {
+            if (lots.title() && !listingsFailed) {
+                Component count = visibleListings.isEmpty() ? Component.empty()
+                        : Component.literal(Integer.toString(visibleListings.size()));
+                int countWidth = font.width(count);
+                g.text(font, TradeScreenButton.elide(font, text("listings"), pane.width() - countWidth - GAP),
+                        pane.x(), pane.y(), TEXT, false);
+                g.text(font, count, pane.right() - countWidth, pane.y(), MUTED, false);
+            }
+            if (visibleListings.isEmpty()) {
+                Component status = text(key == null ? "key_unavailable" : listingsFailed ? "load_failed"
+                        : listings == null ? "loading" : "lots_empty");
+                int y = listingsFailed ? retryLotsButton.getBottom() + GAP : pane.y() + font.lineHeight + 6;
+                g.text(font, TradeScreenButton.elide(font, status, pane.width()),
+                        pane.x(), y, MUTED, false);
+                if (pane.contains(mouseX, mouseY) && mouseY >= y && mouseY < y + font.lineHeight
+                        && font.width(status) > pane.width()) {
+                    hoverTip = List.of(status);
+                }
+                return;
+            }
+            drawLotHeadings(g);
+            Scroll scroll = lots.scroll();
+            if (scroll.clip().height() > 0) {
+                drawLotRows(g, mouseX, mouseY, scroll);
+            }
+        } finally {
+            g.disableScissor();
+        }
+        drawThumb(g, lots.scroll());
+    }
+
+    private void drawLotHeadings(GuiGraphicsExtractor g) {
+        Rect bounds = lots.headings();
+        surface(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), SURFACE, ROW_BORDER);
+        for (int i = 0; i < LOT_LABELS.size(); i++) {
+            Rect col = lots.columns().get(i);
+            drawFit(g, LOT_LABELS.get(i), col.x() + 2, col.y() + lotLine(i), col.width() - 4, MUTED);
+        }
+    }
+
+    private int lotLine(int column) {
+        return 3 + (lots.stacked() && (column == 3 || column == 4) ? font.lineHeight + 2 : 0);
+    }
+
+    private void drawLotRows(GuiGraphicsExtractor g, int mouseX, int mouseY, Scroll scroll) {
+        Rect clip = scroll.clip();
+        int hover = scroll.rowAt(mouseX, mouseY, lots.rowHeight(), visibleListings.size());
+        long now = System.currentTimeMillis() / 1000;
+        scissor(g, clip);
+        try {
+            for (int i = scroll.offset() / lots.rowHeight(); i < visibleListings.size(); i++) {
+                int y = scroll.y(i * lots.rowHeight());
+                if (y >= clip.bottom()) {
+                    break;
+                }
+                Listing listing = visibleListings.get(i);
+                boolean local = inListingWorld(listing);
+                boolean selected = local && BarrelHighlight.isShown(listing.pos());
+                if (selected || i == hover) {
+                    fill(g, new Rect(clip.x(), y, clip.width(), lots.rowHeight()), highlightFill(selected, i == hover));
+                    if (selected) {
+                        g.fill(clip.x(), y + 1, clip.x() + 2, y + lots.rowHeight() - 1, ACCENT);
+                    }
+                }
+                g.fill(clip.x(), y + lots.rowHeight() - 1, clip.right(), y + lots.rowHeight(), ROW_BORDER);
+                List<Component> info = List.of(priceText(listing.price()), Component.literal(Integer.toString(listing.count())),
+                        Component.literal(listing.coords()), Component.literal(listing.seller()),
+                        Component.literal(listing.sign()), ago(now - listing.lastSeen()));
+                for (int col = 0; col < info.size(); col++) {
+                    Rect bounds = lots.columns().get(col);
+                    String visible = TradeScreenButton.elide(font, info.get(col), bounds.width() - 4);
+                    int color = col == 0 ? ACCENT_TEXT : col == 4 || col == 5 ? MUTED : TEXT;
+                    g.text(font, visible, bounds.x() + 2, y + lotLine(col), color, false);
+                }
+                if (i == hover) {
+                    hoverTip = listingTip(info, local, selected);
+                }
+            }
+        } finally {
+            g.disableScissor();
+        }
+    }
+
+    private List<Component> listingTip(List<Component> info, boolean local, boolean selected) {
+        List<Component> lines = new ArrayList<>();
+        lines.add(PriceDisplay.header(unit(), view.currency).append("  ").append(info.getFirst()));
+        for (int i = 1; i < info.size(); i++) {
+            if (!info.get(i).getString().isEmpty()) {
+                lines.add(LOT_LABELS.get(i).copy().append(" · ").append(info.get(i)));
+            }
+        }
+        lines.add(text(!local ? "lot_copy.tip" : selected ? "lot_clear.tip" : "lot_highlight.tip"));
+        return lines;
+    }
+
+    private PriceAdvisor.Anchors sellAnchors() {
+        if (key == null || listings == null && !listingsFailed) {
             return null;
         }
         long now = System.currentTimeMillis() / 1000;
-        List<ru.sink_q.ppltrades.sign.PriceAdvisor.Lot> lots = new ArrayList<>(listings.size());
-        for (Listing l : listings) {
-            lots.add(new ru.sink_q.ppltrades.sign.PriceAdvisor.Lot(l.price(), l.count(), Math.max(0, now - l.lastSeen()),
-                    l.seller().isEmpty() ? null : l.seller(), false, l.packSize()));
+        var stats = priceStats();
+        if (anchorMinute == now / 60 && stats == anchorStats && listings == anchorListings) {
+            return cachedAnchors;
         }
-        return ru.sink_q.ppltrades.sign.PriceAdvisor.anchors(
-                new ru.sink_q.ppltrades.sign.PriceAdvisor.Market(lots, weekMedian(), weekTrend()),
-                minecraft.getUser().getName());
+        List<PriceAdvisor.Lot> lots = listings == null ? List.of() : listings.stream()
+                .map(listing -> new PriceAdvisor.Lot(listing.price(), listing.count(), Math.max(0, now - listing.lastSeen()),
+                        listing.seller().isEmpty() ? null : listing.seller(), false, listing.packSize())).toList();
+        var week = stats == null ? null : stats.get(PriceStats.Window.WEEK);
+        Double median = weekMedian();
+        Double trend = median == null || week.previous() == null || week.previous().median() <= 0
+                ? null : median / week.previous().median() - 1;
+        cachedAnchors = PriceAdvisor.anchors(new PriceAdvisor.Market(lots, median, trend), minecraft.getUser().getName());
+        anchorMinute = now / 60;
+        anchorStats = stats;
+        anchorListings = listings;
+        return cachedAnchors;
     }
 
     private Double weekMedian() {
-        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
-        PriceStats.Trend week = prices == null ? null : prices.get(PriceStats.Window.WEEK);
+        var stats = priceStats();
+        var week = stats == null ? null : stats.get(PriceStats.Window.WEEK);
         return week == null || week.current() == null ? null : week.current().median();
     }
 
-    private Double weekTrend() {
-        Map<PriceStats.Window, PriceStats.Trend> prices = key == null ? null : PriceApi.getPrices(key);
-        PriceStats.Trend week = prices == null ? null : prices.get(PriceStats.Window.WEEK);
-        if (week == null || week.current() == null || week.previous() == null || week.previous().median() <= 0) {
-            return null;
+    private SellPane sellPane() {
+        Rect clip = scrollContent(layout.work());
+        int w = clip.width();
+        int maxStack = stack.getMaxStackSize();
+        List<SellText> lines = new ArrayList<>();
+        int y = wrapSellText(lines, text("sell.title"), 0, 0, w, TEXT);
+        var anchors = sellAnchors();
+        var quote = PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
+        if (quote == null) {
+            y = wrapSellText(lines, text(key == null ? "key_unavailable" : listings == null && !listingsFailed
+                    ? "loading" : "sell.no_data"), 0, y + GAP, w, MUTED);
+            copyButton.visible = false;
+            return new SellPane(new Scroll(clip, y, sellOffset), lines, -1, null, null);
         }
-        return week.current().median() / week.previous().median() - 1;
+
+        Component basis = text(anchors.fromListings() ? "sell.basis.lots" : "sell.basis.stats", anchors.active().size());
+        y = wrapSellText(lines, basis, 0, y + 2, w, MUTED);
+        int sliderY = y + 6;
+        y = sliderY + PriceSlider.HEIGHT + 7;
+        Component sign = Component.literal(PriceAdvisor.signLine(quote, maxStack)).withStyle(ChatFormatting.BOLD);
+        var speed = PriceAdvisor.position(anchors, quote.unit(), weekMedian()).speed();
+        Component speedLabel = PriceSlider.speed(speed);
+        int speedX = font.width(sign) + GAP + 5;
+        if (speedX + font.width(speedLabel) <= w) {
+            wrapSellText(lines, speedLabel, speedX, y, w - speedX, PriceSlider.speedColor(speed));
+            y = wrapSellText(lines, sign, 0, y, speedX - GAP, ACCENT_TEXT);
+        } else {
+            y = wrapSellText(lines, sign, 0, y, w, ACCENT_TEXT);
+            y = wrapSellText(lines, speedLabel, 0, y + 1, w, PriceSlider.speedColor(speed));
+        }
+        Rect copy = new Rect(0, y + GAP, Math.min(w, buttonWidth(text("sell.copy"))), CONTROL);
+        y = wrapSellText(lines, PriceSlider.position(anchors, quote.unit(), weekMedian()), 0, copy.bottom() + 6, w, MUTED);
+        Component why = PriceSlider.why(anchors, maxStack);
+        if (!why.getString().isEmpty()) {
+            y = wrapSellText(lines, why, 0, y + 3, w, MUTED);
+        }
+        y = recommendations(lines, anchors, maxStack, y + 7, w);
+        int have = inventoryCount();
+        if (have > 0) {
+            y = wrapSellText(lines, text("sell.inventory", have, Math.round(have * quote.unit())), 0, y + 6, w, TEXT);
+        }
+        y = wrapSellText(lines, text("sell.tip"), 0, y + 6, w, MUTED);
+        Scroll scroll = new Scroll(clip, y, sellOffset);
+        placeInScroll(copyButton, scroll, copy);
+        int[] track = PriceSlider.trackBounds(clip.x(), scroll.y(sliderY), w);
+        return new SellPane(scroll, lines, sliderY, track, quote);
+    }
+
+    private int recommendations(List<SellText> lines, PriceAdvisor.Anchors anchors, int maxStack, int y, int width) {
+        String[] names = {"fast", "optimal", "max"};
+        double[] targets = {PriceAdvisor.FAST_AT, PriceAdvisor.OPTIMAL_AT, PriceAdvisor.MAX_AT};
+        List<Component> labels = new ArrayList<>();
+        List<Component> signs = new ArrayList<>();
+        int[] preferred = new int[3];
+        for (int i = 0; i < targets.length; i++) {
+            Component label = Component.translatable("ppltrades.sign." + names[i]);
+            var quote = PriceSlider.quote(anchors, targets[i], maxStack, null, 0);
+            Component sign = quote == null ? Component.literal("—") : Component.literal(PriceAdvisor.signLine(quote, maxStack));
+            labels.add(label);
+            signs.add(sign);
+            preferred[i] = Math.max(font.width(label), font.width(sign));
+        }
+        if (Arrays.stream(preferred).sum() + 2 * GAP <= width) {
+            List<Rect> columns = row(new Rect(0, y, width, 0), GAP, preferred);
+            for (int i = 0; i < columns.size(); i++) {
+                Rect col = columns.get(i);
+                int next = wrapSellText(lines, labels.get(i), col.x(), y, col.width(), MUTED);
+                wrapSellText(lines, signs.get(i), col.x(), next + 1, col.width(), TEXT);
+            }
+            return y + 2 * (font.lineHeight + 1) + 1;
+        }
+        for (int i = 0; i < labels.size(); i++) {
+            Component line = labels.get(i).copy().append(" · ").append(signs.get(i));
+            y = wrapSellText(lines, line, 0, y, width, TEXT) + 2;
+        }
+        return y;
+    }
+
+    private int wrapSellText(List<SellText> output, Component text, int x, int y, int width, int color) {
+        List<FormattedCharSequence> lines = font.split(text, Math.max(1, width));
+        output.add(new SellText(x, y, color, lines));
+        return y + lines.size() * (font.lineHeight + 1);
+    }
+
+    private int inventoryCount() {
+        int have = 0;
+        if (minecraft.player != null) {
+            var inventory = minecraft.player.getInventory();
+            for (int i = 0; i < inventory.getContainerSize(); i++) {
+                ItemStack item = inventory.getItem(i);
+                if (!item.isEmpty() && key.equals(ItemVariants.priceKey(item))) {
+                    have += item.getCount();
+                }
+            }
+        }
+        return have;
     }
 
     private void drawSell(GuiGraphicsExtractor g) {
-        int y = listTop;
-        int bottom = panelBottom() - 2;
-        int maxStack = stack.getMaxStackSize();
-        g.text(font, Component.translatable("ppltrades.info.sell.title"), left, y, C_TEXT, false);
-        var anchors = sellAnchors();
-        sellQuote = null;
-        sellTrack = null;
-        if (anchors == null) {
-            copyButton.active = false;
-            g.text(font, Component.translatable(listings == null && !listingsFailed ? "ppltrades.info.loading"
-                    : "ppltrades.info.sell.no_data"), left, y + 14, C_MUTED, false);
+        Scroll view = sell.scroll();
+        if (view.clip().height() == 0 || view.clip().width() == 0) {
             return;
         }
-        Component basis = Component.translatable(anchors.fromListings() ? "ppltrades.info.sell.basis.lots"
-                : "ppltrades.info.sell.basis.stats", anchors.active().size());
-        g.text(font, basis, left + font.width(Component.translatable("ppltrades.info.sell.title")) + 8, y, C_MUTED, false);
-
-        sellTrack = ru.sink_q.ppltrades.sign.PriceSlider.draw(g, font, left, y + 13, WIDTH, sellSlider, anchors, null,
-                sellDragging);
-        sellQuote = ru.sink_q.ppltrades.sign.PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
-        copyButton.active = sellQuote != null;
-        if (sellQuote == null) {
-            return;
-        }
-        Double median = weekMedian();
-        var speed = ru.sink_q.ppltrades.sign.PriceAdvisor.position(anchors, sellQuote.unit(), median).speed();
-        int ly = y + 40;
-        Component line = Component.literal(ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(sellQuote, maxStack))
-                .withStyle(ChatFormatting.BOLD);
-        g.text(font, line, left, ly + 4, 0xFF55DD77, true);
-        g.text(font, ru.sink_q.ppltrades.sign.PriceSlider.speed(speed), left + font.width(line) + 10, ly + 4,
-                ru.sink_q.ppltrades.sign.PriceSlider.speedColor(speed), false);
-        ly += 18;
-        if (ly + 9 > bottom) {
-            return;
-        }
-        g.text(font, ru.sink_q.ppltrades.sign.PriceSlider.position(anchors, sellQuote.unit(), median), left, ly, C_MUTED, false);
-        ly += 11;
-        Component why = ru.sink_q.ppltrades.sign.PriceSlider.why(anchors, maxStack);
-        if (!why.getString().isEmpty() && ly + 9 <= bottom) {
-            g.text(font, why, left, ly, C_MUTED, false);
-            ly += 11;
-        }
-        ly += 3;
-
-        // три рекомендованные точки
-        String[] keys = {"ppltrades.sign.fast", "ppltrades.sign.optimal", "ppltrades.sign.max"};
-        double[] at = {ru.sink_q.ppltrades.sign.PriceAdvisor.FAST_AT, ru.sink_q.ppltrades.sign.PriceAdvisor.OPTIMAL_AT,
-                ru.sink_q.ppltrades.sign.PriceAdvisor.MAX_AT};
-        if (ly + 20 <= bottom) {
-            int colW = WIDTH / 3;
-            for (int i = 0; i < 3; i++) {
-                var q = ru.sink_q.ppltrades.sign.PriceSlider.quote(anchors, at[i], maxStack, null, 0);
-                int x = left + i * colW;
-                g.text(font, Component.translatable(keys[i]), x, ly, C_MUTED, false);
-                if (q != null) {
-                    g.text(font, ru.sink_q.ppltrades.sign.PriceAdvisor.signLine(q, maxStack), x, ly + 10, C_TEXT, false);
+        scissor(g, view.clip());
+        try {
+            for (SellText text : sell.lines()) {
+                int y = view.y(text.y());
+                for (FormattedCharSequence line : text.lines()) {
+                    g.text(font, line, view.clip().x() + text.x(), y, text.color(), false);
+                    y += font.lineHeight + 1;
                 }
             }
-            ly += 26;
-        }
-
-        // сколько выручит то, что лежит в инвентаре
-        int have = 0;
-        if (minecraft.player != null) {
-            var inv = minecraft.player.getInventory();
-            for (int i = 0; i < inv.getContainerSize(); i++) {
-                ItemStack s = inv.getItem(i);
-                if (!s.isEmpty() && key.equals(ItemVariants.priceKey(s))) {
-                    have += s.getCount();
-                }
+            if (sell.track() != null) {
+                PriceSlider.draw(g, font, view.clip().x(), view.y(sell.sliderY()), view.clip().width(),
+                        sellSlider, cachedAnchors, null, sellDragging);
             }
+        } finally {
+            g.disableScissor();
         }
-        if (have > 0 && ly + 9 <= bottom) {
-            g.text(font, Component.translatable("ppltrades.info.sell.inventory", have,
-                    Math.round(have * sellQuote.unit())), left, ly, C_TEXT, false);
-            ly += 12;
-        }
-        if (ly + 9 <= bottom) {
-            for (var part : font.split(Component.translatable("ppltrades.info.sell.tip"), WIDTH)) {
-                if (ly + 9 > bottom) {
-                    break;
-                }
-                g.text(font, part, left, ly, C_MUTED, false);
-                ly += 10;
+        drawThumb(g, view);
+    }
+
+    private void copySellLine() {
+        if (sell != null && sell.quote() != null) {
+            String line = PriceAdvisor.signLine(sell.quote(), stack.getMaxStackSize());
+            minecraft.keyboardHandler.setClipboard(line);
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text("sell.copied", line));
             }
         }
     }
 
     @Override
-    public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent event, double dx, double dy) {
-        if (sellDragging && sellTrack != null) {
-            sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.valueAt(sellTrack, event.x());
+    public boolean keyPressed(KeyEvent event) {
+        if (view.active(layout) == Section.COMMENTS && event.isConfirmation() && comments.submitFocused()) {
+            return true;
+        }
+        return finishInput(super.keyPressed(event));
+    }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double scrollX, double delta) {
+        if (delta == 0) {
+            return super.mouseScrolled(x, y, scrollX, delta);
+        }
+        Section active = view.active(layout);
+        if (layout.showsPrices(active) && layout.prices().contains(x, y)) {
+            priceOffset = scroll(prices.scroll(), delta);
+        } else if (active == Section.COMMENTS && comments.mouseScrolled(x, y, delta)) {
+            return true;
+        } else if (active == Section.SELL && layout.work().contains(x, y)) {
+            if (overSlider(x, y)) {
+                sellSlider = PriceSlider.scroll(sellSlider, delta);
+            } else {
+                sellOffset = scroll(sell.scroll(), delta);
+            }
+        } else if (active == Section.LOTS && lots.scroll().clip().contains(x, y)) {
+            lotOffset = scroll(lots.scroll(), delta);
+        } else {
+            return super.mouseScrolled(x, y, scrollX, delta);
+        }
+        syncContent();
+        return true;
+    }
+
+    private int scroll(Scroll scroll, double delta) {
+        int page = Math.max(1, scroll.clip().height() - CONTROL);
+        int step = minecraft.hasShiftDown() ? page : Math.min(page, (font.lineHeight + 2) * 2);
+        return Math.clamp(scroll.offset() - (int) Math.signum(delta) * step, 0, scroll.limit());
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (finishInput(super.mouseClicked(event, doubleClick))) {
+            return true;
+        }
+        if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+            return false;
+        }
+        return switch (view.active(layout)) {
+            case COMMENTS -> comments.mouseClicked(event, this);
+            case SELL -> {
+                if (overSlider(event.x(), event.y())) {
+                    sellDragging = true;
+                    sellSlider = PriceSlider.valueAt(sell.track(), event.x());
+                    syncContent();
+                    yield true;
+                }
+                yield false;
+            }
+            case LOTS -> clickLot(event.x(), event.y());
+            case PRICES -> false;
+        };
+    }
+
+    private boolean clickLot(double x, double y) {
+        int index = lots.scroll().rowAt(x, y, lots.rowHeight(), visibleListings.size());
+        if (index < 0) {
+            return false;
+        }
+        Listing listing = visibleListings.get(index);
+        Component message;
+        if (!inListingWorld(listing)) {
+            minecraft.keyboardHandler.setClipboard(listing.coords());
+            message = text("lot_copied", listing.coords());
+        } else if (BarrelHighlight.isShown(listing.pos())) {
+            BarrelHighlight.clear();
+            message = text("highlight_cleared");
+        } else {
+            BarrelHighlight.show(listing.pos());
+            minecraft.keyboardHandler.setClipboard(listing.coords());
+            message = text("highlighted", listing.coords());
+        }
+        if (minecraft.player != null) {
+            minecraft.player.sendOverlayMessage(message);
+        }
+        return true;
+    }
+
+    private boolean inListingWorld(Listing listing) {
+        return minecraft.level != null && PepeLand.isConnected() && listing.world().equals(PepeLand.worldId())
+                && listing.dimension().equals(minecraft.level.dimension().identifier().toString());
+    }
+
+    private boolean overSlider(double x, double y) {
+        return sell != null && sell.scroll().clip().contains(x, y) && PriceSlider.contains(sell.track(), x, y);
+    }
+
+    @Override
+    public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (sellDragging && sell.track() != null) {
+            sellSlider = PriceSlider.valueAt(sell.track(), event.x());
+            syncContent();
             return true;
         }
         return super.mouseDragged(event, dx, dy);
     }
 
     @Override
-    public boolean mouseReleased(net.minecraft.client.input.MouseButtonEvent event) {
-        if (sellDragging) {
+    public boolean mouseReleased(MouseButtonEvent event) {
+        if (sellDragging && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             sellDragging = false;
             return true;
         }
         return super.mouseReleased(event);
     }
 
-    private MutableComponent priceText(double perItem, int quantity) {
-        return PriceDisplay.format(perItem * quantity, currency);
-    }
-
-    private void drawChart(GuiGraphicsExtractor g, int mouseX, int mouseY) {
-        int x0 = left;
-        int y0 = chartTop + 16;
-        int w = WIDTH;
-        int h = 70;
-        g.text(font, Component.translatable("ppltrades.info.history"), left, chartTop, C_TEXT, false);
-        g.outline(x0, y0, w, h, C_BORDER);
-        if (history == null) {
-            g.centeredText(font, Component.translatable(historyFailed ? "ppltrades.info.load_failed" : "ppltrades.info.loading"),
-                    x0 + w / 2, y0 + h / 2 - 4, C_MUTED);
-            return;
+    private boolean finishInput(boolean handled) {
+        if (pending == null) {
+            return handled;
         }
-        if (history.isEmpty()) {
-            g.centeredText(font, Component.translatable("ppltrades.info.no_data"), x0 + w / 2, y0 + h / 2 - 4, C_MUTED);
-            return;
+        Runnable action = pending;
+        pending = null;
+        action.run();
+        if (minecraft.gui.screen() == this) {
+            syncContent();
         }
-        int unit = perStack ? stack.getMaxStackSize() : 1;
-        double lo = Double.MAX_VALUE;
-        double hi = 0;
-        for (Point p : history) {
-            lo = Math.min(lo, p.min() * unit);
-            hi = Math.max(hi, Math.max(p.median(), p.avg()) * unit);
-        }
-        if (hi - lo < 1e-9) {
-            hi = lo * 1.1 + 1e-6;
-            lo = lo * 0.9;
-        }
-        long t0 = history.get(0).t();
-        long t1 = Math.max(t0 + 1, history.get(history.size() - 1).t());
-        int px = x0 + 4;
-        int pw = w - 8;
-        int py = y0 + 4;
-        int ph = h - 8;
-        g.text(font, PriceDisplay.format(hi, currency), x0 + 3, y0 + 2, C_MUTED, false);
-        g.text(font, PriceDisplay.format(lo, currency), x0 + 3, y0 + h - 10, C_MUTED, false);
-
-        int prevMx = -1, prevMy = 0, prevLx = -1, prevLy = 0;
-        Point hover = null;
-        for (Point p : history) {
-            int x = chartCoordinate(px + (double) (p.t() - t0) / (t1 - t0) * pw, px, px + pw);
-            int my = chartCoordinate(py + ph - (p.median() * unit - lo) / (hi - lo) * ph, py, py + ph);
-            int ly = chartCoordinate(py + ph - (p.min() * unit - lo) / (hi - lo) * ph, py, py + ph);
-            if (x == INVALID_COORDINATE || my == INVALID_COORDINATE || ly == INVALID_COORDINATE) {
-                continue;
-            }
-            if (prevLx >= 0) {
-                line(g, prevLx, prevLy, x, ly, 0xFF555555, px, px + pw, py, py + ph);
-            }
-            if (prevMx >= 0) {
-                line(g, prevMx, prevMy, x, my, C_ACCENT, px, px + pw, py, py + ph);
-            }
-            g.fill(x - 1, my - 1, x + 2, my + 2, C_ACCENT);
-            prevMx = x;
-            prevMy = my;
-            prevLx = x;
-            prevLy = ly;
-            if (Math.abs(mouseX - x) <= 3 && mouseY >= y0 && mouseY <= y0 + h) {
-                hover = p;
-            }
-        }
-        if (history.size() == 1) {
-            g.text(font, Component.translatable("ppltrades.info.one_point"), x0 + w / 2 - 60, y0 + h - 10, C_MUTED, false);
-        }
-        if (hover != null) {
-            long ago = System.currentTimeMillis() / 1000 - hover.t();
-            Component tip = Component.translatable("ppltrades.info.point",
-                    ago(ago), priceText(hover.median(), unit), priceText(hover.min(), unit));
-            int tw = font.width(tip) + 6;
-            int tx = Math.min(mouseX + 6, x0 + w - tw);
-            g.fill(tx, mouseY - 14, tx + tw, mouseY - 2, 0xE0000000);
-            g.text(font, tip, tx + 3, mouseY - 12, C_TEXT, false);
-        }
-    }
-
-    private void drawListings(GuiGraphicsExtractor g, int mouseX, int mouseY) {
-        int y = listTop;
-        Component title = Component.translatable("ppltrades.info.listings");
-        g.text(font, title, left, y, C_TEXT, false);
-        if (listings == null) {
-            g.text(font, Component.translatable(listingsFailed ? "ppltrades.info.load_failed" : "ppltrades.info.loading"),
-                    left, y + 14, C_MUTED, false);
-            return;
-        }
-        // подпись после заголовка — по его реальной ширине (у разных языков она разная)
-        g.text(font, Component.translatable("ppltrades.info.listings_hint", listings.size()),
-                left + font.width(title) + 8, y, C_MUTED, false);
-        if (listings.isEmpty()) {
-            g.text(font, Component.translatable("ppltrades.info.no_data"), left, y + 14, C_MUTED, false);
-            return;
-        }
-        int unit = perStack ? stack.getMaxStackSize() : 1;
-        y += 12;
-        // колонки: ширина = max(заголовок, самое широкое значение) + отступ
-        Component hPrice = Component.translatable("ppltrades.info.col.price");
-        Component hCount = Component.translatable("ppltrades.info.col.count");
-        Component hCoords = Component.translatable("ppltrades.info.col.coords");
-        Component hSeller = Component.translatable("ppltrades.info.col.seller");
-        int wPrice = font.width(hPrice), wCount = font.width(hCount), wCoords = font.width(hCoords);
-        int wSeller = font.width(hSeller);
-        for (Listing l : listings) {
-            wPrice = Math.max(wPrice, font.width(priceText(l.price(), unit)));
-            wCount = Math.max(wCount, font.width(String.valueOf(l.count())));
-            wCoords = Math.max(wCoords, font.width(l.coords()));
-            wSeller = Math.max(wSeller, font.width(l.seller()));
-        }
-        wSeller = Math.min(wSeller, 90);
-        int xCount = left + wPrice + 10;
-        int xCoords = xCount + wCount + 10;
-        int xSeller = xCoords + wCoords + 10;
-        int xSign = xSeller + wSeller + 10;
-        g.text(font, hPrice, left, y, C_MUTED, false);
-        g.text(font, hCount, xCount, y, C_MUTED, false);
-        g.text(font, hCoords, xCoords, y, C_MUTED, false);
-        g.text(font, hSeller, xSeller, y, C_MUTED, false);
-        g.text(font, Component.translatable("ppltrades.info.col.sign"), xSign, y, C_MUTED, false);
-        y += ROW;
-        listScroll = Math.max(0, Math.min(listScroll, listings.size() - listRows));
-        long now = System.currentTimeMillis() / 1000;
-        for (int i = listScroll; i < Math.min(listings.size(), listScroll + listRows); i++) {
-            Listing l = listings.get(i);
-            boolean hovered = mouseX >= left && mouseX < left + WIDTH && mouseY >= y - 1 && mouseY < y + ROW - 1;
-            if (BarrelHighlight.isShown(l.pos())) { // подсвеченная сейчас бочка
-                g.fill(left - 2, y - 1, left + WIDTH + 2, y + ROW - 1, 0x402DD4BF);
-            }
-            if (hovered) {
-                g.fill(left - 2, y - 1, left + WIDTH + 2, y + ROW - 1, 0x30FFFFFF);
-            }
-            g.text(font, priceText(l.price(), unit), left, y, 0xFF55FFFF, false);
-            g.text(font, String.valueOf(l.count()), xCount, y, C_TEXT, false);
-            g.text(font, l.coords(), xCoords, y, C_TEXT, false);
-            g.text(font, font.plainSubstrByWidth(l.seller(), wSeller), xSeller, y, 0xFFFFD27F, false);
-            String age = ago(now - l.lastSeen()).getString();
-            int ageX = left + WIDTH - font.width(age);
-            g.text(font, font.plainSubstrByWidth(l.sign(), Math.max(0, ageX - xSign - 6)), xSign, y, C_MUTED, false);
-            g.text(font, age, ageX, y, 0xFF666666, false);
-            y += ROW;
-        }
-        if (listings.size() > listRows) {
-            g.text(font, Component.translatable("ppltrades.info.scroll", listScroll + 1,
-                    Math.min(listings.size(), listScroll + listRows), listings.size()), left, y + 1, 0xFF666666, false);
-        }
-    }
-
-    // --- ввод -------------------------------------------------------------------------------------
-
-    @Override
-    public boolean keyPressed(KeyEvent event) {
-        if (event.isConfirmation() && comments.submitFocused()) {
-            return true;
-        }
-        return super.keyPressed(event);
-    }
-
-    @Override
-    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        if (commentsOpen && comments.mouseScrolled(mouseX, mouseY, scrollY)) {
-            return true;
-        }
-        if (sellOpen && sellTrack != null && mouseY >= listTop && mouseY < panelBottom()) {
-            sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.scroll(sellSlider, scrollY);
-            return true;
-        }
-        if (!commentsOpen && !sellOpen && listings != null && mouseY >= listTop && mouseY < panelBottom()) {
-            listScroll -= (int) Math.signum(scrollY) * 3;
-            return true;
-        }
-        return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
-    }
-
-    @Override
-    public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
-        // сначала кнопки — ровно один раз (раньше super вызывался повторно и кнопки срабатывали дважды)
-        if (super.mouseClicked(event, doubleClick)) {
-            return true;
-        }
-        if (commentsOpen) {
-            return comments.mouseClicked(event, this);
-        }
-        if (sellOpen) {
-            if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && ru.sink_q.ppltrades.sign.PriceSlider.contains(sellTrack, event.x(), event.y())) {
-                sellDragging = true;
-                sellSlider = ru.sink_q.ppltrades.sign.PriceSlider.valueAt(sellTrack, event.x());
-                return true;
-            }
-            return false;
-        }
-        if (listings != null) {
-            int first = listTop + 12 + ROW;
-            int index = listScroll + (int) Math.floor((event.y() - first + 1) / ROW);
-            if (event.x() >= left && event.x() < left + WIDTH && event.y() >= first - 1
-                    && index >= listScroll && index < Math.min(listings.size(), listScroll + listRows)) {
-                Listing l = listings.get(index);
-                Component message;
-                if (BarrelHighlight.isShown(l.pos())) { // второй клик по тому же лоту — снять подсветку
-                    BarrelHighlight.clear();
-                    message = Component.translatable("ppltrades.info.highlight_cleared");
-                } else {
-                    BarrelHighlight.show(l.pos());
-                    minecraft.keyboardHandler.setClipboard(l.coords());
-                    message = Component.translatable("ppltrades.info.highlighted", l.coords());
-                }
-                if (minecraft.player != null) {
-                    minecraft.player.sendOverlayMessage(message);
-                }
-                return true;
-            }
-        }
-        return false;
+        return true;
     }
 
     @Override
@@ -822,11 +1136,65 @@ public final class ItemInfoScreen extends Screen {
         return false;
     }
 
-    // --- утилиты ----------------------------------------------------------------------------------
+    private void drawFit(GuiGraphicsExtractor g, Component text, int x, int y, int availableWidth, int color) {
+        if (availableWidth <= 0) {
+            return;
+        }
+        int w = font.width(text);
+        if (w <= availableWidth) {
+            g.text(font, text, x, y, color, false);
+            return;
+        }
+        float scale = availableWidth / (float) w;
+        g.pose().pushMatrix();
+        g.pose().translate(x, y + Math.round(font.lineHeight * (1 - scale) / 2));
+        g.pose().scale(scale);
+        g.text(font, text, 0, 0, color, false);
+        g.pose().popMatrix();
+    }
 
-    private static void panel(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2) {
-        g.fill(x1, y1, x2, y2, C_PANEL);
-        g.outline(x1, y1, x2 - x1, y2 - y1, C_BORDER);
+    private void drawTooltip(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        int line = font.lineHeight + 1;
+        int maxWidth = Math.max(1, Math.min(290, layout.panel().width() - 12));
+        var lines = hoverTip.stream().flatMap(text -> font.split(text, maxWidth).stream()).toList();
+        if (lines.isEmpty()) {
+            return;
+        }
+        int height = lines.size() * line;
+        float scale = Math.min(1f, Math.max(1, layout.panel().height() - 12) / (float) height);
+        int w = lines.stream().mapToInt(font::width).max().orElse(0);
+        Rect bounds = ItemInfoLayout.tooltip(layout.panel(), mouseX, mouseY,
+                (int) Math.ceil(w * scale) + 8, (int) Math.ceil(height * scale) + 8);
+        g.nextStratum();
+        surface(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), SURFACE, BORDER);
+        g.pose().pushMatrix();
+        g.pose().translate(bounds.x() + 4, bounds.y() + 4);
+        g.pose().scale(scale);
+        int y = 0;
+        for (FormattedCharSequence text : lines) {
+            g.text(font, text, 0, y, TEXT, false);
+            y += line;
+        }
+        g.pose().popMatrix();
+    }
+
+    private static void drawThumb(GuiGraphicsExtractor g, Scroll scroll) {
+        Rect thumb = scroll.thumb();
+        if (thumb.height() > 0) {
+            scrollbar(g, thumb.x(), scroll.clip().y(), scroll.clip().bottom(), thumb.y(), thumb.height(), false);
+        }
+    }
+
+    private static void scissor(GuiGraphicsExtractor g, Rect bounds) {
+        g.enableScissor(bounds.x(), bounds.y(), bounds.right(), bounds.bottom());
+    }
+
+    private static void fill(GuiGraphicsExtractor g, Rect bounds, int color) {
+        g.fill(bounds.x(), bounds.y(), bounds.right(), bounds.bottom(), color);
+    }
+
+    private static MutableComponent text(String name, Object... args) {
+        return Component.translatable("ppltrades.info." + name, args);
     }
 
     /** Линия из квадратиков 1x1 (в GUI нет примитива линии под углом). */

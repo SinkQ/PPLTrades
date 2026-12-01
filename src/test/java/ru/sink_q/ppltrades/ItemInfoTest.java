@@ -1,0 +1,342 @@
+package ru.sink_q.ppltrades;
+
+import com.mojang.blaze3d.font.GlyphInfo;
+import com.google.gson.JsonParser;
+import com.mojang.blaze3d.platform.InputConstants;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GlyphSource;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.font.TextRenderable;
+import net.minecraft.client.gui.font.glyphs.BakedGlyph;
+import net.minecraft.client.gui.font.glyphs.EffectGlyph;
+import net.minecraft.client.gui.navigation.FocusNavigationEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.locale.Language;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.FontDescription;
+import net.minecraft.network.chat.FormattedText;
+import net.minecraft.network.chat.Style;
+import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.util.RandomSource;
+import ru.sink_q.ppltrades.ItemInfoLayout.CommentLayout;
+import ru.sink_q.ppltrades.ItemInfoLayout.LotTable;
+import ru.sink_q.ppltrades.ItemInfoLayout.Metrics;
+import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
+import ru.sink_q.ppltrades.ItemInfoLayout.Scroll;
+import ru.sink_q.ppltrades.ItemInfoLayout.Section;
+import ru.sink_q.ppltrades.ItemInfoPrices.Data;
+import ru.sink_q.ppltrades.ItemInfoScreen.Range;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
+import ru.sink_q.ppltrades.TradeScreenTheme.ButtonStyle;
+import ru.sink_q.ppltrades.price.PriceStats;
+import ru.sink_q.ppltrades.price.PriceStats.Window;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+final class ItemInfoTest {
+    private static final int[] LOT_WIDTHS = {43, 44, 64, 45, 65, 32};
+
+    public static void main(String[] args) throws Exception {
+        Font font = layoutFont();
+        for (String locale : List.of("en_us", "ru_ru")) {
+            useTranslations(locale);
+            layout(font);
+            prices(font);
+        }
+        listingViewport();
+        listingSign();
+        commentsAndFocus(font);
+        themeStates();
+        System.out.println("ItemInfoTest: OK");
+    }
+
+    private static Metrics metrics(Font font, int identity, int action, int[] tabs) {
+        return new Metrics(font.lineHeight, identity, action, action,
+                ItemInfoPrices.preferredWidth(font::width), 325, tabs);
+    }
+
+    private static void layout(Font font) {
+        Metrics metrics = metrics(font, 205, 60, new int[]{40, 37, 90, 68});
+        ItemInfoLayout wide = ItemInfoLayout.fit(830, 480, metrics);
+        ItemInfoLayout narrow = ItemInfoLayout.fit(300, 400, metrics);
+        ItemInfoLayout low = ItemInfoLayout.fit(830, 160, metrics);
+        check(!wide.compact() && wide.sections().equals(List.of(Section.LOTS, Section.COMMENTS, Section.SELL)),
+                "Wide layout must have three work tabs alongside prices");
+        check(wide.panel().width() >= 560 && wide.panel().width() <= 600 && wide.panel().height() == 286,
+                "Wide panel must match the catalogue envelope");
+        check(wide.bodyTop() - wide.panel().y() == TradeScreenTheme.HEADER_HEIGHT
+                && wide.close().height() == TradeScreenTheme.CONTROL_HEIGHT, "Settings header dimensions drifted");
+        check(wide.prices().right() < wide.divider() && wide.work().x() > wide.divider()
+                && wide.prices().width() < wide.work().width(), "Work area must be wider and separate from prices");
+        check(wide.search().y() < wide.bodyTop() && wide.search().y() < wide.identity().bottom()
+                && wide.identity().right() < wide.search().x(), "Wide header actions should fit inline");
+        for (ItemInfoLayout compact : List.of(narrow, low)) {
+            check(compact.compact() && compact.sections().equals(List.of(Section.PRICES, Section.LOTS, Section.COMMENTS, Section.SELL)),
+                    "Small wide or tall narrow windows must expose four tabs");
+            check(compact.work().equals(compact.prices()) && compact.work().height() >= 18,
+                    "Compact sections must share a usable viewport");
+        }
+        ItemInfoLayout cramped = ItemInfoLayout.fit(182, 122, metrics(font, 1200, 101, new int[]{83, 60, 124, 74}));
+        check(cramped.search().y() >= cramped.identity().bottom() && cramped.search().bottom() < cramped.bodyTop(),
+                "Long header labels and actions must use separate rows");
+        for (ItemInfoLayout layout : List.of(wide, narrow, low, cramped)) {
+            check(layout.panel().contains(layout.close()) && layout.panel().contains(layout.identity())
+                    && layout.panel().contains(layout.search()) && layout.panel().contains(layout.site())
+                    && layout.panel().contains(layout.work()) && layout.panel().contains(layout.prices()),
+                    "A pane or header action crossed the frame");
+            int edge = layout.work().x();
+            for (Rect tab : layout.tabs()) {
+                check(layout.panel().contains(tab) && tab.x() >= edge && tab.bottom() <= layout.work().y(),
+                        "A tab overlaps another control or the scroll view");
+                edge = tab.right();
+            }
+        }
+        var longTitle = Component.literal("Очень длинное имя предмета из сборки ".repeat(8));
+        check(font.width(TradeScreenButton.elide(font, longTitle, cramped.identity().width()))
+                <= cramped.identity().width(), "Long title exceeds its reserved width");
+        var toolbar = ItemInfoPrices.Toolbar.fit(0, 152, font.lineHeight, 126, 40, 48);
+        check(toolbar.buttons().getFirst().y() > toolbar.title().bottom(), "Long toolbar caption overlaps the controls");
+        var axes = ItemInfoPrices.Chart.fit(new Rect(12, 50, 150, 72), 500);
+        check(axes.labels().right() < axes.plot().x() && axes.plot().width() > axes.labels().width(),
+                "Long mixed-currency axis labels crossed the plot");
+        var tip = ItemInfoLayout.tooltip(cramped.panel(), cramped.panel().right() - 1,
+                cramped.panel().y() + 1, 500, 42);
+        check(cramped.panel().contains(tip), "Chart tooltip escaped the panel");
+
+        var openedWide = new ItemInfoScreen.ViewState(false, PriceCurrency.DIAMONDS);
+        var openedNarrow = new ItemInfoScreen.ViewState(false, PriceCurrency.DIAMONDS);
+        openedWide.open(wide);
+        openedNarrow.open(narrow);
+        check(openedWide.active(wide) == Section.LOTS && openedNarrow.active(narrow) == Section.PRICES,
+                "Wrong initial tab on wide or compact layout");
+        check(!narrow.showsPrices(Section.COMMENTS) && wide.showsPrices(Section.COMMENTS),
+                "Compact prices widgets must hide on other tabs while wide prices stay visible");
+        openedWide.select(Section.COMMENTS);
+        openedWide.range = Range.MONTH;
+        openedWide.perStack = true;
+        openedWide.currency = PriceCurrency.MIXED;
+        openedWide.open(narrow);
+        check(openedWide.active(narrow) == Section.COMMENTS && openedWide.range == Range.MONTH
+                && openedWide.perStack && openedWide.currency == PriceCurrency.MIXED, "Resize lost the user's choices");
+        openedWide.select(Section.PRICES);
+        openedWide.open(wide);
+        check(openedWide.active(wide) == Section.COMMENTS && openedWide.active(narrow) == Section.PRICES,
+                "Expanding compact Prices lost the previous wide work tab or compact selection");
+    }
+
+    private static void prices(Font font) {
+        int line = font.lineHeight;
+        var old = new PriceStats(7, 10, 9, 10);
+        var current = new PriceStats(12.25, 16.5, 14.5, 13);
+        var trends = Map.of(Window.HOUR, new PriceStats.Trend(current, old), Window.WEEK, new PriceStats.Trend(old, null));
+        var empty = ItemInfoPrices.table(Map.of(Window.HOUR, new PriceStats.Trend(null, old)),
+                1, PriceCurrency.DIAMONDS, 205, line, font::width);
+        check(empty.rows().isEmpty() && empty.height() == line, "No current prices should use one short line");
+        var table = ItemInfoPrices.table(trends, 64, PriceCurrency.MIXED, 206, line, font::width);
+        check(table.rows().size() == 3 && table.rows().get(1).values().get(1).getFirst().getString().equals("—"),
+                "One row per window is required, including a dash where that window is missing");
+        var hourly = table.rows().getFirst();
+        check(hourly.values().get(1).size() >= 2
+                && hourly.values().get(1).stream().anyMatch(value -> value.getString().startsWith("+ "))
+                && hourly.values().get(1).stream().anyMatch(value -> value.getString().contains("%"))
+                && hourly.height() >= hourly.values().get(1).size() * line + 5,
+                "Mixed price denominations and median change must fit inside the same period row");
+        check(table.columns().getLast().right() <= 206 && table.height() > table.headerHeight(),
+                "Summary columns did not fit their width");
+        var one = Data.history(true, false, 1);
+        check(one == Data.SINGLE_POINT && one.height(line, 72) > 72, "Single point must include its separate status");
+        check(Data.history(false, false, -1) == Data.UNSUPPORTED && Data.history(true, true, -1) == Data.FAILED
+                && Data.history(true, false, -1) == Data.LOADING && Data.history(true, false, 0) == Data.EMPTY,
+                "Missing key, error, loading and empty history must be distinct");
+        for (Data state : List.of(Data.EMPTY, Data.FAILED, Data.LOADING, Data.UNSUPPORTED)) {
+            check(state.height(line, 72) == line, "A chart placeholder consumed plot height");
+        }
+    }
+
+    private static void listingViewport() {
+        Rect pane = new Rect(233, 80, 337, 162);
+        LotTable empty = LotTable.fit(pane, 9, 320, LOT_WIDTHS, 0, 5000);
+        check(empty.headings().height() == 0 && empty.scroll().limit() == 0
+                && empty.scroll().rowAt(empty.scroll().clip().x(), empty.scroll().clip().y(), empty.rowHeight(), 0) == -1,
+                "Empty listings must have no table header, scroll or clickable rows");
+        LotTable one = LotTable.fit(pane, 9, 320, LOT_WIDTHS, 1, Integer.MAX_VALUE);
+        Rect body = one.scroll().clip();
+        check(one.scroll().offset() == 0 && one.scroll().rowAt(body.x(), body.y(), one.rowHeight(), 1) == 0
+                && one.scroll().rowAt(body.x(), body.y() + one.rowHeight(), one.rowHeight(), 1) == -1,
+                "Only the one actual listing should be clickable");
+        LotTable longList = LotTable.fit(pane, 9, 320, LOT_WIDTHS, 500, Integer.MAX_VALUE);
+        Scroll scroll = longList.scroll();
+        check(longList.headings().equals(one.headings()) && scroll.offset() == scroll.limit()
+                && scroll.rowAt(body.x(), body.bottom() - 0.5, longList.rowHeight(), 500) == 499
+                && scroll.rowAt(body.x(), body.y() - 1, longList.rowHeight(), 500) == -1
+                && scroll.rowAt(body.right(), body.y(), longList.rowHeight(), 500) == -1
+                && scroll.rowAt(body.x(), body.bottom(), longList.rowHeight(), 500) == -1,
+                "Fixed headings, last listing or clipped hit regions are wrong");
+        LotTable compact = LotTable.fit(new Rect(10, 40, 155, 43), 9, 320, LOT_WIDTHS, 4, 0);
+        check(compact.stacked() && compact.scroll().clip().height() > 0
+                && compact.columns().get(4).right() <= compact.scroll().clip().right(),
+                "Low compact listings must fit headers and have a scrollable body");
+    }
+
+    private static void commentsAndFocus(Font font) {
+        var compactStatus = CommentLayout.fit(new Rect(10, 72, 155, 60), font.lineHeight, 58, 70, 54, 105);
+        check(compactStatus.status().height() == font.lineHeight && compactStatus.feed().height() >= font.lineHeight,
+                "Compact comments must fit a visible status message and the feed");
+        Rect shortPane = new Rect(10, 72, 155, 43);
+        Rect widePane = new Rect(250, 75, 318, 212);
+        for (Rect pane : List.of(shortPane, widePane)) {
+            var layout = CommentLayout.fit(pane, font.lineHeight, 58, 70, 54, 105);
+            check(pane.contains(layout.input()) && pane.contains(layout.send()) && pane.contains(layout.refresh())
+                    && pane.contains(layout.confirm()) && layout.feed().height() >= font.lineHeight,
+                    "Comments need a reachable composer, refresh, confirmation and feed even when short");
+            Scroll scroll = new Scroll(ItemInfoLayout.scrollContent(layout.feed()), 180 * 31, Integer.MAX_VALUE);
+            check(scroll.y(180 * 31) == layout.feed().bottom() && scroll.clip().bottom() < layout.input().y(),
+                    "Long feed must reach the last comment without moving the composer");
+        }
+
+        ItemCommentsPane discussion = new ItemCommentsPane(null);
+        var widgets = new ArrayList<AbstractWidget>();
+        discussion.init(font, widgets::add);
+        discussion.layout(false, widePane);
+        String draft = "Черновик, который должен пережить смену вкладки и размера";
+        ((EditBox) widgets.getFirst()).setValue(draft);
+        discussion.layout(true, widePane);
+        discussion.layout(false, shortPane);
+        widgets.clear();
+        discussion.init(font, widgets::add);
+        discussion.layout(true, shortPane);
+        var edit = (EditBox) widgets.getFirst();
+        check(draft.equals(discussion.draft()) && draft.equals(edit.getValue()),
+                "Rebuilt composer did not restore the draft captured by its responder");
+
+        var card = new ItemCommentsPane.Card(1, null, new UUID(0, 1), "Alex", 1, draft, List.of());
+        var wideCard = card.wrap(font, 240);
+        var narrowCard = wideCard.wrap(font, 68);
+        check(narrowCard.text().equals(draft) && narrowCard.height(font.lineHeight + 1) > wideCard.height(font.lineHeight + 1)
+                && narrowCard.wrap(font, 240).lines().size() == wideCard.lines().size(),
+                "Comment reflow must wrap the original message at each width");
+
+        var button = new TradeScreenButton(font, Component.literal("Action"), ButtonStyle.STANDARD,
+                () -> { throw new AssertionError("Hidden button ran"); });
+        var clip = new Rect(10, 12, 155, 40);
+        Scroll controls = new Scroll(clip, 200, 0);
+        var click = new MouseButtonEvent(12, 16, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_LEFT, 0));
+        var focus = new FocusNavigationEvent.InitialFocus();
+        Rect buttonBounds = new Rect(10, 13, 55, 18);
+        button.place(buttonBounds, controls.accepts(buttonBounds, false));
+        check(button.nextFocusPath(focus) == null && !button.mouseClicked(click, false),
+                "An inactive tab's control accepted a focus or click");
+        Rect clipped = new Rect(10, 10, 55, 18);
+        button.place(clipped, controls.accepts(clipped, true));
+        check(button.nextFocusPath(focus) == null && !button.mouseClicked(click, false),
+                "A partially clipped control accepted a focus or click");
+        button.place(buttonBounds, controls.accepts(buttonBounds, true));
+        check(button.nextFocusPath(focus) != null && button.isMouseOver(12, 16), "Visible control cannot be reached");
+    }
+
+    private static void listingSign() {
+        var listing = JsonParser.parseString("{\"signs\":[[\"Other shop\"],[\"Actual shop\"]]}").getAsJsonObject();
+        check(ItemInfoScreen.listingSign(listing).get(0).getAsString().equals("Other shop"),
+                "Legacy listings without an index should keep their first sign");
+        listing.addProperty("signIndex", 1);
+        check(ItemInfoScreen.listingSign(listing).get(0).getAsString().equals("Actual shop"),
+                "The UI must display the sign that was used to parse the offer");
+        listing.addProperty("signIndex", 1.5);
+        check(ItemInfoScreen.listingSign(listing).isEmpty(), "An invalid index must not misattribute the listing");
+    }
+
+    private static void themeStates() {
+        var tab = TradeScreenTheme.buttonColors(ButtonStyle.NAV, true, false, true, false);
+        var idle = TradeScreenTheme.buttonColors(ButtonStyle.NAV, false, false, true, false);
+        var hover = TradeScreenTheme.buttonColors(ButtonStyle.NAV, false, true, true, false);
+        var action = TradeScreenTheme.buttonColors(ButtonStyle.PRIMARY, false, false, true, false);
+        var disabled = TradeScreenTheme.buttonColors(ButtonStyle.PRIMARY, false, false, false, false);
+        var closeHover = TradeScreenTheme.buttonColors(ButtonStyle.CLOSE, false, true, true, false);
+        check(tab.fill() == action.fill() && tab.fill() == TradeScreenTheme.ACCENT
+                && tab.text() == TradeScreenTheme.ACCENT_INK && idle.fill() >>> 24 == 0 && hover.fill() >>> 24 == 255,
+                "Navigation must use the shared settings states");
+        check(disabled.fill() != action.fill() && closeHover.border() == TradeScreenTheme.WARNING_BORDER,
+                "Disabled actions and the close hover must be visually distinguishable");
+        check(TradeScreenTheme.highlightFill(true, false) != TradeScreenTheme.SURFACE,
+                "Priced slots need a tinted background");
+    }
+
+    private static void useTranslations(String locale) throws Exception {
+        Map<String, String> strings = new HashMap<>();
+        try (var stream = ItemInfoTest.class.getResourceAsStream("/assets/ppltrades/lang/" + locale + ".json")) {
+            check(stream != null, "Missing translation " + locale);
+            Language.loadFromJson(stream, strings::put);
+        }
+        Language.inject(new Language() {
+            @Override
+            public String getOrDefault(String key, String fallback) {
+                return strings.getOrDefault(key, DEFAULT_INSTANCE.getOrDefault(key, fallback));
+            }
+
+            @Override
+            public boolean has(String key) {
+                return strings.containsKey(key) || DEFAULT_INSTANCE.has(key);
+            }
+
+            @Override
+            public boolean isDefaultRightToLeft() {
+                return false;
+            }
+
+            @Override
+            public FormattedCharSequence getVisualOrder(FormattedText text) {
+                return DEFAULT_INSTANCE.getVisualOrder(text);
+            }
+        });
+    }
+
+    // Deterministic glyph advances exercise the real wrapping and EditBox without graphics resources or a client.
+    private static Font layoutFont() {
+        BakedGlyph glyph = new BakedGlyph() {
+            @Override
+            public GlyphInfo info() {
+                return GlyphInfo.simple(6);
+            }
+
+            @Override
+            public TextRenderable.Styled createGlyph(float x, float y, int color, int shadow, Style style,
+                                                     float bold, float shadowOffset) {
+                throw new AssertionError("Layout test must not render glyphs");
+            }
+        };
+        GlyphSource source = new GlyphSource() {
+            @Override
+            public BakedGlyph getGlyph(int codePoint) {
+                return glyph;
+            }
+
+            @Override
+            public BakedGlyph getRandomGlyph(RandomSource random, int codePoint) {
+                return glyph;
+            }
+        };
+        return new Font(new Font.Provider() {
+            @Override
+            public GlyphSource glyphs(FontDescription font) {
+                return source;
+            }
+
+            @Override
+            public EffectGlyph effect() {
+                throw new AssertionError("Layout test must not render effects");
+            }
+        });
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+}

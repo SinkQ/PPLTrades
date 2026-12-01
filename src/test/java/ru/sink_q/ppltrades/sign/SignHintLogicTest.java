@@ -23,6 +23,13 @@ public final class SignHintLogicTest {
     // --- строка цены ------------------------------------------------------------------------------
 
     private static void parser() {
+        var partial = "Скидка: 1 шт - 40 алм / сегодня";
+        var parsed = SignOfferParser.parse(List.of(partial));
+        equal("Скидка: 1 шт - 35 алм / сегодня", SignHintPanel.replaceOffer(partial, parsed, "1 шт - 35 алм"),
+                "price replacement preserves text surrounding the offer");
+        check(SignHintPanel.blankSign(new String[]{"", " ", "", ""})
+                        && !SignHintPanel.blankSign(new String[]{"", "", "Цена по договорённости", ""}),
+                "whole-sign fill is available only when there is no existing text");
         offer(List.of("Незеритовый", "слиток", "1 шт. - 32 алм", "fxshame"), 2, 1, Unit.PIECE, 32, Currency.DIAMOND, Form.FULL);
         offer(List.of("Незерит", "1ШТ - 42 алм", "", "Nedsy"), 1, 1, Unit.PIECE, 42, Currency.DIAMOND, Form.FULL);
         offer(List.of("Незерит", "Незеритовый", "42алм/шт.", "MrCubicko"), 2, 1, Unit.PIECE, 42, Currency.DIAMOND, Form.FULL);
@@ -116,6 +123,15 @@ public final class SignHintLogicTest {
     // --- рекомендация -----------------------------------------------------------------------------
 
     private static void advisor() {
+        var marketData = new SignMarket.Data();
+        var pos = new net.minecraft.core.BlockPos(1, 64, 2);
+        long now = System.currentTimeMillis() / 1000;
+        marketData.listings = List.of(
+                new SignMarket.Listing(3, 64, now, "Seller1", "abc", "minecraft:overworld", 1, 64, 2, 1),
+                new SignMarket.Listing(3, 64, now, "Seller2", "def", "minecraft:overworld", 1, 64, 2, 1));
+        var scopedLots = SignMarket.lots(marketData, pos, "abc", "minecraft:overworld");
+        check(scopedLots.getFirst().sameBarrel() && !scopedLots.getLast().sameBarrel(),
+                "A competitor at identical coordinates in another world is not the player's barrel");
         // незеритовые слитки из реальных лотов: 32, 39, 40, 41, 42, 42, 45, 48, 48, 48, 50, 54
         List<Lot> lots = new ArrayList<>();
         for (double p : new double[]{32, 39, 40, 41, 42, 42, 45, 48, 48, 48, 50, 54}) {

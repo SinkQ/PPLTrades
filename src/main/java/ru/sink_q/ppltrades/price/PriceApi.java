@@ -197,6 +197,10 @@ public final class PriceApi {
      * колбэк вызывается в игровом потоке; при ошибке — с null.
      */
     public static void fetchJson(String pathAndQuery, java.util.function.Consumer<JsonObject> onDone) {
+        if (PpltradesConfig.activeApiUrl().isEmpty()) {
+            Minecraft.getInstance().execute(() -> onDone.accept(null));
+            return;
+        }
         EXECUTOR.execute(() -> {
             JsonObject result = null;
             try {
@@ -729,12 +733,14 @@ public final class PriceApi {
     }
 
     /**
-     * GET {@code /v1/comments?key=...[&before=...]}. Колбэк в игровом потоке:
+     * GET {@code /v1/comments?key=...[&before=...]}. Для следующей страницы передаётся адрес первой.
+     * Колбэк в игровом потоке:
      * адрес ответившего бэкенда и JSON (HTTP 200) либо {@code (null, null)} при ошибке.
      */
-    public static void fetchComments(String key, Long before, BiConsumer<String, JsonObject> onDone) {
+    public static void fetchComments(String key, Long before, String pinnedBase, BiConsumer<String, JsonObject> onDone) {
         java.util.Objects.requireNonNull(onDone, "onDone");
-        if (key == null || key.isEmpty()) {
+        if (key == null || key.isEmpty() || before != null && pinnedBase == null
+                || !COMMENTS_PREVIEW && PpltradesConfig.activeApiUrl().isEmpty()) {
             Minecraft.getInstance().execute(() -> onDone.accept(null, null));
             return;
         }
@@ -745,7 +751,7 @@ public final class PriceApi {
             JsonObject result = null;
             try {
                 java.util.function.Function<String, HttpRequest> req = base -> request(base, path).GET().build();
-                ApiTransport.Response received = COMMENTS_PREVIEW ? ApiTransport.sendPreview(req) : send(null, req);
+                ApiTransport.Response received = COMMENTS_PREVIEW ? ApiTransport.sendPreview(req) : send(pinnedBase, req);
                 HttpResponse<String> response = received.http();
                 if (response.statusCode() == 200) {
                     result = parseObject(response.body());

@@ -30,9 +30,15 @@ public final class PriceSlider {
         double[] at = {PriceAdvisor.FAST_AT, PriceAdvisor.OPTIMAL_AT, PriceAdvisor.MAX_AT};
         for (int i = 0; i < 3; i++) {
             int tx = x0 + (int) Math.round(at[i] * w);
-            Component label = Component.translatable(keys[i]);
+            int left = i == 0 ? x : x0 + (int) Math.round((at[i - 1] + at[i]) / 2 * w) + 1;
+            int right = i == at.length - 1 ? x + width
+                    : x0 + (int) Math.round((at[i] + at[i + 1]) / 2 * w) - 1;
+            String label = Component.translatable(keys[i]).getString();
+            if (font.width(label) > right - left) {
+                label = font.plainSubstrByWidth(label, Math.max(0, right - left - font.width("…"))) + "…";
+            }
             int lw = font.width(label);
-            int lx = Math.max(x, Math.min(x + width - lw, tx - lw / 2));
+            int lx = Math.max(left, Math.min(right - lw, tx - lw / 2));
             boolean near = Math.abs(value - at[i]) < 0.04;
             g.text(font, label, lx, y, near ? C_ACCENT : C_MUTED, false);
             g.fill(tx, trackY - 3, tx + 1, trackY + 4, near ? C_ACCENT : 0xFF8A949E);
@@ -47,6 +53,10 @@ public final class PriceSlider {
         int kx = x0 + (int) Math.round(value * w);
         g.fill(kx - 2, trackY - 4, kx + 3, trackY + 6, 0xFF000000);
         g.fill(kx - 1, trackY - 3, kx + 2, trackY + 5, highlight ? 0xFFFFFFFF : 0xFFD8DEE4);
+        return trackBounds(x, y, width);
+    }
+
+    public static int[] trackBounds(int x, int y, int width) {
         return new int[]{x, y + 9, width, 12};
     }
 

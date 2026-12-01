@@ -10,8 +10,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractWidget;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.renderer.RenderPipelines;
@@ -21,6 +20,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Util;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.ItemInfoLayout.CommentLayout;
+import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
+import ru.sink_q.ppltrades.ItemInfoLayout.Scroll;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -35,15 +37,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
+import static ru.sink_q.ppltrades.TradeScreenTheme.*;
+
 /** Лента обсуждения конкретного товара. Все изменения интерфейса — в игровом потоке. */
 final class ItemCommentsPane {
     private static final int MAX_TEXT = 280;
     private static final int PAGE_SIZE = 30;
     private static final int MAX_COMMENTS = PAGE_SIZE * 6;
-    private static final int TEXT = 0xFFE6E6E6;
-    private static final int MUTED = 0xFFA0A0A0;
-    private static final int ACCENT = 0xFF53DCCE;
-    private static final int ERROR = 0xFFFF8585;
     private static final int FLAG_SIZE = 16;
     private static final Pattern NICK = Pattern.compile("[A-Za-z0-9_]{1,16}");
     private static final Pattern UUID_TEXT = Pattern.compile(
@@ -51,9 +51,14 @@ final class ItemCommentsPane {
 
     private record ReportTarget(String source, long id) {}
 
-    private record Card(long id, String source, UUID author, String nick, long createdAt, List<FormattedCharSequence> lines) {
-        int height() {
-            return Math.max(31, 19 + lines.size() * 10);
+    record Card(long id, String source, UUID author, String nick, long createdAt, String text,
+                List<FormattedCharSequence> lines) {
+        Card wrap(Font font, int width) {
+            return new Card(id, source, author, nick, createdAt, text, font.split(Component.literal(text), width));
+        }
+
+        int height(int line) {
+            return Math.max(31, 19 + lines.size() * line);
         }
     }
 
@@ -88,14 +93,18 @@ final class ItemCommentsPane {
     private final Map<UUID, CompletableFuture<Identifier>> heads = new HashMap<>();
     private final Set<ReportTarget> reported = new HashSet<>();
     private Font font;
-    private EditBox input;
-    private Button send, refresh, older, confirm;
+    private TradeEditBox input;
+    private TradeScreenButton send, refresh, older, confirm;
     private List<FormattedCharSequence> noticeLines = List.of();
     private String draft = "";
     private String feedback;
     private boolean feedbackError, visible, loaded, loading, sending, loadFailed;
     private Long nextBefore;
-    private int left, width, top, composerY, scroll;
+    private String feedSource;
+    private CommentLayout layout;
+    private int wrapWidth = -1;
+    private int scroll;
+    private int noticeScroll;
 
     ItemCommentsPane(String key) {
         this.key = key;
@@ -103,27 +112,24 @@ final class ItemCommentsPane {
 
     void init(Font font, Consumer<AbstractWidget> add) {
         this.font = font;
-        input = new EditBox(font, 0, 0, 50, 18, label("hint"));
+        wrapWidth = -1;
+        input = new TradeEditBox(font, 0, 0, 50, 18, label("hint"));
         input.setMaxLength(MAX_TEXT * 2);
-        input.setHint(label("hint"));
-        input.setValue(draft);
-        input.setResponder(value -> {
-            draft = value;
-            feedback = null;
-            updateControls();
-        });
-        send = Button.builder(label("send"), b -> submit()).bounds(0, 0, 80, 18).build();
-        refresh = Button.builder(label("refresh"), b -> load(null)).bounds(0, 0, 70, 16).build();
-        older = Button.builder(label("more"), b -> {
+        input.setHint(label("hint").copy().withColor(MUTED));
+        input.setValue(draft());
+        input.setResponder(this::setDraft);
+        send = button("send", ButtonStyle.PRIMARY, this::submit);
+        refresh = button("refresh", ButtonStyle.STANDARD, () -> load(null));
+        older = button("more", ButtonStyle.STANDARD, () -> {
             if (nextBefore != null) {
                 load(nextBefore);
             }
-        }).bounds(0, 0, 58, 16).build();
-        confirm = Button.builder(label("confirm"), b -> {
+        });
+        confirm = button("confirm", ButtonStyle.PRIMARY, () -> {
             Notice.confirm();
             updateControls();
             load(null);
-        }).bounds(0, 0, 108, 20).build();
+        });
         add.accept(input);
         add.accept(send);
         add.accept(refresh);
@@ -131,59 +137,76 @@ final class ItemCommentsPane {
         add.accept(confirm);
     }
 
-    void layout(boolean show, int x, int w, int tabsY, int bottom) {
-        left = x;
-        width = w;
-        top = tabsY + 22;
-        composerY = bottom - 24;
+    private TradeScreenButton button(String name, ButtonStyle style, Runnable action) {
+        Component text = label(name);
+        TradeScreenButton button = new TradeScreenButton(font, text, style, action);
+        button.setTooltip(Tooltip.create(text));
+        return button;
+    }
+
+    String draft() {
+        return draft;
+    }
+
+    void setDraft(String value) {
+        draft = value;
+        feedback = null;
+        updateControls();
+    }
+
+    void layout(boolean show, Rect pane) {
         visible = show;
-        if (!show) {
-            input.setFocused(false);
+        layout = CommentLayout.fit(pane, font.lineHeight, controlWidth("send"), controlWidth("refresh"),
+                controlWidth("more"), controlWidth("confirm"));
+        int nextWidth = Math.max(1, ItemInfoLayout.scrollContent(layout.feed()).width() - 38);
+        if (nextWidth != wrapWidth) {
+            wrapWidth = nextWidth;
+            cards.replaceAll(card -> card.wrap(font, wrapWidth));
+            noticeLines = font.split(label("notice"), Math.max(1, pane.width() - 20));
         }
-        input.setX(x);
-        input.setY(composerY);
-        input.setWidth(w - 86);
-        send.setX(x + w - 80);
-        send.setY(composerY);
-        refresh.setX(x + w - 70);
-        refresh.setY(tabsY);
-        older.setX(x + w - 134);
-        older.setY(tabsY);
-        if (show && key != null && !Notice.confirmed) {
-            noticeLines = font.split(label("notice"), w - 16);
-            confirm.setX(x + (w - confirm.getWidth()) / 2);
-            confirm.setY(Math.min(composerY, top + 23 + noticeLines.size() * 10));
-        }
+        input.setX(layout.input().x());
+        input.setY(layout.input().y());
+        input.setWidth(layout.input().width());
+        input.setHeight(layout.input().height());
+        scroll = feedScroll().offset();
+        noticeScroll = noticeScroll().offset();
         updateControls();
         if (show && !loaded && !loadFailed) {
             load(null);
         }
     }
 
+    private int controlWidth(String key) {
+        return font.width(label(key)) + 14;
+    }
+
     private void updateControls() {
-        if (send == null) {
+        if (layout == null || send == null) {
             return;
         }
-        boolean feedVisible = visible && Notice.confirmed;
-        confirm.visible = visible && !feedVisible && key != null;
+        boolean feedVisible = visible && key != null && Notice.confirmed;
+        confirm.place(layout.confirm(), visible && !feedVisible && key != null);
         confirm.active = confirm.visible;
-        input.visible = send.visible = refresh.visible = feedVisible;
-        older.visible = feedVisible && nextBefore != null && cards.size() < MAX_COMMENTS;
-        refresh.active = feedVisible && key != null && !loading && !sending;
-        older.active = refresh.active;
-        input.setEditable(key != null && !sending);
-        send.active = feedVisible && key != null && !loading && !sending && validText(draft.strip());
+        input.visible = feedVisible && layout.input().height() > 0 && layout.input().width() > 0;
+        send.place(layout.send(), feedVisible);
+        refresh.place(layout.refresh(), feedVisible);
+        older.place(layout.older(), feedVisible && nextBefore != null && cards.size() < MAX_COMMENTS);
+        refresh.active = refresh.visible && !loading && !sending;
+        older.active = older.visible && !loading && !sending;
+        input.active = input.visible;
+        input.setEditable(input.visible && !sending);
+        send.active = send.visible && !loading && !sending && validText(draft().strip());
     }
 
     private void load(Long before) {
-        if (!visible || !Notice.confirmed || key == null || loading || sending) {
+        if (!visible || key == null || !Notice.confirmed || loading || sending) {
             return;
         }
         loading = true;
         loadFailed = false;
         feedback = null;
         updateControls();
-        PriceApi.fetchComments(key, before, (source, json) -> {
+        PriceApi.fetchComments(key, before, before == null ? null : feedSource, (source, json) -> {
             loading = false;
             try {
                 if (source == null || json == null || !key.equals(string(json, "key"))) {
@@ -211,6 +234,7 @@ final class ItemCommentsPane {
                 if (before == null) {
                     cards.clear();
                     scroll = 0;
+                    feedSource = source;
                 }
                 cards.addAll(page.subList(0, Math.min(page.size(), MAX_COMMENTS - cards.size())));
                 nextBefore = next;
@@ -223,7 +247,7 @@ final class ItemCommentsPane {
     }
 
     boolean submitFocused() {
-        if (visible && Notice.confirmed && input.isFocused()) {
+        if (input.visible && input.isFocused()) {
             submit();
             return true;
         }
@@ -236,7 +260,7 @@ final class ItemCommentsPane {
         }
         sending = true;
         updateControls();
-        PriceApi.postComment(key, draft.strip(), (status, json) -> {
+        PriceApi.postComment(key, draft().strip(), (status, json) -> {
             sending = false;
             Card posted = null;
             if (status == 201 && json != null) {
@@ -289,7 +313,7 @@ final class ItemCommentsPane {
                     + "-" + uuid.substring(16, 20) + "-" + uuid.substring(20);
         }
         return new Card(positive(object.get("id")), source, UUID.fromString(uuid), nick, positive(object.get("createdAt")),
-                font.split(Component.literal(text.replace('\u00a7', '\uFFFD')), width - 42));
+                text.replace('\u00a7', '\uFFFD'), List.of()).wrap(font, wrapWidth);
     }
 
     private static long positive(JsonElement value) {
@@ -319,32 +343,44 @@ final class ItemCommentsPane {
                 || Character.getType(c) == Character.PARAGRAPH_SEPARATOR);
     }
 
-    private int feedBottom() {
-        return composerY - 15;
+    private int lineStep() {
+        return font.lineHeight + 1;
     }
 
-    private int totalHeight() {
-        return cards.stream().mapToInt(Card::height).sum();
+    private Scroll feedScroll() {
+        return new Scroll(ItemInfoLayout.scrollContent(layout.feed()),
+                cards.stream().mapToInt(card -> card.height(lineStep())).sum(), scroll);
     }
 
-    private int scrollLimit() {
-        return Math.max(0, totalHeight() - Math.max(0, feedBottom() - top));
+    private Scroll noticeScroll() {
+        Rect pane = Rect.edges(layout.feed().x(), layout.refresh().y(), layout.feed().right(), layout.confirm().y() - 4);
+        return new Scroll(ItemInfoLayout.scrollContent(pane), 24 + noticeLines.size() * lineStep(), noticeScroll);
     }
 
     boolean mouseScrolled(double x, double y, double delta) {
-        if (!visible || !Notice.confirmed || x < left || x >= left + width || y < top || y >= feedBottom() || delta == 0) {
+        if (!visible || key == null || delta == 0) {
             return false;
         }
-        scroll = Math.clamp(scroll - (int) Math.signum(delta) * 25, 0, scrollLimit());
+        boolean feed = Notice.confirmed;
+        Scroll view = feed ? feedScroll() : noticeScroll();
+        if (!view.clip().contains(x, y)) {
+            return false;
+        }
+        int step = Math.min(25, Math.max(1, view.clip().height() - 2));
+        int next = Math.clamp(view.offset() - (int) Math.signum(delta) * step, 0, view.limit());
+        if (feed) {
+            scroll = next;
+        } else {
+            noticeScroll = next;
+        }
         return true;
     }
 
     boolean mouseClicked(MouseButtonEvent event, Screen parent) {
-        if (!visible || !Notice.confirmed || event.button() != InputConstants.MOUSE_BUTTON_LEFT
-                || event.y() < top || event.y() >= feedBottom()) {
+        if (!visible || key == null || !Notice.confirmed || event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
-        Card card = flagUnder(event.x(), event.y());
+        Card card = flagUnder(feedScroll(), event.x(), event.y());
         if (card == null) {
             return false;
         }
@@ -364,15 +400,17 @@ final class ItemCommentsPane {
         return card.source() != null && !card.author().equals(Minecraft.getInstance().getUser().getProfileId());
     }
 
-    private int flagX() {
-        return left + width - FLAG_SIZE - 8;
+    private int flagX(Rect clip) {
+        return clip.right() - FLAG_SIZE - 5;
     }
 
-    private Card flagUnder(double x, double y) {
-        if (x < flagX() || x >= flagX() + FLAG_SIZE || y < top || y >= feedBottom()) {
+    private Card flagUnder(Scroll view, double x, double y) {
+        Rect clip = view.clip();
+        int flagX = flagX(clip);
+        if (!clip.contains(x, y) || x < flagX || x >= flagX + FLAG_SIZE) {
             return null;
         }
-        int row = top - Math.clamp(scroll, 0, scrollLimit());
+        int row = view.y(0);
         for (Card card : cards) {
             if (row + 2 > y) {
                 break;
@@ -380,66 +418,52 @@ final class ItemCommentsPane {
             if (y < row + 2 + FLAG_SIZE && canReport(card)) {
                 return card;
             }
-            row += card.height();
+            row += card.height(lineStep());
         }
         return null;
     }
 
     void draw(GuiGraphicsExtractor g, int mouseX, int mouseY) {
         if (key == null) {
-            g.centeredText(font, label("unsupported"), left + width / 2, top + 12, MUTED);
+            Rect bounds = layout.refresh();
+            g.text(font, TradeScreenButton.elide(font, label("unsupported"), layout.input().width() + layout.send().width()),
+                    bounds.x(), bounds.y(), MUTED, false);
             return;
         }
         if (!Notice.confirmed) {
             drawNotice(g);
             return;
         }
-        String status = sending ? "sending" : feedback != null ? feedback
-                : loadFailed && !cards.isEmpty() ? "load_failed" : loading && !cards.isEmpty() ? "loading"
-                : PriceApi.commentsPreview() ? "local" : "identity";
-        int color = !sending && (feedback != null ? feedbackError : loadFailed) ? ERROR : MUTED;
-        String trimmed = draft.strip();
-        int length = trimmed.codePointCount(0, trimmed.length());
-        String counter = length + "/" + MAX_TEXT;
-        int counterX = left + width - font.width(counter) - 1;
-        g.text(font, font.plainSubstrByWidth(label(status).getString(), counterX - left - 7),
-                left + 1, composerY - 11, color, false);
-        g.text(font, counter, counterX, composerY - 11, length > MAX_TEXT ? ERROR : MUTED, false);
-        int bottom = feedBottom();
-        if (bottom <= top) {
+        drawStatus(g, mouseX, mouseY);
+        Scroll view = feedScroll();
+        Rect clip = view.clip();
+        if (clip.height() == 0) {
             return;
         }
-        if (cards.isEmpty()) {
-            String state = loading ? "loading" : loadFailed ? "load_failed" : "empty";
-            g.centeredText(font, label(state), left + width / 2, top + Math.min(12, (bottom - top) / 2), MUTED);
-            return;
-        }
-        scroll = Math.clamp(scroll, 0, scrollLimit());
-        Card hover = flagUnder(mouseX, mouseY);
-        g.enableScissor(left, top, left + width, bottom);
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
+        Card hover = flagUnder(view, mouseX, mouseY);
         try {
-            int y = top - scroll;
-            long now = System.currentTimeMillis() / 1000;
-            for (Card card : cards) {
-                int height = card.height();
-                if (y >= bottom) {
-                    break;
+            if (cards.isEmpty()) {
+                String state = loading ? "loading" : loadFailed ? "load_failed" : "empty";
+                g.text(font, TradeScreenButton.elide(font, label(state), clip.width()), clip.x(), clip.y() + 2, MUTED, false);
+            } else {
+                int y = view.y(0);
+                long now = System.currentTimeMillis() / 1000;
+                for (Card card : cards) {
+                    int height = card.height(lineStep());
+                    if (y >= clip.bottom()) {
+                        break;
+                    }
+                    if (y + height > clip.y()) {
+                        drawCard(g, clip, card, y, height, Math.max(0, now - card.createdAt()), card == hover);
+                    }
+                    y += height;
                 }
-                if (y + height > top) {
-                    drawCard(g, card, y, height, Math.max(0, now - card.createdAt()), card == hover);
-                }
-                y += height;
             }
         } finally {
             g.disableScissor();
         }
-        int total = totalHeight();
-        int visibleHeight = bottom - top;
-        if (total > visibleHeight) {
-            int thumb = Math.max(8, visibleHeight * visibleHeight / total);
-            int y = top + (visibleHeight - thumb) * scroll / scrollLimit();
-            g.fill(left + width - 2, y, left + width, y + thumb, 0x8053DCCE);
-        }
+        drawThumb(g, view);
         if (hover != null) {
             var target = new ReportTarget(hover.source(), hover.id());
             var tip = label(reported.contains(target) ? "report_sent" : "report");
@@ -447,55 +471,89 @@ final class ItemCommentsPane {
         }
     }
 
+    private void drawStatus(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        String status = sending ? "sending" : feedback != null ? feedback
+                : loadFailed && !cards.isEmpty() ? "load_failed" : loading && !cards.isEmpty() ? "loading"
+                : PriceApi.commentsPreview() ? "local" : "identity";
+        int color = !sending && (feedback != null ? feedbackError : loadFailed) ? ERROR : MUTED;
+        String trimmed = draft().strip();
+        int length = trimmed.codePointCount(0, trimmed.length());
+        String counter = length + "/" + MAX_TEXT;
+        Rect bounds = layout.status();
+        int counterX = bounds.right() - font.width(counter) - 1;
+        Component message = label(status);
+        int available = counterX - bounds.x() - 6;
+        if (bounds.height() > 0) {
+            g.text(font, TradeScreenButton.elide(font, message, available), bounds.x(), bounds.y(), color, false);
+            g.text(font, counter, counterX, bounds.y(), length > MAX_TEXT ? ERROR : MUTED, false);
+        }
+        if (bounds.contains(mouseX, mouseY) && font.width(message) > available
+                || bounds.height() == 0 && layout.input().contains(mouseX, mouseY)) {
+            g.setTooltipForNextFrame(font.split(message, Math.max(1, bounds.width())), mouseX, mouseY);
+        }
+    }
+
     private void drawNotice(GuiGraphicsExtractor g) {
-        int bottom = confirm.getY() - 4;
-        if (bottom <= top) {
+        Scroll view = noticeScroll();
+        Rect clip = view.clip();
+        if (clip.height() == 0) {
             return;
         }
-        g.fill(left, top, left + width, bottom, 0xB0202027);
-        g.fill(left, top, left + 2, bottom, ACCENT);
-        g.enableScissor(left + 3, top, left + width, bottom);
+        surface(g, clip.x(), clip.y(), clip.width(), clip.height(), SURFACE, ROW_BORDER);
+        g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
         try {
-            g.text(font, label("moderation"), left + 8, top + 5, ACCENT, false);
-            int y = top + 17;
+            g.text(font, TradeScreenButton.elide(font, label("moderation"), clip.width() - 16),
+                    clip.x() + 8, view.y(5), ACCENT_TEXT, false);
+            int y = view.y(17);
             for (FormattedCharSequence line : noticeLines) {
-                g.text(font, line, left + 8, y, TEXT, false);
-                y += 10;
+                g.text(font, line, clip.x() + 8, y, TEXT, false);
+                y += lineStep();
             }
         } finally {
             g.disableScissor();
         }
+        drawThumb(g, view);
     }
 
-    private void drawCard(GuiGraphicsExtractor g, Card card, int y, int height, long age, boolean hover) {
-        g.fill(left, y, left + width - 4, y + height - 3, 0x4D28282E);
+    private static void drawThumb(GuiGraphicsExtractor g, Scroll view) {
+        if (view.limit() > 0) {
+            Rect thumb = view.thumb();
+            scrollbar(g, thumb.x(), view.clip().y(), view.clip().bottom(), thumb.y(), thumb.height(), false);
+        }
+    }
+
+    private void drawCard(GuiGraphicsExtractor g, Rect clip, Card card, int y, int height, long age, boolean hover) {
+        int left = clip.x();
+        surface(g, left, y, clip.width(), height - 3, SURFACE, ROW_BORDER);
         Identifier fallback = DefaultPlayerSkin.get(card.author()).body().texturePath();
         Identifier texture = heads.computeIfAbsent(card.author(), id -> skin(id, fallback)).getNow(fallback);
         g.blit(RenderPipelines.GUI_TEXTURED, texture, left + 5, y + 5, 8, 8, 18, 18, 8, 8, 64, 64);
         g.blit(RenderPipelines.GUI_TEXTURED, texture, left + 5, y + 5, 40, 8, 18, 18, 8, 8, 64, 64);
-        g.text(font, card.nick(), left + 30, y + 5, ACCENT, false);
         Component time = ItemInfoScreen.ago(age);
-        int timeRight = left + width - 9;
+        int timeRight = clip.right() - 6;
         if (canReport(card)) {
-            int fx = flagX(), fy = y + 2;
+            int fx = flagX(clip), fy = y + 2;
             boolean sent = reported.contains(new ReportTarget(card.source(), card.id()));
             int color = sent ? ACCENT : hover ? TEXT : MUTED;
             if (hover) {
-                g.fill(fx, fy, fx + FLAG_SIZE, fy + FLAG_SIZE, 0x555A5A65);
+                g.fill(fx, fy, fx + FLAG_SIZE, fy + FLAG_SIZE, BORDER);
             }
-            // Simple pixel flag. Its hitbox is larger than the pictogram.
             g.fill(fx + 4, fy + 3, fx + 5, fy + 14, color);
             g.fill(fx + 5, fy + 3, fx + 11, fy + 8, color);
             g.fill(fx + 11, fy + 4, fx + 13, fy + 7, color);
             timeRight = fx - 5;
         }
-        g.text(font, time, timeRight - font.width(time), y + 5, MUTED, false);
+        int timeX = timeRight - font.width(time);
+        String nick = TradeScreenButton.elide(font, Component.literal(card.nick()), timeX - left - 35);
+        g.text(font, nick, left + 30, y + 4, ACCENT_TEXT, false);
+        g.text(font, time, timeX, y + 4, MUTED, false);
         int lineY = y + 16;
         for (FormattedCharSequence line : card.lines()) {
             g.text(font, line, left + 30, lineY, TEXT, false);
-            lineY += 10;
+            lineY += lineStep();
         }
     }
+
 
     private static CompletableFuture<Identifier> skin(UUID id, Identifier fallback) {
         Minecraft mc = Minecraft.getInstance();

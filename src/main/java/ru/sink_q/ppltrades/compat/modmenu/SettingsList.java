@@ -9,11 +9,17 @@ import net.minecraft.client.gui.narration.NarrationElementOutput;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
+import ru.sink_q.ppltrades.TradeEditBox;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
+
+import static ru.sink_q.ppltrades.TradeScreenTheme.BORDER_HOVER;
+import static ru.sink_q.ppltrades.TradeScreenTheme.FOCUS;
+import static ru.sink_q.ppltrades.TradeScreenTheme.ROW_BORDER;
+import static ru.sink_q.ppltrades.TradeScreenTheme.scrollbar;
 
 /** A clipped column of native widgets with variable-height descriptions and field errors. */
 final class SettingsList extends AbstractContainerWidget {
@@ -82,7 +88,7 @@ final class SettingsList extends AbstractContainerWidget {
     }
 
     void rule() {
-        paint(() -> 13, (g, x, y, w) -> g.fill(x, y + 6, x + w, y + 7, PpltradesConfigScreen.ROW_BORDER));
+        paint(() -> 13, (g, x, y, w) -> g.fill(x, y + 6, x + w, y + 7, ROW_BORDER));
     }
 
     void label(Component label, int color) {
@@ -197,11 +203,11 @@ final class SettingsList extends AbstractContainerWidget {
             for (AbstractWidget widget : part.widgets) {
                 widget.extractRenderState(g, mouseX, mouseY, tick);
                 if (!(widget instanceof PpltradesConfigScreen.MenuButton)
-                        && !(widget instanceof PpltradesConfigScreen.MenuEditBox)
+                        && !(widget instanceof TradeEditBox)
                         && (widget.isFocused() || widget.isHovered())) {
                     g.outline(widget.getX() - 1, widget.getY() - 1,
                             widget.getWidth() + 2, widget.getHeight() + 2,
-                            widget.isFocused() ? PpltradesConfigScreen.FOCUS : PpltradesConfigScreen.BORDER_HOVER);
+                            widget.isFocused() ? FOCUS : BORDER_HOVER);
                 }
             }
         }
@@ -214,9 +220,7 @@ final class SettingsList extends AbstractContainerWidget {
         if (scrollable()) {
             int x = scrollBarX() + 3;
             int y = scrollBarY();
-            g.fill(x, getY(), x + 2, getBottom(), PpltradesConfigScreen.ROW_BORDER);
-            g.fill(x, y, x + 2, y + scrollerHeight(),
-                    isOverScrollbar(mouseX, mouseY) ? PpltradesConfigScreen.FOCUS : 0xFF777780);
+            scrollbar(g, x, getY(), getBottom(), y, scrollerHeight(), isOverScrollbar(mouseX, mouseY));
         }
     }
 

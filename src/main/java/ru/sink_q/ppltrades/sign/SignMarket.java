@@ -27,7 +27,8 @@ final class SignMarket {
     private static final int MAX_POINTS = 200;
     private static final Pattern NICK = Pattern.compile("[^A-Za-z0-9_]*([A-Za-z0-9_]{3,16})[^A-Za-z0-9_]*");
 
-    record Listing(double unitPrice, int count, long lastSeen, String seller, int x, int y, int z, int packSize) {
+    record Listing(double unitPrice, int count, long lastSeen, String seller, String world, String dimension,
+                   int x, int y, int z, int packSize) {
     }
 
     record Point(long t, double median, double min) {
@@ -100,14 +101,15 @@ final class SignMarket {
         return e;
     }
 
-    static List<PriceAdvisor.Lot> lots(Data e, BlockPos barrel) {
+    static List<PriceAdvisor.Lot> lots(Data e, BlockPos barrel, String world, String dimension) {
         if (e.listings == null) {
             return List.of();
         }
         long now = System.currentTimeMillis() / 1000;
         List<PriceAdvisor.Lot> out = new ArrayList<>(e.listings.size());
         for (Listing l : e.listings) {
-            boolean same = barrel != null && barrel.getX() == l.x() && barrel.getY() == l.y() && barrel.getZ() == l.z();
+            boolean same = barrel != null && world != null && world.equals(l.world()) && dimension.equals(l.dimension())
+                    && barrel.getX() == l.x() && barrel.getY() == l.y() && barrel.getZ() == l.z();
             out.add(new PriceAdvisor.Lot(l.unitPrice(), l.count(), Math.max(0, now - l.lastSeen()), l.seller(), same,
                     l.packSize()));
         }
@@ -133,25 +135,31 @@ final class SignMarket {
             return null;
         }
         List<Listing> out = new ArrayList<>(arr.size());
+        long now = System.currentTimeMillis() / 1000;
         for (JsonElement el : arr) {
             if (!(el instanceof JsonObject l)) {
                 continue;
             }
             try {
                 double price = number(l, "price", 1e-6, 900_000);
-                int count = (int) number(l, "count", 0, 100_000);
-                long lastSeen = (long) number(l, "lastSeen", 1, 4_102_444_800L);
+                int count = (int) number(l, "count", 1, 100_000);
+                long lastSeen = (long) number(l, "lastSeen", now - 8 * 86_400, now + 86_400);
                 int x = (int) number(l, "x", -30_000_000, 30_000_000);
                 int y = (int) number(l, "y", -2048, 2048);
                 int z = (int) number(l, "z", -30_000_000, 30_000_000);
                 int packSize = l.get("packSize") instanceof JsonPrimitive ps && ps.isNumber()
                         && ps.getAsDouble() >= 1 && ps.getAsDouble() <= 100_000 ? ps.getAsInt() : 0;
-                out.add(new Listing(price, count, lastSeen, seller(l), x, y, z, packSize));
+                out.add(new Listing(price, count, lastSeen, seller(l), string(l, "world"), string(l, "dimension"),
+                        x, y, z, packSize));
             } catch (IllegalArgumentException ignored) {
                 // пропускаем битый лот, остальные остаются
             }
         }
         return out;
+    }
+
+    private static String string(JsonObject object, String field) {
+        return object.get(field) instanceof JsonPrimitive p && p.isString() ? p.getAsString() : "";
     }
 
     /** Продавец — последняя строка таблички, похожая на ник. */

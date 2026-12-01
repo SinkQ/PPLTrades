@@ -4,6 +4,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.TradeEditBox;
 
 import java.util.List;
 import java.util.Map;
@@ -89,10 +90,14 @@ public final class ConfigScreenValuesTest {
         if (draft.dirty()) {
             throw new AssertionError("Restoring the saved service address should leave a clean draft");
         }
+        if (draft.defaultValue(MAP_PREVIEWS)) {
+            throw new AssertionError("Public map preview uploads must be off by default");
+        }
+        draft.set(MAP_PREVIEWS, true);
         draft.set(SEND_REPORTS, false);
         if (draft.editable(REPORT_BUYOUT) || draft.editable(MAP_PREVIEWS)
                 || !draft.value(REPORT_BUYOUT) || !draft.value(MAP_PREVIEWS)
-                || draft.changed(REPORT_BUYOUT) || draft.changed(MAP_PREVIEWS)) {
+                || draft.changed(REPORT_BUYOUT) || !draft.changed(MAP_PREVIEWS) || config.uploadMapPreviews) {
             throw new AssertionError("Uploads should gate the report control without altering its saved preference");
         }
         draft.set(SEND_REPORTS, true);
@@ -101,7 +106,7 @@ public final class ConfigScreenValuesTest {
             throw new AssertionError("Re-enabling uploads should restore the report control");
         }
         draft.set(MAP_PREVIEWS, false);
-        if (!draft.changed(MAP_PREVIEWS) || draft.value(MAP_PREVIEWS) || !config.uploadMapPreviews) {
+        if (draft.changed(MAP_PREVIEWS) || draft.value(MAP_PREVIEWS) || config.uploadMapPreviews) {
             throw new AssertionError("Map preview preference was not isolated in the collection draft");
         }
         verifyPreview(draft, config);
@@ -239,8 +244,8 @@ public final class ConfigScreenValuesTest {
         for (int rowWidth : List.of(156, 220, 267, 450)) {
             for (int resetWidth : List.of(58, 92, 130)) {
                 int left = 40;
-                var shortTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 45, 60, resetWidth);
-                var longTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 360, 112, resetWidth);
+                var shortTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 45, 20, true, resetWidth);
+                var longTitle = PpltradesConfigScreen.SettingLayout.forRow(left, rowWidth, 360, 83, false, resetWidth);
                 for (var row : List.of(shortTitle, longTitle)) {
                     if (row.controlX() < left || row.controlWidth() < 20 || row.resetWidth() < 20
                             || row.resetX() + row.resetWidth() != left + rowWidth
@@ -258,14 +263,14 @@ public final class ConfigScreenValuesTest {
                 }
             }
         }
-        if (!PpltradesConfigScreen.SettingLayout.forRow(0, 450, 80, 112, 92).inline()
-                || PpltradesConfigScreen.SettingLayout.forRow(0, 220, 180, 112, 92).inline()) {
+        if (!PpltradesConfigScreen.SettingLayout.forRow(0, 450, 80, 83, false, 92).inline()
+                || PpltradesConfigScreen.SettingLayout.forRow(0, 220, 180, 83, false, 92).inline()) {
             throw new AssertionError("Setting titles must stack only when they cannot fit beside the actions");
         }
     }
 
     private static void verifyInputGeometry() {
-        var input = new PpltradesConfigScreen.MenuEditBox(null, 14, 30, 120, Component.empty());
+        var input = new TradeEditBox(null, 14, 30, 120, 20, Component.empty());
         if (input.isBordered() || input.getInnerWidth() != 112 || input.getHeight() != 20
                 || !input.isMouseOver(15, 31) || !input.isMouseOver(133, 49)) {
             throw new AssertionError("Custom input chrome must retain native text padding and the full control hit area");
@@ -277,6 +282,12 @@ public final class ConfigScreenValuesTest {
     }
 
     private static void verifyDropdownWidth() {
+        var shortChoices = PpltradesConfigScreen.SettingLayout.forRow(0, 220, 40, 35, false, 58);
+        var longChoices = PpltradesConfigScreen.SettingLayout.forRow(0, 220, 40, 70, false, 58);
+        var narrowRow = PpltradesConfigScreen.SettingLayout.forRow(0, 156, 40, 110, false, 58);
+        if (shortChoices.controlWidth() != 64 || longChoices.controlWidth() != 99 || narrowRow.controlWidth() != 90) {
+            throw new AssertionError("Dropdown controls should fit their longest label and cap their width to the row");
+        }
         var dropdown = new SettingsList(null, 24, 40, 64, 62, Component.empty(), 1, 0, 2, false);
         for (int i = 0; i < 3; i++) {
             var option = Button.builder(Component.empty(), button -> {})
