@@ -487,6 +487,21 @@ final class DealPanel extends AbstractWidget {
                 != ru.sink_q.ppltrades.PpltradesConfig.PanelStyle.DETAILED;
     }
 
+    /**
+     * В кратком виде панель не показываем, когда сказать нечего: на табличке нет цены, бочка пуста
+     * или других лотов этого товара на ТЗ нет (и пока они загружаются).
+     */
+    private boolean uninformative() {
+        if (!minimal()) {
+            return false;
+        }
+        return switch (status) {
+            case NO_ITEM, NO_PRICE -> true;
+            case READY -> verdict == null || !verdict.hasMarket() || verdict.competitors().isEmpty();
+            default -> false;
+        };
+    }
+
     /** Есть что купить и есть с чем сравнить: можно ставить оценку. */
     private boolean rated() {
         return status == Status.READY && verdict != null && verdict.hasMarket() && !soldOut();
@@ -1055,7 +1070,7 @@ final class DealPanel extends AbstractWidget {
         realMouseY = my;
         headerRect = null;
         altHits.clear();
-        Placement pl = status == Status.WAITING ? null : place();
+        Placement pl = status == Status.WAITING || uninformative() ? null : place();
         if (pl == null) {
             setSize(0, 0);
             g = null;
