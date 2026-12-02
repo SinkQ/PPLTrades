@@ -62,8 +62,8 @@ public final class SignOfferParser {
     }
 
     private static final String NUM = "(?<![\\p{L}\\d.,])(\\d{1,6}(?:[.,]\\d{1,2})?)";
-    private static final String UNIT = "(?<![\\p{L}])(шт(?:ук[аи]?|уки)?|pcs|ст(?:ак(?:а|ов|и)?)?|stacks?|слот(?:а|ов)?|сл"
-            + "|шалкер(?:а|ов)?|шалк|шулкер(?:а|ов)?|бл(?:ок(?:а|ов)?)?)(?![\\p{L}])\\.?";
+    private static final String UNIT = "(?<![\\p{L}])(шт(?:ук[аи]?|уки)?|pcs|ст(?:ак(?:а|ов|и)?|ек(?:а|ов|и)?|к)?|stacks?|слот(?:а|ов)?|сл"
+            + "|шалкер(?:а|ов)?|шалк|шулкер(?:а|ов)?|шб|бл(?:ок(?:а|ов)?)?)(?![\\p{L}])\\.?";
     private static final String CUR = "(?<![\\p{L}])(аб|ab|алм(?:аз(?:ик)?(?:а|ов|ы|ик(?:а|ов)?)?)?|ал|diamonds?|dia)(?![\\p{L}])\\.?";
     private static final String SEP = "\\s*(?:[-‐‑‒–—―=:→>/\\\\|]+|за|по)?\\s*";
 
@@ -91,13 +91,30 @@ public final class SignOfferParser {
                 if (line == null || line.isBlank()) {
                     continue;
                 }
-                Offer offer = match(pattern, i, line);
+                Offer offer = match(pattern, i, fixMixedScript(line));
                 if (offer != null) {
                     return offer;
                 }
             }
         }
         return null;
+    }
+
+    private static final Pattern MIXED_WORD = Pattern.compile("[\\p{IsLatin}\\p{IsCyrillic}]*\\p{IsCyrillic}[\\p{IsLatin}\\p{IsCyrillic}]*");
+    private static final String LATIN = "aceopxykACEOPXYKTHBM";
+    private static final String CYRILLIC = "асеорхукАСЕОРХУКТНВМ";
+
+    /** Латинские двойники внутри русского слова: «cт» с латинской «c» — это «ст». */
+    static String fixMixedScript(String line) {
+        return MIXED_WORD.matcher(line).replaceAll(m -> {
+            String word = m.group();
+            StringBuilder sb = new StringBuilder(word.length());
+            for (char c : word.toCharArray()) {
+                int i = LATIN.indexOf(c);
+                sb.append(i >= 0 ? CYRILLIC.charAt(i) : c);
+            }
+            return Matcher.quoteReplacement(sb.toString());
+        });
     }
 
     private static Offer match(Pattern pattern, int lineIndex, String line) {
@@ -153,7 +170,7 @@ public final class SignOfferParser {
         if (w.startsWith("сл")) {
             return Unit.SLOT;
         }
-        if (w.startsWith("ша") || w.startsWith("шу")) {
+        if (w.startsWith("ша") || w.startsWith("шу") || w.startsWith("шб")) { // «шб» — шалкер-бокс
             return Unit.SHULKER;
         }
         return Unit.STACK;

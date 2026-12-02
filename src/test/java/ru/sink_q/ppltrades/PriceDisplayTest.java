@@ -34,7 +34,36 @@ public final class PriceDisplayTest {
                 Component.translatable("ppltrades.price.currency.blocks"));
         translation(PriceDisplay.header(64, PriceCurrency.MIXED), "ppltrades.tooltip.price.header.stack",
                 64, Component.translatable("ppltrades.price.currency.mixed"));
+        translation(PriceDisplay.header(1728, 64, PriceCurrency.DIAMONDS), "ppltrades.tooltip.price.header.shulker",
+                1728, Component.translatable("ppltrades.price.currency.diamonds"));
+        translation(PriceDisplay.header(16, 16, PriceCurrency.DIAMONDS), "ppltrades.tooltip.price.header.stack",
+                16, Component.translatable("ppltrades.price.currency.diamonds"));
+        shulkerUnit();
         previewWithoutItemComponents();
+    }
+
+    private static void shulkerUnit() {
+        var unit = PpltradesConfig.PriceUnit.SHULKER;
+        if (unit.size(64) != 1728 || unit.size(16) != 432 || unit.size(1) != 1
+                || PpltradesConfig.PriceUnit.STACK.size(1) != 1 || PpltradesConfig.PriceUnit.PIECE.size(64) != 1) {
+            throw new AssertionError("Wrong unit sizes");
+        }
+        if (PpltradesConfig.PriceUnit.PIECE.next() != PpltradesConfig.PriceUnit.STACK
+                || PpltradesConfig.PriceUnit.STACK.next() != unit || unit.next() != PpltradesConfig.PriceUnit.PIECE) {
+            throw new AssertionError("Item window unit cycle must be piece -> stack -> shulker");
+        }
+        var config = new PpltradesConfig();
+        config.priceLayout = PpltradesConfig.PriceLayout.COMPACT;
+        config.priceUnit = unit;
+        var prices = Map.of(PriceStats.Window.HOUR, new PriceStats.Trend(new PriceStats(.1, .3, .25, 2), null));
+        var lines = new ArrayList<Component>();
+        TooltipHandler.appendPriceLines(64, lines, config, prices);
+        translation(lines.getFirst(), "ppltrades.tooltip.price.header.shulker",
+                1728, Component.translatable("ppltrades.price.currency.diamonds"));
+        lines.clear();
+        TooltipHandler.appendPriceLines(1, lines, config, prices); // non-stackable: per item
+        translation(lines.getFirst(), "ppltrades.tooltip.price.header.piece",
+                Component.translatable("ppltrades.price.currency.diamonds"));
     }
 
     private static void previewWithoutItemComponents() {

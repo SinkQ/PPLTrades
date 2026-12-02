@@ -67,6 +67,7 @@ def test_netherite_signs_with_netherrack_filler_are_sold_out() -> None:
         ([c("netherrack", 24)], ["Незеритовый", "слиток", "23 алм - 1шт", "_harek_"], "netherite_ingot"),
         ([c("netherrack", 13)], ["Незеритовые", "слитки", "1шт.-30 алмазов", "VE3HNA"], "netherite_ingot"),
         ([c("netherrack", 6), c("gold_ingot", 4)], ["Незеритовый", "Слиток", "40 алм - 1 шт", ""], "netherite_ingot"),
+        ([c("netherrack", 145)], ["Слиток Незерита", "1 шт - 40 алм", "_Goldberg_", ""], "netherite_ingot"),
     ]
     for candidates, sign, expected in cases:
         assert missing_product(candidates, [sign]) == expected, sign

@@ -22,7 +22,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from .parser import normalize, parse_price
+from .parser import normalize, parse_price, shulker_size
 
 _WORD_RE = re.compile(r"[a-zа-я]{3,}")
 PREFIX = 1.0
@@ -40,6 +40,7 @@ ALIASES: dict[str, str] = {
 # Matched on the normalized sign text (lowercase, lines joined with spaces).
 PHRASES: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
     (re.compile(r"(?<![а-я])незерит[а-я]*[^а-я]+слит[а-я]*"), ("netherite_ingot",)),
+    (re.compile(r"(?<![а-я])слит[а-я]*[^а-я]+незерит[а-я]*"), ("netherite_ingot",)),  # "Слиток Незерита"
     (re.compile(r"(?<![а-я])незерит[а-я]*[^а-я]+улучшен[а-я]*"), ("netherite_upgrade_smithing_template",)),
     (re.compile(r"(?<![а-я])незерит[а-я]*[^а-я]+обломо?к[а-я]*"), ("netherite_scrap", "ancient_debris")),
 ]
@@ -140,6 +141,11 @@ def candidate_names(item: str, variant: str) -> list[str]:
             out.append(potion)
     if item in names["items"]:
         out.append(names["items"][item])
+        if item.endswith("terracotta") and "glazed" not in item:
+            # the game calls plain terracotta "Терракота" but dyed ones "Белая керамика": sellers mix both
+            name = names["items"][item]
+            other = re.sub(r"(?i)терракот", "керамик", name)
+            out.append(other if other != name else re.sub(r"(?i)керамик", "терракот", name))
     out.extend(alias for alias, target in ALIASES.items() if target == item and not variant)
     return out
 
@@ -437,6 +443,8 @@ def _product_labels() -> dict[str, frozenset[str]]:
         "береза": {"birch_log", "birch_wood"},
         "тополиные листья": {item for item in item_ids if item.endswith("poplar_leaves")},
         "терракота": {item for item in item_ids if item.endswith("terracotta") and "glazed" not in item},
+        # dyed terracotta is "<цвет> керамика" in game; "глазурованная керамика" is also a kind of it
+        "керамика": {item for item in item_ids if item.endswith("terracotta")},
     })
     return {title: frozenset(items) for title, items in labels.items()}
 
@@ -468,6 +476,82 @@ _BUNDLE_TITLE = re.compile(
 _MIXED_LOT_TITLE = re.compile(r"(?:разные рудные блоки|(?:редкие )?руды|руда|цветы)")
 
 
+_COLORS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray",
+           "cyan", "purple", "blue", "brown", "green", "red", "black")
+# Dyed families sold as one assorted product ("Керамика / разная" + shulkers of several colors):
+# (item suffix after the color, undyed base item recorded for the mix or None, title word stems).
+# Without a base the most numerous color is recorded: plain glass or a plain candle is another product.
+_DYED_FAMILIES: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
+    ("_terracotta", "terracotta", ("терракот", "керамик")),
+    ("_glazed_terracotta", None, ("глазур",)),
+    ("_concrete", None, ("бетон",)),
+    ("_concrete_powder", None, ("бетон", "сух", "цемент")),
+    ("_wool", None, ("шерст",)),
+    ("_carpet", None, ("ковер", "ковр")),
+    ("_stained_glass", None, ("стекл",)),
+    ("_stained_glass_pane", None, ("стекл", "панел")),
+    ("_candle", None, ("свеч",)),
+    ("_bed", None, ("кроват",)),
+    ("_banner", None, ("флаг", "знам")),
+    ("_shulker_box", None, ("шалкер", "шулкер")),
+)
+# "разная", "разноцветная", "любая", "микс", "ассорти", "цветная", "все цвета"
+_MIX_WORD = re.compile(r"(?<![а-яa-z])(?:разн|микс|mix|люб[аоыу]|ассорт|цветн|все\s+цвет|радуж)")
+# A named color means the seller sells that one color ("Белая терракота"): its exact item is kept.
+_COLOR_WORD = re.compile(
+    r"(?<![а-я])(?:бел|оранж|пурпур|голуб|желт|лайм|салат|розов|сер[аыоу]|светло|бирюз|фиолет|син[яиеь]"
+    r"|коричн|зелен|красн|черн)")
+
+
+def _family_of(item: str) -> int | None:
+    for index, (suffix, _, _) in enumerate(_DYED_FAMILIES):
+        color = item.removesuffix(suffix)
+        if color != item and color in _COLORS:
+            return index
+    return None
+
+
+def merge_dyed_families(candidates: list[dict], signs: list[list[str]]) -> list[dict]:
+    """Merge several colors of one dyed family into one assorted product when the sign title names the
+    family generically ("Керамика / разная") and no single color. The merged candidate is the family's
+    undyed base (terracotta) or else its most numerous color; its count is the whole family's."""
+    title = " ".join(_sign_titles(signs))
+    if _COLOR_WORD.search(title):
+        return candidates
+    mixed = bool(_MIX_WORD.search(title))
+    groups: dict[int, list[dict]] = {}
+    for c in candidates:
+        family = _family_of(c["item"])
+        if family is not None and not c.get("variant"):
+            groups.setdefault(family, []).append(c)
+    merged: dict[int, dict] = {}
+    for family, members in groups.items():
+        _, base, stems = _DYED_FAMILIES[family]
+        if len({m["item"] for m in members}) < 2:
+            continue
+        if not mixed and not any(re.search(r"(?<![а-я])" + stem, title) for stem in stems):
+            continue
+        top = max(members, key=lambda m: m["count"])
+        entry = {"item": base or top["item"], "variant": "",
+                 "count": sum(m["count"] for m in members),
+                 "maxStack": max(m["maxStack"] for m in members)}
+        if any(m.get("inShulker") for m in members):
+            entry["inShulker"] = True
+        merged[family] = entry
+    if not merged:
+        return candidates
+    result, placed = [], set()
+    for c in candidates:
+        family = _family_of(c["item"]) if not c.get("variant") else None
+        if family in merged:
+            if family not in placed:
+                placed.add(family)
+                result.append(merged[family])
+            continue
+        result.append(c)
+    return result
+
+
 def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict, *, empty: bool = False
                   ) -> tuple[str, str, int, int, float | None, str | None]:
     """Resolve the same observation on ingest and on reparse. Never publish a guessed mixed lot."""
@@ -484,6 +568,7 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
             return item, variant, count, max_stack, None, error
         if count > 0:
             candidates = [fallback]
+    candidates = merge_dyed_families(candidates, signs)
 
     titles = _sign_titles(signs)
     headings = [_label(title) for title in titles]
@@ -526,5 +611,5 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
         if (len(strong_picks) != 1 and
                 (scores[0] < MIN_SCORE or scores[0] - scores[1] < 0.1 or picked_score != scores[0])):
             return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
-    price, error = parse_price(signs, max_stack, picked.get("slotSize"))
+    price, error = parse_price(signs, max_stack, picked.get("slotSize"), shulker_size(item, max_stack))
     return item, variant, count, max_stack, price, error

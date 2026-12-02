@@ -191,20 +191,32 @@ public final class BarrelCollector {
         Map<String, Integer> counts = new LinkedHashMap<>();
         Map<String, ItemStack> samples = new LinkedHashMap<>();
         Map<String, List<Integer>> slotCounts = new LinkedHashMap<>();
+        // Товар, разложенный по шалкерам: считаем содержимое, а не сами коробки («1 шб» = 27 стаков товара)
+        Set<String> inShulker = new java.util.HashSet<>();
         boolean hasOther = false;
         for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack stack = container.getItem(i);
-            if (stack.isEmpty() || CURRENCY.contains(stack.getItem())) {
+            ItemStack slotStack = container.getItem(i);
+            if (slotStack.isEmpty()) {
                 continue;
             }
-            String key = ItemVariants.priceKey(stack);
-            if (key == null) {
-                hasOther = true;
-                continue; // предметы модов
+            List<ItemStack> sellable = ItemVariants.sellableStacks(slotStack);
+            boolean fromShulker = sellable.size() != 1 || sellable.get(0) != slotStack;
+            for (ItemStack stack : sellable) {
+                if (CURRENCY.contains(stack.getItem())) {
+                    continue;
+                }
+                String key = ItemVariants.priceKey(stack);
+                if (key == null) {
+                    hasOther = true;
+                    continue; // предметы модов
+                }
+                counts.merge(key, stack.getCount(), Integer::sum);
+                samples.putIfAbsent(key, stack);
+                slotCounts.computeIfAbsent(key, k -> new java.util.ArrayList<>()).add(stack.getCount());
+                if (fromShulker) {
+                    inShulker.add(key);
+                }
             }
-            counts.merge(key, stack.getCount(), Integer::sum);
-            samples.putIfAbsent(key, stack);
-            slotCounts.computeIfAbsent(key, k -> new java.util.ArrayList<>()).add(stack.getCount());
         }
         JsonArray signs = collectSigns(level, barrel);
         if (signs.isEmpty()) {
@@ -243,7 +255,8 @@ public final class BarrelCollector {
         }
         report.addProperty("count", counts.get(key));
         report.addProperty("maxStack", sample.getMaxStackSize());
-        report.addProperty("distinctItems", counts.size());
+        // Содержимое шалкеров может дать больше разных предметов, чем ячеек в бочке: сервер принимает до 54
+        report.addProperty("distinctItems", Math.min(counts.size(), 54));
         PpltradesConfig config = PpltradesConfig.get();
         if (config.collectPrices && config.uploadMapPreviews && sample.is(Items.FILLED_MAP)) {
             String mapPreview = mapPreview(level, container);
@@ -271,6 +284,9 @@ public final class BarrelCollector {
                     Integer slot = uniformSlotSize(slotCounts.get(e.getKey()));
                     if (slot != null) {
                         c.addProperty("slotSize", slot);
+                    }
+                    if (inShulker.contains(e.getKey())) {
+                        c.addProperty("inShulker", true); // старые серверы лишние поля игнорируют
                     }
                     candidates.add(c);
                 });

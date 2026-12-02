@@ -58,6 +58,19 @@ def test_sold_out_after_unpriced_is_not_a_sale() -> None:
     assert estimate_sales([row(100, key="diamond", price=1.0), sold_out(200)]) == []
 
 
+def test_sold_out_glitch_followed_by_same_stock_is_not_a_sale() -> None:
+    rows = [row(100, count=145), sold_out(200), row(200, count=145), row(300, count=100)]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(300, 45)]
+    # another player's report a bit later does not cancel a real sell-out
+    rows = [row(100, count=10), sold_out(200), row(201, count=64, uuid="other")]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(200, 10)]
+
+
+def test_sold_out_after_owner_change_is_not_a_sale() -> None:
+    assert estimate_sales([row(100), sold_out(200, sign=["Трезубец", "", "", "stavzdev"])]) == []
+    assert estimate_sales([row(100), sold_out(200, sign=["Трезубец", "", "", ""])]) == []
+
+
 def test_seller_changes() -> None:
     other = ["Редстоун", "2 ст - 1 алм", "", "Kiozort"]
     rows = [row(1), row(2, price=None, sign=["???"]), row(3, sign=other), row(4, sign=other), row(5, x=9)]

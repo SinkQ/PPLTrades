@@ -38,6 +38,8 @@ public final class SignHintLogicTest {
         offer(List.of("Аметистовые ", "блоки", "1.5 ст - 1 алмаз", "Koromyslo1380"), 2, 1.5, Unit.STACK, 1, Currency.DIAMOND, Form.FULL);
         offer(List.of("кальцит", "2,5 ст - 1 алм", "", ""), 1, 2.5, Unit.STACK, 1, Currency.DIAMOND, Form.FULL);
         offer(List.of("Костный блок", "1 стак = 3 алм", "Synthonic_", ""), 1, 1, Unit.STACK, 3, Currency.DIAMOND, Form.FULL);
+        offer(List.of("Бревно", "1стк-2алм", "Perry_Plat_", ""), 1, 1, Unit.STACK, 2, Currency.DIAMOND, Form.FULL);
+        offer(List.of("Камень", "2 cт - 2 алм", "Kavoshn1k", ""), 1, 2, Unit.STACK, 2, Currency.DIAMOND, Form.FULL); // латинская «c»
         offer(List.of("Кварц", "2 слота - 1 алм", "PepeGwin", ""), 1, 2, Unit.SLOT, 1, Currency.DIAMOND, Form.FULL);
         offer(List.of("Починка", "2 алм - 1 шт", "Qusst", ""), 1, 1, Unit.PIECE, 2, Currency.DIAMOND, Form.FULL);
         offer(List.of("Починка", "", "1 алм", "Fangerr"), 2, 1, Unit.PIECE, 1, Currency.DIAMOND, Form.NO_QUANTITY);

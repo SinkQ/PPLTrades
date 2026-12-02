@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from .market import MarketRow, is_hidden_market_item
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, resolve_offer
-from .parser import parse_actual_offer
+from .parser import parse_actual_offer, shulker_size
 from .stats import PriceRow
 
 SCHEMA = """
@@ -416,7 +416,8 @@ class Database:
                     if type(candidate_slot) is int:
                         slot_size = candidate_slot
 
-            terms = parse_actual_offer(signs, max_stack, slot_size, expected_price=price)
+            terms = parse_actual_offer(signs, max_stack, slot_size, expected_price=price,
+                                       shulker=shulker_size(stored_item, max_stack))
             if terms is not None:
                 listing.update({
                     "packSize": terms.pack_size,

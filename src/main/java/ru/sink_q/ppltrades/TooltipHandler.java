@@ -126,8 +126,7 @@ public final class TooltipHandler {
         }
 
         int unit = switch (config.priceUnit) {
-            case PIECE -> 1;
-            case STACK -> maxStack;
+            case PIECE, STACK, SHULKER -> config.priceUnit.size(maxStack);
             // дешёвые стакающиеся предметы удобнее показывать за стак
             case AUTO -> maxStack > 1 && referenceMedian(rows) < 1 ? maxStack : 1;
         };
@@ -142,7 +141,7 @@ public final class TooltipHandler {
             stats.add(Stat.MEDIAN); // без колонок цены подсказка бессмысленна
         }
 
-        lines.add(PriceDisplay.header(unit, config.priceCurrency).withStyle(ChatFormatting.GRAY));
+        lines.add(PriceDisplay.header(unit, maxStack, config.priceCurrency).withStyle(ChatFormatting.GRAY));
 
         if (config.priceLayout == PpltradesConfig.PriceLayout.COMPACT) {
             for (Row row : rows) {

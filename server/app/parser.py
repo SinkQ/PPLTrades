@@ -41,12 +41,13 @@ _NUM = r"(?<![\w.])\d+(?:\.\d+)?"
 _UNIT_FORMS: dict[str, list[str]] = {
     "piece": ["штучка", "штучки", "штуки", "штука", "штук", "шт",
               "блоков", "блока", "блок", "бл", "ед", "мешков", "мешка", "мешок"],
-    "stack": ["стаков", "стака", "стак", "стеков", "стека", "стек", "ст"],
+    "stack": ["стаков", "стака", "стак", "стеков", "стека", "стек", "стк", "ст"],
     # "слот" = what one barrel slot actually holds (sellers fill slots with e.g. 8 blocks);
     # equals a full stack unless the client reports a uniform smaller slot size
     "slot": ["слотов", "слота", "слот", "сл"],
+    # 27 stacks; "шб" = "шалкер-бокс" ("1 шб. - 3 аб.")
     "shulker": ["шалкеров", "шалкера", "шалкер", "шалк",
-                "шулкеров", "шулкера", "шулкер", "шулькеров", "шулькера", "шулькер", "шульк"],
+                "шулкеров", "шулкера", "шулкер", "шулькеров", "шулькера", "шулькер", "шульк", "шб"],
     "dc": ["дк"],
 }
 
@@ -126,11 +127,20 @@ _NUMBER_DOT_RE = re.compile(r"(?<=\d)\.(?=[а-яa-z])")  # "1.шт - 4.алм"
 _DASH_RE = re.compile(r"[—–−‐‑=→]")
 _ARROW_RE = re.compile(r"-+>?")  # "->", "=>", "-=-=-" -> "-"
 _WS_RE = re.compile(r"\s+")
+# Latin look-alikes typed inside a Russian word ("cт" with a Latin "c" = "ст")
+_MIXED_WORD_RE = re.compile(r"[a-zа-я]*[а-я][a-zа-я]*")
+_LATIN_TO_CYRILLIC = str.maketrans("aceopxyk", "асеорхук")
+
+
+def _fix_mixed_script(match: re.Match[str]) -> str:
+    word = match.group(0)
+    return word.translate(_LATIN_TO_CYRILLIC) if re.search(r"[a-z]", word) else word
 
 
 def normalize(text: str) -> str:
     text = _FORMAT_RE.sub("", text)
     text = text.lower().replace("ё", "е")
+    text = _MIXED_WORD_RE.sub(_fix_mixed_script, text)
     text = _DECIMAL_COMMA_RE.sub(".", text)
     text = _NUMBER_DOT_RE.sub(" ", text)
     text = _DASH_RE.sub("-", text)
@@ -138,13 +148,19 @@ def normalize(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
-def _unit_multiplier(match: re.Match[str], side: str, max_stack: int, slot: int) -> int:
+def shulker_size(item: str, max_stack: int) -> int:
+    """Items in "1 шалкер" of this product: 27 stacks, but a shulker box sold as such is one box."""
+    return 1 if item == "shulker_box" or item.endswith("_shulker_box") else 27 * max_stack
+
+
+def _unit_multiplier(match: re.Match[str], side: str, max_stack: int, slot: int,
+                     shulker: int | None = None) -> int:
     if match.group(f"u_stack{side}"):
         return max_stack
     if match.group(f"u_slot{side}"):
         return slot
     if match.group(f"u_shulker{side}"):
-        return 27 * max_stack
+        return shulker or 27 * max_stack
     if match.group(f"u_dc{side}"):
         return 54 * max_stack
     return 1  # explicit pieces or missing unit
@@ -164,10 +180,10 @@ def _find_offer(text: str) -> re.Match[str] | None:
     return None
 
 
-def _unit_multiplier_from_text(unit: str, max_stack: int, slot: int) -> int:
+def _unit_multiplier_from_text(unit: str, max_stack: int, slot: int, shulker: int | None = None) -> int:
     for kind, forms in _UNIT_FORMS.items():
         if unit in forms:
-            return {"piece": 1, "stack": max_stack, "slot": slot, "shulker": 27 * max_stack,
+            return {"piece": 1, "stack": max_stack, "slot": slot, "shulker": shulker or 27 * max_stack,
                     "dc": 54 * max_stack}[kind]
     return 1
 
@@ -176,7 +192,8 @@ def _currency_multiplier_from_text(currency: str) -> int:
     return 9 if _CURRENCY_BLOCK_RE.fullmatch(currency) else 1
 
 
-def _fallback_offer(text: str, max_stack: int, slot: int) -> tuple[float, float, int, int] | None:
+def _fallback_offer(text: str, max_stack: int, slot: int,
+                    shulker: int | None = None) -> tuple[float, float, int, int] | None:
     """Форматы без разделителя. Returns (n, m, currency_mult, unit_mult) or None."""
     for regex in (_NOSEP_A_RE, _NOSEP_B_RE):
         match = regex.search(text)
@@ -184,7 +201,7 @@ def _fallback_offer(text: str, max_stack: int, slot: int) -> tuple[float, float,
             n = float(match.group("n")) if match.group("n") else 1.0
             return (n, float(match.group("m")),
                     _currency_multiplier_from_text(match.group("cur")),
-                    _unit_multiplier_from_text(match.group("unit"), max_stack, slot))
+                    _unit_multiplier_from_text(match.group("unit"), max_stack, slot, shulker))
     if max_stack == 1:
         prices = _PRICE_ONLY_RE.findall(text)
         if len(prices) == 1:
@@ -193,7 +210,8 @@ def _fallback_offer(text: str, max_stack: int, slot: int) -> tuple[float, float,
     return None
 
 
-def _parse_sign(lines: list[str], max_stack: int, slot: int) -> tuple[float | None, str | None]:
+def _parse_sign(lines: list[str], max_stack: int, slot: int,
+                shulker: int | None = None) -> tuple[float | None, str | None]:
     text = normalize(" ".join(lines))
     if not text:
         return None, "empty sign"
@@ -204,9 +222,9 @@ def _parse_sign(lines: list[str], max_stack: int, slot: int) -> tuple[float | No
         n = float(n_raw) if n_raw else 1.0
         m = float(match.group(f"m{side}"))
         currency_mult = 9 if match.group(f"c_block{side}") else 1
-        unit_mult = _unit_multiplier(match, side, max_stack, slot)
+        unit_mult = _unit_multiplier(match, side, max_stack, slot, shulker)
     else:
-        fallback = _fallback_offer(text, max_stack, slot)
+        fallback = _fallback_offer(text, max_stack, slot, shulker)
         if fallback is None:
             return None, "no offer found"
         n, m, currency_mult, unit_mult = fallback
@@ -219,25 +237,26 @@ def _parse_sign(lines: list[str], max_stack: int, slot: int) -> tuple[float | No
 
 
 def parse_price(signs: list[list[str]], max_stack: int,
-                slot_size: int | None = None) -> tuple[float | None, str | None]:
+                slot_size: int | None = None, shulker: int | None = None) -> tuple[float | None, str | None]:
     """Return (diamonds per item, None) or (None, error). First parsable sign wins.
 
     slot_size: how many items each barrel slot holds when the seller filled all slots alike
     (e.g. 8 redstone blocks per slot); "слот" on the sign then means that amount. None = a full stack.
+    shulker: items in "1 шалкер"/"1 шб" (see shulker_size); None = 27 stacks.
     """
     if type(max_stack) is not int or max_stack < 1:
         return None, "invalid max stack"
     slot = slot_size if slot_size and 1 <= slot_size <= max_stack else max_stack
     first_error: str | None = None
     for sign in signs:
-        price, error = _parse_sign(sign, max_stack, slot)
+        price, error = _parse_sign(sign, max_stack, slot, shulker)
         if price is not None:
             return price, None
         first_error = first_error or error
     return None, first_error or "no signs"
 
 
-def _offer_matches(text: str, max_stack: int, slot: int) -> list[_ParsedOffer]:
+def _offer_matches(text: str, max_stack: int, slot: int, shulker: int | None = None) -> list[_ParsedOffer]:
     """Return all recognized terms, retaining exact raw amounts and payment spans."""
     found: list[_ParsedOffer] = []
 
@@ -257,7 +276,7 @@ def _offer_matches(text: str, max_stack: int, slot: int) -> list[_ParsedOffer]:
             n_raw or "1",
             match.group(f"m{side}"),
             9 if match.group(f"c_block{side}") else 1,
-            _unit_multiplier(match, side, max_stack, slot),
+            _unit_multiplier(match, side, max_stack, slot, shulker),
             bool(match.group(f"u_slot{side}")),
             (match.start(f"m{side}"), match.end(currency_group)),
         ))
@@ -272,7 +291,7 @@ def _offer_matches(text: str, max_stack: int, slot: int) -> list[_ParsedOffer]:
                 match.group("n") or "1",
                 match.group("m"),
                 _currency_multiplier_from_text(match.group("cur")),
-                _unit_multiplier_from_text(unit, max_stack, slot),
+                _unit_multiplier_from_text(unit, max_stack, slot, shulker),
                 unit in _UNIT_FORMS["slot"],
                 (match.start("m"), match.end("cur")),
             ))
@@ -292,7 +311,7 @@ def _offer_matches(text: str, max_stack: int, slot: int) -> list[_ParsedOffer]:
 
 def parse_actual_offer(
     signs: list[list[str]], max_stack: int, slot_size: int | None = None,
-    expected_price: float | None = None,
+    expected_price: float | None = None, shulker: int | None = None,
 ) -> SaleTerms | None:
     """Return exact pack terms only when every parsed sign agrees on one whole-unit offer.
 
@@ -311,8 +330,8 @@ def parse_actual_offer(
         if not text:
             continue
         # Only trust terms the legacy parser accepts, preserving its price-only restriction.
-        parsed_price, _ = _parse_sign(sign, max_stack, slot)
-        offers = _offer_matches(text, max_stack, slot)
+        parsed_price, _ = _parse_sign(sign, max_stack, slot, shulker)
+        offers = _offer_matches(text, max_stack, slot, shulker)
         payments = [match.span() for match in _PRICE_ONLY_RE.finditer(text)]
         if any(not any(start <= payment[0] and end >= payment[1]
                        for start, end in (offer.payment_span for offer in offers))

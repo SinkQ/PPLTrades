@@ -17,6 +17,7 @@ from .stats import CURRENCY_ITEMS, HISTORY_RANGES, PriceRow, current_state, hist
 
 DAY = 86400
 WEEK = 7 * DAY
+SOLD_OUT_GLITCH_SECONDS = 5
 MSK_OFFSET = 3 * 3600  # Moscow time: UTC+3, no DST
 # weekly revenue per seller (diamonds), highest tier first; max is exclusive
 REVENUE_TIERS: list[tuple[float, float | None]] = [(450, None), (90, 450), (9, 90), (0, 9)]
@@ -108,19 +109,37 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
     """Items sold, inferred from consecutive observations of each barrel (rows in ts, id order).
 
     Same state (key + sign text) and the count went down -> the difference was sold at that price.
-    A sold-out observation right after a priced one -> the whole previous stock was sold.
+    A sold-out observation right after a priced one, with the same owner on the sign -> the whole
+    previous stock was sold.
     Restocks (count up) and state changes are ignored. A sale is dated by the later observation and
     attributed to the seller on the sign of the earlier (priced) one.
     """
+    rows = list(rows)
+    # A "sold out" immediately followed by the same player's report of the barrel with goods is a
+    # client glitch (seen in pairs within the same second), not a sell-out: skip it entirely.
+    glitch: set[int] = set()
+    last_at: dict[Barrel, int] = {}
+    for i, cur in enumerate(rows):
+        b = barrel(cur)
+        j = last_at.get(b)
+        last_at[b] = i
+        if (j is not None and is_sold_out(rows[j]) and not is_sold_out(cur)
+                and cur.uuid == rows[j].uuid and cur.ts - rows[j].ts <= SOLD_OUT_GLITCH_SECONDS):
+            glitch.add(j)
     prev_of: dict[Barrel, MarketRow] = {}
     sales: list[Sale] = []
-    for cur in rows:
+    for i, cur in enumerate(rows):
+        if i in glitch:
+            continue
         b = barrel(cur)
         prev = prev_of.get(b)
         prev_of[b] = cur
         if prev is None or not is_goods(prev) or is_hidden_market_item(cur.item, cur.variant):
             continue
         if is_sold_out(cur):
+            # the barrel changed hands (or lost its owner sign) -> the old stock was moved, not sold
+            if seller_of(cur.signs) != seller_of(prev.signs):
+                continue
             sold = prev.count
         elif cur.key == prev.key and cur.signs == prev.signs and cur.count < prev.count:
             sold = prev.count - cur.count

@@ -211,17 +211,23 @@ final class DealPanel extends AbstractWidget {
         Map<String, ItemStack> samples = new HashMap<>();
         Map<String, List<Integer>> slots = new HashMap<>();
         for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack stack = container.getItem(i);
-            if (stack.isEmpty() || stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
+            ItemStack slotStack = container.getItem(i);
+            if (slotStack.isEmpty()) {
                 continue;
             }
-            String k = ItemVariants.priceKey(stack);
-            if (k == null) {
-                continue;
+            // товар в шалкерах — их содержимое («1 шб» = 27 стаков)
+            for (ItemStack stack : ItemVariants.sellableStacks(slotStack)) {
+                if (stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
+                    continue;
+                }
+                String k = ItemVariants.priceKey(stack);
+                if (k == null) {
+                    continue;
+                }
+                counts.merge(k, stack.getCount(), Integer::sum);
+                samples.putIfAbsent(k, stack);
+                slots.computeIfAbsent(k, x -> new ArrayList<>()).add(stack.getCount());
             }
-            counts.merge(k, stack.getCount(), Integer::sum);
-            samples.putIfAbsent(k, stack);
-            slots.computeIfAbsent(k, x -> new ArrayList<>()).add(stack.getCount());
         }
 
         // табличка: первая с распознанной ценой

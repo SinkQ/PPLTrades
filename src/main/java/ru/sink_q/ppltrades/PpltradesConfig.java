@@ -116,7 +116,33 @@ public final class PpltradesConfig {
 
     public enum PriceLayout { TABLE, COMPACT }
 
-    public enum PriceUnit { AUTO, PIECE, STACK }
+    public enum PriceUnit {
+        AUTO, PIECE, STACK, SHULKER;
+
+        /** Шалкер — 27 стаков. */
+        public static final int SHULKER_STACKS = 27;
+
+        /** Сколько предметов в единице цены; стак и шалкер есть только у стакающихся предметов. AUTO = штука. */
+        public int size(int maxStack) {
+            if (maxStack <= 1) {
+                return 1;
+            }
+            return switch (this) {
+                case STACK -> maxStack;
+                case SHULKER -> SHULKER_STACKS * maxStack;
+                case AUTO, PIECE -> 1;
+            };
+        }
+
+        /** Следующая единица в переключателе окна предмета: штука → стак → шалкер → штука. */
+        public PriceUnit next() {
+            return switch (this) {
+                case AUTO, PIECE -> STACK;
+                case STACK -> SHULKER;
+                case SHULKER -> PIECE;
+            };
+        }
+    }
 
     public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED }
 

@@ -4,7 +4,9 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import ru.sink_q.ppltrades.TradeCategories;
 
@@ -21,6 +23,9 @@ import java.util.List;
  * Ключ цены: {@code enchanted_book@sharpness=1} или {@code bundle@map_art}; без варианта — просто id.
  */
 public final class ItemVariants {
+    /** Ячеек в шалкере: больше содержимого не читаем. */
+    public static final int SHULKER_SLOTS = 27;
+
     private ItemVariants() {
     }
 
@@ -51,6 +56,28 @@ public final class ItemVariants {
         }
         String variant = variant(stack);
         return variant == null ? path : path + "@" + variant;
+    }
+
+    /** Шалкер любого цвета. */
+    public static boolean isShulkerBox(ItemStack stack) {
+        return !stack.isEmpty()
+                && (stack.is(Items.SHULKER_BOX) || Items.DYED_SHULKER_BOX.asList().contains(stack.getItem()));
+    }
+
+    /**
+     * Товар, который на самом деле продаётся в этой ячейке: содержимое непустого шалкера (товар часто
+     * продают шалкерами — «1 шб»), иначе сам предмет. Пустой шалкер остаётся шалкером. Не больше 27 стаков.
+     */
+    public static List<ItemStack> sellableStacks(ItemStack stack) {
+        if (!isShulkerBox(stack)) {
+            return List.of(stack);
+        }
+        ItemContainerContents contents = stack.get(DataComponents.CONTAINER);
+        if (contents == null) {
+            return List.of(stack);
+        }
+        List<ItemStack> inside = contents.nonEmptyItemCopyStream().limit(SHULKER_SLOTS).toList();
+        return inside.isEmpty() ? List.of(stack) : inside;
     }
 
     private static String name(Holder<?> holder) {

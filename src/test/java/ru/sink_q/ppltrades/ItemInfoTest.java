@@ -109,8 +109,9 @@ final class ItemInfoTest {
                 cramped.panel().y() + 1, 500, 42);
         check(cramped.panel().contains(tip), "Chart tooltip escaped the panel");
 
-        var openedWide = new ItemInfoScreen.ViewState(false, PriceCurrency.DIAMONDS);
-        var openedNarrow = new ItemInfoScreen.ViewState(false, PriceCurrency.DIAMONDS);
+        var openedWide = new ItemInfoScreen.ViewState(PpltradesConfig.PriceUnit.PIECE, PriceCurrency.DIAMONDS);
+        var openedNarrow = new ItemInfoScreen.ViewState(PpltradesConfig.PriceUnit.AUTO, PriceCurrency.DIAMONDS);
+        check(openedNarrow.unit == PpltradesConfig.PriceUnit.PIECE, "The item window has no automatic unit");
         openedWide.open(wide);
         openedNarrow.open(narrow);
         check(openedWide.active(wide) == Section.LOTS && openedNarrow.active(narrow) == Section.PRICES,
@@ -119,11 +120,11 @@ final class ItemInfoTest {
                 "Compact prices widgets must hide on other tabs while wide prices stay visible");
         openedWide.select(Section.COMMENTS);
         openedWide.range = Range.MONTH;
-        openedWide.perStack = true;
+        openedWide.unit = PpltradesConfig.PriceUnit.SHULKER;
         openedWide.currency = PriceCurrency.MIXED;
         openedWide.open(narrow);
         check(openedWide.active(narrow) == Section.COMMENTS && openedWide.range == Range.MONTH
-                && openedWide.perStack && openedWide.currency == PriceCurrency.MIXED, "Resize lost the user's choices");
+                && openedWide.unit == PpltradesConfig.PriceUnit.SHULKER && openedWide.currency == PriceCurrency.MIXED, "Resize lost the user's choices");
         openedWide.select(Section.PRICES);
         openedWide.open(wide);
         check(openedWide.active(wide) == Section.COMMENTS && openedWide.active(narrow) == Section.PRICES,

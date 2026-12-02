@@ -79,6 +79,8 @@ class CandidateIn(BaseModel):
     maxStack: int = Field(ge=1, le=99)
     # items per barrel slot when all slots of this item hold the same amount (e.g. 8): "слот" on the sign
     slotSize: int | None = Field(default=None, ge=1, le=99)
+    # newer mods: the item was counted inside shulker boxes of the barrel ("1 шб" = 27 stacks of it)
+    inShulker: bool | None = None
 
     @field_validator("item")
     @classmethod

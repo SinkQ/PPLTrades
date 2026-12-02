@@ -74,16 +74,22 @@ final class BarrelMemory {
         Map<String, Integer> counts = new HashMap<>();
         Map<String, List<Integer>> slots = new HashMap<>();
         for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack stack = container.getItem(i);
-            if (stack.isEmpty() || stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
+            ItemStack slotStack = container.getItem(i);
+            if (slotStack.isEmpty()) {
                 continue;
             }
-            String key = ItemVariants.priceKey(stack);
-            if (key == null) {
-                continue;
+            // Как в BarrelCollector: товар в шалкерах — это их содержимое
+            for (ItemStack stack : ItemVariants.sellableStacks(slotStack)) {
+                if (stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
+                    continue;
+                }
+                String key = ItemVariants.priceKey(stack);
+                if (key == null) {
+                    continue;
+                }
+                counts.merge(key, stack.getCount(), Integer::sum);
+                slots.computeIfAbsent(key, k -> new ArrayList<>()).add(stack.getCount());
             }
-            counts.merge(key, stack.getCount(), Integer::sum);
-            slots.computeIfAbsent(key, k -> new ArrayList<>()).add(stack.getCount());
         }
         return counts.entrySet().stream().max(Map.Entry.comparingByValue())
                 .map(e -> new Seen(e.getKey(), e.getValue(), uniformSlot(slots.get(e.getKey()))))

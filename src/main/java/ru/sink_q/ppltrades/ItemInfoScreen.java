@@ -83,11 +83,12 @@ public final class ItemInfoScreen extends Screen {
         private Section section;
         private Section work = Section.LOTS;
         Range range = Range.WEEK;
-        boolean perStack;
+        /** За штуку, за стак или за шалкер (не AUTO). */
+        PpltradesConfig.PriceUnit unit;
         PriceCurrency currency;
 
-        ViewState(boolean perStack, PriceCurrency currency) {
-            this.perStack = perStack;
+        ViewState(PpltradesConfig.PriceUnit unit, PriceCurrency currency) {
+            this.unit = unit == PpltradesConfig.PriceUnit.AUTO ? PpltradesConfig.PriceUnit.PIECE : unit;
             this.currency = currency;
         }
 
@@ -176,8 +177,12 @@ public final class ItemInfoScreen extends Screen {
         double ref = prices == null ? 1 : referenceMedian(prices);
         PpltradesConfig config = PpltradesConfig.get();
         PpltradesConfig.PriceUnit unit = config.priceUnit;
-        view = new ViewState(stack.getMaxStackSize() > 1 && (unit == PpltradesConfig.PriceUnit.STACK
-                || (unit == PpltradesConfig.PriceUnit.AUTO && ref < 1)), config.priceCurrency);
+        if (stack.getMaxStackSize() <= 1) {
+            unit = PpltradesConfig.PriceUnit.PIECE;
+        } else if (unit == PpltradesConfig.PriceUnit.AUTO) {
+            unit = ref < 1 ? PpltradesConfig.PriceUnit.STACK : PpltradesConfig.PriceUnit.PIECE;
+        }
+        view = new ViewState(unit, config.priceCurrency);
     }
 
     @Override
@@ -221,11 +226,12 @@ public final class ItemInfoScreen extends Screen {
             button.place(layout.tabs().get(i), true);
             tabButtons.put(section, button);
         }
-        unitWidth = Math.max(buttonWidth(text("unit.piece")), buttonWidth(text("unit.stack")));
+        unitWidth = Math.max(Math.max(buttonWidth(text("unit.piece")), buttonWidth(text("unit.stack"))),
+                buttonWidth(text("unit.shulker")));
         currencyWidth = Arrays.stream(PriceCurrency.values()).map(PriceDisplay::currencyLabel)
                 .mapToInt(this::buttonWidth).max().orElseThrow();
         rangeWidths = Arrays.stream(Range.values()).map(Range::label).mapToInt(this::buttonWidth).toArray();
-        unitButton = addButton(unitLabel(), text("unit.tooltip"), ButtonStyle.STANDARD, () -> view.perStack = !view.perStack);
+        unitButton = addButton(unitLabel(), text("unit.tooltip"), ButtonStyle.STANDARD, () -> view.unit = view.unit.next());
         currencyButton = addButton(PriceDisplay.currencyLabel(view.currency), text("currency.tooltip"), ButtonStyle.STANDARD, () ->
                 view.currency = switch (view.currency) {
                     case DIAMONDS -> PriceCurrency.BLOCKS;
@@ -300,11 +306,15 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private int unit() {
-        return view.perStack ? stack.getMaxStackSize() : 1;
+        return view.unit.size(stack.getMaxStackSize());
     }
 
     private Component unitLabel() {
-        return text(view.perStack ? "unit.stack" : "unit.piece");
+        return text(switch (view.unit) {
+            case STACK -> "unit.stack";
+            case SHULKER -> "unit.shulker";
+            case AUTO, PIECE -> "unit.piece";
+        });
     }
 
     private Map<PriceStats.Window, PriceStats.Trend> priceStats() {
@@ -827,7 +837,7 @@ public final class ItemInfoScreen extends Screen {
 
     private List<Component> listingTip(List<Component> info, boolean local, boolean selected) {
         List<Component> lines = new ArrayList<>();
-        lines.add(PriceDisplay.header(unit(), view.currency).append("  ").append(info.getFirst()));
+        lines.add(PriceDisplay.header(unit(), stack.getMaxStackSize(), view.currency).append("  ").append(info.getFirst()));
         for (int i = 1; i < info.size(); i++) {
             if (!info.get(i).getString().isEmpty()) {
                 lines.add(LOT_LABELS.get(i).copy().append(" · ").append(info.get(i)));

@@ -23,8 +23,16 @@ public final class PriceDisplay {
     }
 
     static MutableComponent header(int quantity, PriceCurrency currency) {
-        return quantity == 1
-                ? Component.translatable("ppltrades.tooltip.price.header.piece", currencyLabel(currency))
+        return header(quantity, quantity, currency);
+    }
+
+    /** "Цена за 1 шт.", "за стак (64)" или "за шалкер (1728)": шалкер — 27 стаков по maxStack. */
+    static MutableComponent header(int quantity, int maxStack, PriceCurrency currency) {
+        if (quantity == 1) {
+            return Component.translatable("ppltrades.tooltip.price.header.piece", currencyLabel(currency));
+        }
+        return maxStack > 1 && quantity == PpltradesConfig.PriceUnit.SHULKER_STACKS * maxStack
+                ? Component.translatable("ppltrades.tooltip.price.header.shulker", quantity, currencyLabel(currency))
                 : Component.translatable("ppltrades.tooltip.price.header.stack", quantity, currencyLabel(currency));
     }
 
