@@ -46,7 +46,11 @@ class Settings:
     reports_per_hour_per_ip: int = 600
     auth_per_minute_per_ip: int = 10
     duplicate_window_seconds: int = 600
-    retention_days: int = 30  # 0 disables age-based deletion
+    # Price/barrel observations and shop sale events are kept for the whole season by default
+    # (0 = never delete by age). Set a positive number of days to purge older rows.
+    retention_days: int = 0
+    shop_event_retention_days: int = 0
+    shop_max_events_per_owner: int = 0  # 0 = no per-owner cap
     prices_cache_seconds: int = 60
     trust_proxy_headers: bool = True
     mojang_has_joined_url: str = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
@@ -64,6 +68,10 @@ class Settings:
             raise ValueError("SECRET must be set and at least 16 characters long")
         if self.retention_days < 0:
             raise ValueError("RETENTION_DAYS must be non-negative (0 disables automatic deletion)")
+        if self.shop_event_retention_days < 0:
+            raise ValueError("SHOP_EVENT_RETENTION_DAYS must be non-negative (0 disables automatic deletion)")
+        if self.shop_max_events_per_owner < 0:
+            raise ValueError("SHOP_MAX_EVENTS_PER_OWNER must be non-negative (0 disables the cap)")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -82,7 +90,9 @@ class Settings:
             reports_per_hour_per_ip=_int("REPORTS_PER_HOUR_PER_IP", 600),
             auth_per_minute_per_ip=_int("AUTH_PER_MINUTE_PER_IP", 10),
             duplicate_window_seconds=_int("DUPLICATE_WINDOW_SECONDS", 600),
-            retention_days=_int("RETENTION_DAYS", 30),
+            retention_days=_int("RETENTION_DAYS", 0),
+            shop_event_retention_days=_int("SHOP_EVENT_RETENTION_DAYS", 0),
+            shop_max_events_per_owner=_int("SHOP_MAX_EVENTS_PER_OWNER", 0),
             prices_cache_seconds=_int("PRICES_CACHE_SECONDS", 60),
             trust_proxy_headers=_bool("TRUST_PROXY_HEADERS", True),
             mojang_has_joined_url=(

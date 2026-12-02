@@ -8,7 +8,6 @@ from app.db import Database
 from app.shop import (
     COMPETITION_SECONDS,
     CLOCK_RETENTION_SECONDS,
-    EVENT_RETENTION_SECONDS,
     INGESTION_RETENTION_SECONDS,
     LEGACY_RETRY_DRIFT_SECONDS,
     MAX_OBSERVATION_AGE,
@@ -270,8 +269,15 @@ def test_purge_expires_events_links_and_bounded_ingestion_metadata(client: TestC
     send(client, BUYER, "Buyer", observation(7, "sale", phase="close"))
     send(client, OTHER, "Rival", observation(20, "rival", x=30, sign=COMPETITOR_SIGN))
     db = client.app.state.db
+    store = client.app.state.shop
     with db._lock:
-        db._conn.execute("UPDATE shop_events SET ts=?", (now - EVENT_RETENTION_SECONDS - 1,))
+        db._conn.execute("UPDATE shop_events SET ts=?", (now - 365 * 86400,))
+    # by default sale history is kept for the whole season: nothing is deleted by age
+    assert store.purge(now) == 0
+    with db._lock:
+        assert db._conn.execute("SELECT COUNT(*) FROM shop_events").fetchone()[0] == 2
+    store.event_retention_seconds = 90 * 86400  # SHOP_EVENT_RETENTION_DAYS=90
+    with db._lock:
         db._conn.execute("UPDATE shop_undercuts SET last_seen=?", (now - COMPETITION_SECONDS - 1,))
         db._conn.execute("UPDATE shop_ingestions SET received_at=?", (now - INGESTION_RETENTION_SECONDS - 1,))
         db._conn.execute("UPDATE shop_observation_clock SET received_at=?", (now - CLOCK_RETENTION_SECONDS - 1,))

@@ -134,8 +134,6 @@ CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(rec
 """
 
 MAX_BARRELS_PER_OWNER = 200
-MAX_EVENTS_PER_OWNER = 2000
-EVENT_RETENTION_SECONDS = 90 * 86400
 # Old queued observations do not rewind current state. A later fresh comparison may infer a net
 # change, but cannot recover unobserved purchases/restocks individually.
 MAX_OBSERVATION_AGE = 3600
@@ -180,8 +178,11 @@ def _revenue(sold: int, price: float | None, old_payment: int | None, new_paymen
 
 
 class ShopStore:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, event_retention_days: int = 0, max_events_per_owner: int = 0) -> None:
+        """event_retention_days / max_events_per_owner: 0 keeps sale history forever / uncapped."""
         self.db = db
+        self.event_retention_seconds = event_retention_days * 86400
+        self.max_events_per_owner = max_events_per_owner
         with db._lock:
             db._conn.executescript(SCHEMA)
             columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_barrels)")}
@@ -482,8 +483,7 @@ class ShopStore:
             events += 1
         return events
 
-    @staticmethod
-    def _event(conn: sqlite3.Connection, barrel: sqlite3.Row, kind: str, ts: int, since: int | None,
+    def _event(self, conn: sqlite3.Connection, barrel: sqlite3.Row, kind: str, ts: int, since: int | None,
                quantity: int, revenue: float | None, estimated: bool, *, buyer: str | None = None,
                price: float | None = None, my_price: float | None = None,
                competitor: tuple[int, int, int] | None = None) -> None:
@@ -496,12 +496,14 @@ class ShopStore:
              barrel["y"], barrel["z"], barrel["item"], barrel["variant"], quantity, revenue, int(estimated),
              buyer, price, my_price, cx, cy, cz),
         )
-        excess = conn.execute(
-            "SELECT id FROM shop_events WHERE owner_uuid=? ORDER BY id DESC LIMIT 1 OFFSET ?",
-            (barrel["owner_uuid"], MAX_EVENTS_PER_OWNER),
-        ).fetchone()
-        if excess is not None:
-            conn.execute("DELETE FROM shop_events WHERE owner_uuid=? AND id<=?", (barrel["owner_uuid"], excess[0]))
+        if self.max_events_per_owner > 0:
+            excess = conn.execute(
+                "SELECT id FROM shop_events WHERE owner_uuid=? ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (barrel["owner_uuid"], self.max_events_per_owner),
+            ).fetchone()
+            if excess is not None:
+                conn.execute("DELETE FROM shop_events WHERE owner_uuid=? AND id<=?",
+                             (barrel["owner_uuid"], excess[0]))
 
     # --- owner API ----------------------------------------------------------------
 
@@ -671,7 +673,10 @@ class ShopStore:
         now = int(time.time()) if now is None else now
 
         def run(conn: sqlite3.Connection) -> int:
-            deleted = conn.execute("DELETE FROM shop_events WHERE ts<?", (now - EVENT_RETENTION_SECONDS,)).rowcount
+            deleted = 0
+            if self.event_retention_seconds > 0:
+                deleted = conn.execute("DELETE FROM shop_events WHERE ts<?",
+                                       (now - self.event_retention_seconds,)).rowcount
             conn.execute("DELETE FROM shop_ingestions WHERE received_at<?", (now - INGESTION_RETENTION_SECONDS,))
             conn.execute("DELETE FROM shop_observation_clock WHERE received_at<?", (now - CLOCK_RETENTION_SECONDS,))
             conn.execute(

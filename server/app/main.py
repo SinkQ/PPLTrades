@@ -707,7 +707,8 @@ def create_app(
     db = Database(settings.db_path, settings.trading_worlds)
     site_logins = SiteLoginStore(db, settings.secret)
     portfolio_store = PortfolioStore(db)
-    shop_store = ShopStore(db)
+    shop_store = ShopStore(db, event_retention_days=settings.shop_event_retention_days,
+                           max_events_per_owner=settings.shop_max_events_per_owner)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
     vault_store = VaultStore(db) if local_site else None
     spot_store = SpotStore(db) if vault_store is not None else None

@@ -187,6 +187,18 @@ def test_startup_retention(settings: Settings, joined: dict[str, str], monkeypat
 def test_negative_retention_is_rejected(settings: Settings) -> None:
     with pytest.raises(ValueError, match="RETENTION_DAYS"):
         replace(settings, retention_days=-1)
+    with pytest.raises(ValueError, match="SHOP_EVENT_RETENTION_DAYS"):
+        replace(settings, shop_event_retention_days=-1)
+    with pytest.raises(ValueError, match="SHOP_MAX_EVENTS_PER_OWNER"):
+        replace(settings, shop_max_events_per_owner=-1)
+
+
+def test_history_is_kept_forever_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("RETENTION_DAYS", "SHOP_EVENT_RETENTION_DAYS", "SHOP_MAX_EVENTS_PER_OWNER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SECRET", "x" * 32)
+    s = Settings.from_env()
+    assert (s.retention_days, s.shop_event_retention_days, s.shop_max_events_per_owner) == (0, 0, 0)
 
 
 def test_full_flow(client: TestClient, joined: dict[str, str]) -> None:
