@@ -19,11 +19,19 @@ jobs:
     steps:
       - name: Notify Telegram
         if: ${{ env.TELEGRAM_TOKEN != '' && env.TELEGRAM_CHAT != '' }}
-        uses: appleboy/telegram-action@68ac04bda0e0f4755e24649161566b4b6732cc83 # v1.1.2
-        with:
-          token: ${{ env.TELEGRAM_TOKEN }}
-          to: ${{ env.TELEGRAM_CHAT }}
-          disable_web_page_preview: true
-          message: |
-            ${{ github.repository }} — ${{ github.event_name == 'issues' && 'Issue' || 'PR' }} #${{ github.event.issue.number || github.event.pull_request.number }}: ${{ github.event.pull_request.merged && 'merged' || github.event.action }}
-            ${{ github.server_url }}/${{ github.repository }}/${{ github.event_name == 'issues' && 'issues' || 'pull' }}/${{ github.event.issue.number || github.event.pull_request.number }}
+        # Plain curl with retries: api.telegram.org sometimes resets the first connection from runners.
+        # Only numbers and fixed words go into the message, passed through env (no PR text in the script).
+        env:
+          KIND: ${{ github.event_name == 'issues' && 'Issue' || 'PR' }}
+          PATH_PART: ${{ github.event_name == 'issues' && 'issues' || 'pull' }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ACTION: ${{ github.event.pull_request.merged && 'merged' || github.event.action }}
+        run: |
+          text="${GITHUB_REPOSITORY} — ${KIND} #${NUMBER}: ${ACTION}
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/${PATH_PART}/${NUMBER}"
+          curl --silent --show-error --fail-with-body \
+            --retry 5 --retry-all-errors --retry-delay 5 --max-time 20 \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT}" \
+            --data-urlencode "text=${text}" \
+            --data "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" > /dev/null
