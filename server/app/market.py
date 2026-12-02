@@ -18,6 +18,8 @@ from .stats import CURRENCY_ITEMS, HISTORY_RANGES, PriceRow, current_state, hist
 DAY = 86400
 WEEK = 7 * DAY
 SOLD_OUT_GLITCH_SECONDS = 5
+SAME_MOMENT_SECONDS = 1  # goods then "sold out" from one player: a real purchase takes longer
+SOLD_OUT_RESTORED_SECONDS = 30 * 60
 MSK_OFFSET = 3 * 3600  # Moscow time: UTC+3, no DST
 # weekly revenue per seller (diamonds), highest tier first; max is exclusive
 REVENUE_TIERS: list[tuple[float, float | None]] = [(450, None), (90, 450), (9, 90), (0, 9)]
@@ -105,6 +107,36 @@ def to_price_row(row: MarketRow) -> PriceRow:
 # --- building blocks ---------------------------------------------------------------
 
 
+def _glitch_rows(rows: list[MarketRow]) -> set[int]:
+    """Indexes of observations that are client glitches around a "sold out", not real states:
+
+    * "sold out" and the same player's report with goods within a few seconds (either order: the
+      client sometimes sends both at once) - nobody buys a barrel out in the same second;
+    * "sold out" after which the very same stock (key, sign, count) is back within half an hour -
+      a sell-out followed by a restock of exactly the same odd amount is not plausible.
+    """
+    seqs: dict[Barrel, list[int]] = defaultdict(list)
+    for i, row in enumerate(rows):
+        seqs[barrel(row)].append(i)
+    glitch: set[int] = set()
+    for seq in seqs.values():
+        for n in range(len(seq) - 1):
+            cur, nxt = rows[seq[n]], rows[seq[n + 1]]
+            same_player = cur.uuid == nxt.uuid
+            if is_sold_out(cur) and not is_sold_out(nxt):
+                if same_player and nxt.ts - cur.ts <= SOLD_OUT_GLITCH_SECONDS:
+                    glitch.add(seq[n])
+                elif n > 0 and nxt.ts - cur.ts <= SOLD_OUT_RESTORED_SECONDS:
+                    before = rows[seq[n - 1]]
+                    if (not is_sold_out(before) and before.count > 0 and (nxt.key, nxt.signs, nxt.count)
+                            == (before.key, before.signs, before.count)):
+                        glitch.add(seq[n])
+            elif (not is_sold_out(cur) and is_sold_out(nxt) and same_player
+                  and nxt.ts - cur.ts <= SAME_MOMENT_SECONDS):
+                glitch.add(seq[n])
+    return glitch
+
+
 def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
     """Items sold, inferred from consecutive observations of each barrel (rows in ts, id order).
 
@@ -115,17 +147,7 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
     attributed to the seller on the sign of the earlier (priced) one.
     """
     rows = list(rows)
-    # A "sold out" immediately followed by the same player's report of the barrel with goods is a
-    # client glitch (seen in pairs within the same second), not a sell-out: skip it entirely.
-    glitch: set[int] = set()
-    last_at: dict[Barrel, int] = {}
-    for i, cur in enumerate(rows):
-        b = barrel(cur)
-        j = last_at.get(b)
-        last_at[b] = i
-        if (j is not None and is_sold_out(rows[j]) and not is_sold_out(cur)
-                and cur.uuid == rows[j].uuid and cur.ts - rows[j].ts <= SOLD_OUT_GLITCH_SECONDS):
-            glitch.add(j)
+    glitch = _glitch_rows(rows)
     prev_of: dict[Barrel, MarketRow] = {}
     sales: list[Sale] = []
     for i, cur in enumerate(rows):
@@ -282,6 +304,30 @@ def _week_revenue(rows: list[MarketRow], sales: list[Sale], start: int, end: int
     return per_seller, total
 
 
+def top_earners(sales: list[Sale], start: int, end: int, limit: int = 5) -> list[dict]:
+    """Sellers with the most revenue in [start, end) and the item that earned each of them the most."""
+    revenue: dict[str, float] = defaultdict(float)
+    count: dict[str, int] = defaultdict(int)
+    by_item: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    items: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for sale in sales:
+        if start <= sale.ts < end and sale.seller and sale.revenue > 0:
+            revenue[sale.seller] += sale.revenue
+            count[sale.seller] += 1
+            by_item[sale.seller][sale.key] += sale.revenue
+            items[sale.seller][sale.key] += sale.items
+    top = sorted(revenue.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:limit]
+    result = []
+    for nick, total in top:
+        key, item_revenue = min(by_item[nick].items(), key=lambda kv: (-kv[1], kv[0]))
+        # "sales" are observed stock decreases, each may cover several items: show items and price too
+        sold = items[nick][key]
+        result.append({"nick": nick, "revenue": round(total, 2), "sales": count[nick],
+                       "topItem": key, "topItemShare": round(100 * item_revenue / total, 1),
+                       "topItemCount": sold, "topItemPrice": round(item_revenue / sold, 4) if sold else None})
+    return result
+
+
 def _revenue_summary(per_seller: dict[str, float], total: float) -> dict:
     values = list(per_seller.values())
     # median among sellers who actually sold something: most listed shops sell nothing in a week,
@@ -349,6 +395,7 @@ def market_stats(
             "days": days,
             "week": week,
             "prev": _revenue_summary(prev_sellers, prev_total),
+            "top": top_earners(sales, week_start, end),
         },
         "activity": grid,
         "activityWeeks": weeks,

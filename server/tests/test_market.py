@@ -6,8 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.market import (
-    MarketRow, activity, estimate_sales, gini, key_analysis, market_stats, revenue_tiers,
-    seller_changes, seller_from_signs, seller_of, top_share,
+    MarketRow, Sale, activity, estimate_sales, gini, key_analysis, market_stats, revenue_tiers,
+    seller_changes, seller_from_signs, seller_of, top_earners, top_share,
 )
 from tests.test_api import ADMIN, UUID, body, empty_report, report, token
 from tests.test_api import client, joined, settings  # noqa: F401  (pytest fixtures)
@@ -64,6 +64,25 @@ def test_sold_out_glitch_followed_by_same_stock_is_not_a_sale() -> None:
     # another player's report a bit later does not cancel a real sell-out
     rows = [row(100, count=10), sold_out(200), row(201, count=64, uuid="other")]
     assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(200, 10)]
+
+
+def test_goods_and_sold_out_in_the_same_second_is_not_a_sale() -> None:
+    # empty barrel, then one player's client sends a stale "11 left" and "sold out" at once
+    rows = [row(100, count=20), sold_out(200), row(5000, count=11), sold_out(5000)]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(200, 20)]
+    # a buyer with the mod: sees the barrel, buys it out half a minute later -> a sale
+    rows = [row(100, count=1), sold_out(130)]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(130, 1)]
+
+
+def test_sold_out_with_the_same_stock_back_soon_is_not_a_sale() -> None:
+    rows = [row(100, count=7), sold_out(200), row(560, count=7, uuid="other")]
+    assert estimate_sales(rows) == []
+    # a different amount (a real restock) or a long pause keeps the sell-out
+    rows = [row(100, count=7), sold_out(200), row(560, count=27, uuid="other")]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(200, 7)]
+    rows = [row(100, count=7), sold_out(200), row(200 + 3 * 3600, count=7, uuid="other")]
+    assert [(s.ts, s.items) for s in estimate_sales(rows)] == [(200, 7)]
 
 
 def test_sold_out_after_owner_change_is_not_a_sale() -> None:
@@ -141,6 +160,29 @@ def test_market_stats_kpis_and_revenue() -> None:
     assert all(p["t"] % 86400 == 0 for p in stats["days"][:-1])
     assert stats["days"][-1]["medians"] == {"glass": 0.25, "redstone": 0.5}
     assert len(stats["activity"]) == 7 and all(len(h) == 24 for h in stats["activity"])
+    # Kiozort sold nothing: only sellers with revenue make the top
+    assert stats["revenue"]["top"] == [
+        {"nick": "MrGrand434", "revenue": 32.0, "sales": 2, "topItem": "redstone", "topItemShare": 100.0,
+         "topItemCount": 64, "topItemPrice": 0.5}]
+
+
+def test_top_earners() -> None:
+    def sale(ts: int, seller: str | None, key: str, revenue: float) -> Sale:
+        return Sale(ts, seller, key, 1, revenue)
+
+    sales = [
+        sale(5, "Kiozort", "trident", 90.0), sale(6, "Kiozort", "enchanted_book@swift_sneak=3", 10.0),
+        sale(7, "Kiozort", "trident", 20.0),
+        sale(8, "Steve_1", "glass", 30.0), sale(9, None, "glass", 999.0),  # no nickname: skipped
+        sale(1, "Alex_2", "diamond_block", 500.0),  # before the window
+        sale(10, "Alex_2", "torch", 0.0),  # no revenue
+        *[sale(5, f"Seller{i}", "dirt", float(i)) for i in range(1, 6)],
+    ]
+    top = top_earners(sales, 2, 11)
+    assert [t["nick"] for t in top] == ["Kiozort", "Steve_1", "Seller5", "Seller4", "Seller3"]
+    assert top[0] == {"nick": "Kiozort", "revenue": 120.0, "sales": 3, "topItem": "trident",
+                      "topItemShare": 91.7, "topItemCount": 2, "topItemPrice": 55.0}
+    assert top_earners([], 0, 10) == []
 
 
 def test_key_analysis() -> None:
@@ -171,7 +213,8 @@ STATS_KEYS = {"generatedAt", "days", "kpi", "stock", "revenue", "activity", "act
 def test_stats_endpoint(client: TestClient) -> None:
     other = "e" * 32
     client.post("/v1/reports", headers=token(), json=body(report(x=1)))
-    client.post("/v1/reports", headers=token(), json=body(empty_report(1)))
+    # sold out seen by another player (one player's goods + "sold out" in the same second is a glitch)
+    client.post("/v1/reports", headers=token(uuid="d" * 32), json=body(empty_report(1)))
     client.post("/v1/reports", headers=token(uuid=other), json=body(report(x=2, item="glass")))
     prices_before = client.get("/v1/prices").json()["items"]
 
@@ -181,7 +224,9 @@ def test_stats_endpoint(client: TestClient) -> None:
     assert set(stats) == STATS_KEYS
     assert stats["kpi"]["listings"] == 1 and stats["stock"] == {"glass": 1280}
     assert stats["revenue"]["week"]["total"] == 10.0  # 1280 redstone at 2 stacks per diamond sold out
-    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev"}
+    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top"}
+    assert all(set(t) == {"nick", "revenue", "sales", "topItem", "topItemShare",
+                                     "topItemCount", "topItemPrice"} for t in stats["revenue"]["top"])
     assert client.get("/v1/stats").json() == stats  # cached
 
     # a ban drops the caches and the banned account's reports
