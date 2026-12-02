@@ -514,6 +514,25 @@ public final class PriceAdvisor {
         return out;
     }
 
+    /** С этой суммы цену в блоках округляем до целых АБ: ошибка округления не больше ~10%. */
+    static final int BLOCKS_FROM = 45;
+
+    /**
+     * С валютой «блоки» или «блоки + остаток» дорогую цену пишем целыми блоками: 175 → 180 алм («20 аб»).
+     * Ближайшее кратное 9; если вверх лот встаёт за следующим конкурентом — вниз (171, «19 аб»).
+     */
+    public static Quote toBlocks(Quote q, Double below, ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency currency) {
+        if (q == null || currency == null || currency == ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency.DIAMONDS
+                || q.price() < BLOCKS_FROM || q.price() % 9 == 0) {
+            return q;
+        }
+        int down = q.price() / 9 * 9;
+        int up = down + 9;
+        boolean upAllowed = below == null || (double) up / q.pack() < below;
+        int price = upAllowed && up - q.price() <= q.price() - down ? up : down;
+        return new Quote(q.pack(), price);
+    }
+
     /** Текст строки цены для таблички: «16 шт - 3 алм», «2 ст - 1 алм», «1 шт - 2 аб». */
     public static String signLine(Quote q, int maxStack) {
         return quantityText(q.pack(), maxStack) + " - " + priceText(q.price());

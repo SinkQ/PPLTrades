@@ -88,7 +88,8 @@ public final class PriceSlider {
         double unit = PriceAdvisor.priceAt(anchors, value);
         // Округление до целых алмазов не должно ставить лот за следующим конкурентом в очереди.
         Double below = PriceAdvisor.nextAbove(anchors, unit);
-        return PriceAdvisor.snap(unit, maxStack, packHint, below, maxPack, anchors.marketPacks());
+        PriceAdvisor.Quote q = PriceAdvisor.snap(unit, maxStack, packHint, below, maxPack, anchors.marketPacks());
+        return PriceAdvisor.toBlocks(q, below, ru.sink_q.ppltrades.PpltradesConfig.get().priceCurrency);
     }
 
     public static int speedColor(PriceAdvisor.Speed speed) {
