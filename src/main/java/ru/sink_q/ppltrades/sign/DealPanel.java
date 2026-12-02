@@ -986,7 +986,7 @@ final class DealPanel extends AbstractWidget {
         String delta = signedPercent(lot.unit() / verdict.here().unit() - 1);
         MutableComponent left = Component.literal(index < 0 ? "" : (index + 1) + ". ").withColor(C_DIM)
                 .append(Component.literal(sellerName(lot)).withColor(hover ? C_TEXT : C_MUTED))
-                .append(Component.literal(" " + price(lot.unit())).withColor(C_GOOD))
+                .append(Component.literal(" " + unitPrice(lot.unit())).withColor(C_GOOD))
                 .append(Component.literal(" " + delta).withColor(C_GOOD));
         Component where = minimal() ? Component.empty()
                 : Component.literal(direction(lot) + " " + distance(lot) + tr("blocks").getString()).withColor(C_INFO);
