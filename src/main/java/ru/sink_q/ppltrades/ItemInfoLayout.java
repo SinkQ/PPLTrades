@@ -52,7 +52,7 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
         int tabY = bodyTop + verticalInset;
         Rect tabRow = new Rect(workLeft, tabY, rights - workLeft, actionHeight);
         int[] tabWidths = compact ? metrics.tabs() : java.util.Arrays.copyOfRange(metrics.tabs(), 1, 4);
-        List<Rect> tabs = row(tabRow, GAP, tabWidths);
+        List<Rect> tabs = segments(tabRow, tabWidths);
         int workTop = tabRow.bottom() + verticalInset;
         int bottom = panel.bottom() - verticalInset;
         Rect work = Rect.edges(workLeft, workTop, rights, bottom);
@@ -87,6 +87,20 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
             previous = next;
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Adjacent segments of one tab track: equal widths when every label fits that way, otherwise proportional to the
+     * desired widths. Segments touch (no gap); the track draws the dividers.
+     */
+    static List<Rect> segments(Rect bounds, int... desired) {
+        int widest = java.util.Arrays.stream(desired).max().orElse(0);
+        if (widest * desired.length <= bounds.width()) {
+            int[] equal = new int[desired.length];
+            java.util.Arrays.fill(equal, widest);
+            return row(bounds, 0, equal);
+        }
+        return row(bounds, 0, desired);
     }
 
     static Rect scrollContent(Rect pane) {

@@ -561,7 +561,10 @@
   "ppltrades.shop.loading": "Loading your barrels…",
   "ppltrades.shop.error": "Could not load data. Check the connection to the price service and press Refresh.",
   "ppltrades.shop.unauthorized": "Could not verify your Minecraft account. The dashboard needs a licensed account on PepeLand.",
-  "ppltrades.shop.empty": "Nothing here yet. Open your shop barrel in the trading world: if your nickname is on its sign, it will appear here. Purchases are seen when someone with PPLTrades opens the barrel: the buyer or you. Keep price collection enabled in F7.",
+  "ppltrades.shop.empty": "Nothing here yet",
+  "ppltrades.shop.empty.barrels": "Open your shop barrel and it will show up here.",
+  "ppltrades.shop.empty.history": "Purchases and barrel events will show up here.",
+  "ppltrades.shop.empty.collect": "Turn on \"Send price reports\" in settings (%s).",
   "ppltrades.shop.sold_out": "Sold out",
   "ppltrades.shop.in_stock": "%s pcs",
   "ppltrades.shop.updated": "updated %s",
@@ -644,6 +647,5 @@
   "ppltrades.shop.window.week": "7 days",
   "ppltrades.shop.window.month": "30 days",
   "ppltrades.shop.window.value": "%s pcs · %s · purchases: %s",
-  "ppltrades.shop.window.buyers": "buyers: %s",
-  "ppltrades.shop.history.empty": "No events yet. Purchases, sold-out barrels and cheaper competitors will show up here."
+  "ppltrades.shop.window.buyers": "buyers: %s"
 }

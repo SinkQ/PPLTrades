@@ -222,8 +222,10 @@ public final class ItemInfoScreen extends Screen {
             Section section = layout.sections().get(i);
             Component label = TAB_LABELS.get(section.ordinal());
             TradeScreenButton button = addButton(label, section == Section.SELL ? text("sell.tab.tooltip") : null,
-                    ButtonStyle.NAV, () -> selectSection(section));
-            button.place(layout.tabs().get(i), true);
+                    ButtonStyle.TAB, () -> selectSection(section));
+            Rect tab = layout.tabs().get(i);
+            button.place(new Rect(tab.x() + TAB_INSET, tab.y() + TAB_INSET,
+                    Math.max(0, tab.width() - 2 * TAB_INSET), Math.max(0, tab.height() - 2 * TAB_INSET)), true);
             tabButtons.put(section, button);
         }
         unitWidth = Math.max(Math.max(buttonWidth(text("unit.piece")), buttonWidth(text("unit.stack"))),
@@ -559,6 +561,14 @@ public final class ItemInfoScreen extends Screen {
             g.fill(bounds.x() + 1, layout.bodyTop(), layout.divider(), bounds.bottom() - 1, SIDEBAR);
             g.fill(layout.divider(), layout.bodyTop(), layout.divider() + 1, bounds.bottom() - 1, ROW_BORDER);
         }
+        // drawn before the widgets: the tab buttons are segments inside this shared track
+        List<Section> sections = layout.sections();
+        boolean[] emphasised = new boolean[sections.size()];
+        for (int i = 0; i < emphasised.length; i++) {
+            TradeScreenButton tab = tabButtons.get(sections.get(i));
+            emphasised[i] = tab != null && (tab.selected || tab.isMouseOver(mouseX, mouseY));
+        }
+        tabTrack(g, layout.tabs(), emphasised);
     }
 
     @Override
@@ -650,24 +660,51 @@ public final class ItemInfoScreen extends Screen {
             g.text(font, TradeScreenButton.elide(font, empty, clip.width()), clip.x(), y, MUTED, false);
             return;
         }
+        int headerY = y + (table.headerHeight() - font.lineHeight + 1) / 2;
         surface(g, clip.x(), y, clip.width(), table.headerHeight(), SURFACE, ROW_BORDER);
         for (int i = 0; i < table.columns().size(); i++) {
             Rect col = table.columns().get(i);
-            drawFit(g, ItemInfoPrices.HEADERS.get(i), clip.x() + col.x(), y + 2, col.width(), MUTED);
+            drawCell(g, ItemInfoPrices.HEADERS.get(i), clip.x() + col.x(), headerY, col.width(),
+                    ItemInfoPrices.numeric(i), MUTED);
         }
         y += table.headerHeight();
+        boolean first = true;
         for (var row : table.rows()) {
-            g.fill(clip.x(), y, clip.right(), y + 1, ROW_BORDER);
+            if (!first) {
+                g.fill(clip.x() + 2, y, clip.right() - 2, y + 1, ROW_BORDER);
+            }
+            first = false;
+            // all cells start at the top of the row's centred text block, so first lines share a baseline
+            // (the pixel row at y is the separator; the glyphs fill the top line-1 pixels of each text line)
+            int top = y + 1 + (row.height() - row.block()) / 2;
             for (int i = 0; i < row.values().size(); i++) {
                 Rect col = table.columns().get(i);
-                int textY = y + 3;
+                int x = clip.x() + col.x();
+                int w = col.width();
+                boolean median = i == 1;
+                if (median && table.inlineChange()) {
+                    w -= ItemInfoPrices.CHANGE_GAP + table.changeWidth();
+                    if (row.change() != null) {
+                        drawFit(g, row.change(), x + w + ItemInfoPrices.CHANGE_GAP, top, table.changeWidth(), TEXT);
+                    }
+                }
+                int textY = top;
                 for (Component value : row.values().get(i)) {
-                    drawFit(g, value, clip.x() + col.x(), textY, col.width(), i == 1 ? ACCENT_TEXT : TEXT);
+                    drawCell(g, value, x, textY, w, ItemInfoPrices.numeric(i), median ? ACCENT_TEXT : TEXT);
                     textY += font.lineHeight;
+                }
+                if (median && !table.inlineChange() && row.change() != null) {
+                    drawCell(g, row.change(), x, textY, w, true, TEXT);
                 }
             }
             y += row.height();
         }
+        g.fill(clip.x() + 2, y, clip.right() - 2, y + 1, ROW_BORDER);
+    }
+
+    private void drawCell(GuiGraphicsExtractor g, Component text, int x, int y, int width, boolean right, int color) {
+        int w = font.width(text);
+        drawFit(g, text, right && w < width ? x + width - w : x, y, width, color);
     }
 
     private void drawChart(GuiGraphicsExtractor g, int mouseX, int mouseY) {

@@ -29,6 +29,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -766,6 +768,63 @@ public final class PriceApi {
             JsonObject done = result;
             Minecraft.getInstance().execute(() -> onDone.accept(doneSource, done));
         });
+    }
+
+    // ---- Аватары авторов комментариев ----
+
+    /** PNG лица 8x8 (с наложенным слоем шляпы) весит сотни байт; запас на большие картинки до 64x64. */
+    static final int MAX_AVATAR_BYTES = 16 * 1024;
+
+    /**
+     * Свои потоки для аватаров: десятки мелких запросов не должны стоять в очереди за ценами и комментариями
+     * в однопоточном {@link #EXECUTOR}, а друг друга ждать по одному.
+     */
+    private static final ExecutorService AVATAR_EXECUTOR = Executors.newFixedThreadPool(3, r -> {
+        Thread t = new Thread(r, "PPLTrades-Avatars");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** Ответ на запрос аватара: HTTP-статус (0 — сервер недоступен/ошибка связи) и тело при 200. */
+    public record Avatar(int status, byte[] png) {}
+
+    /** {@code /v1/comments/avatar/{uuid}}: 32 строчные hex-цифры без дефисов. */
+    static String avatarPath(UUID id) {
+        return "/v1/comments/avatar/" + id.toString().replace("-", "").toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * GET {@code /v1/comments/avatar/{uuid}} — лицо автора 8x8 PNG, собранное и закешированное бэкендом.
+     * 404 — своего скина нет (рисовать стандартный), 503 — бэкенд занят. Предпочитается адрес, с которого
+     * пришли комментарии ({@code pinnedBase}), если он всё ещё разрешён. Будущее завершается в потоке загрузки.
+     */
+    public static CompletableFuture<Avatar> fetchAvatar(UUID id, String pinnedBase) {
+        java.util.Objects.requireNonNull(id, "id");
+        String path = avatarPath(id);
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                java.util.function.Function<String, HttpRequest> req = base -> HttpRequest.newBuilder(URI.create(base + path))
+                        .timeout(Duration.ofSeconds(15))
+                        .header("User-Agent", "PPLTrades/" + modVersion())
+                        .header("Accept", "image/png")
+                        .GET().build();
+                HttpResponse<byte[]> response;
+                if (COMMENTS_PREVIEW) {
+                    response = ApiTransport.sendPreviewBytes(req, MAX_AVATAR_BYTES);
+                } else {
+                    String base = pinnedBase != null && ApiTransport.baseUrls().contains(pinnedBase) ? pinnedBase : null;
+                    response = ApiTransport.sendBytes(base, req, MAX_AVATAR_BYTES);
+                }
+                int status = response.statusCode();
+                return new Avatar(status, status == 200 ? response.body() : null);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return new Avatar(0, null);
+            } catch (Exception e) {
+                Ppltrades.LOGGER.debug("Не удалось загрузить аватар {}: {}", id, e.toString());
+                return new Avatar(0, null);
+            }
+        }, AVATAR_EXECUTOR);
     }
 
     /**

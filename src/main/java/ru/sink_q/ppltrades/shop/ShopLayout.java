@@ -5,26 +5,41 @@ import java.util.List;
 
 import static ru.sink_q.ppltrades.TradeScreenTheme.CONTROL_HEIGHT;
 import static ru.sink_q.ppltrades.TradeScreenTheme.HEADER_HEIGHT;
+import static ru.sink_q.ppltrades.TradeScreenTheme.SIDEBAR_INSET;
+import static ru.sink_q.ppltrades.TradeScreenTheme.SIDEBAR_STEP;
+import static ru.sink_q.ppltrades.TradeScreenTheme.SIDEBAR_TOP;
+import static ru.sink_q.ppltrades.TradeScreenTheme.sidebarButtonWidth;
+import static ru.sink_q.ppltrades.TradeScreenTheme.sidebarDivider;
 
 /**
- * Разметка «Моих бочек» в общем стиле торговых окон (как меню поиска предметов): панель по центру, шапка с
- * кнопкой «Назад» слева и «Обновить» справа, ряд вкладок, прокручиваемое содержимое и необязательный ряд
- * действий снизу. Чистая арифметика, проверяется тестом.
+ * Разметка «Моих бочек» в общем стиле окна настроек: панель по центру, шапка с кнопкой «Назад» слева и
+ * «Обновить» справа, слева колонка разделов (как в настройках), вертикальный разделитель, справа прокручиваемое
+ * содержимое и необязательный ряд действий снизу. Если для колонки не хватает места (маленькое окно или крупный
+ * масштаб интерфейса), разделы становятся рядом вкладок над содержимым. Чистая арифметика, проверяется тестом.
+ *
+ * @param divider x вертикального разделителя колонки разделов, или -1 в режиме вкладок
  */
-record ShopLayout(Rect panel, Rect close, Rect refresh, List<Rect> tabs, Rect content, Rect footer, int bodyTop) {
+record ShopLayout(Rect panel, Rect close, Rect refresh, List<Rect> tabs, Rect content, Rect footer, int bodyTop,
+                  int divider) {
     static final int INSET = 8;
     static final int GAP = 4;
     static final int SCROLLBAR = 5;
     static final int TAB_COUNT = 3;
-    private static final int MAX_WIDTH = 600;
+    /** Отступ содержимого от разделителя и шапки — как у первой кнопки колонки. */
+    static final int CONTENT_PAD = SIDEBAR_TOP;
+    /** Ширина как у окна настроек. */
+    private static final int MAX_WIDTH = 656;
     private static final int MAX_HEIGHT = 440;
     private static final int NARROW = 280;
+    /** Уже этого справа от колонки разделов содержимое не ужимаем: переходим на вкладки сверху. */
+    static final int MIN_SIDEBAR_CONTENT = 260;
 
     /**
-     * @param refreshWidth желаемая ширина кнопки «Обновить»
-     * @param footer       нужен ли ряд действий снизу
+     * @param refreshWidth  желаемая ширина кнопки «Обновить»
+     * @param tabLabelWidth ширина самой длинной подписи раздела
+     * @param footer        нужен ли ряд действий снизу
      */
-    static ShopLayout fit(int width, int height, int refreshWidth, boolean footer) {
+    static ShopLayout fit(int width, int height, int refreshWidth, int tabLabelWidth, boolean footer) {
         int marginX = Math.clamp((width - 180) / 2, 0, 12);
         int marginY = Math.clamp((height - 120) / 2, 0, 12);
         int w = Math.max(0, Math.min(MAX_WIDTH, width - 2 * marginX));
@@ -35,26 +50,82 @@ record ShopLayout(Rect panel, Rect close, Rect refresh, List<Rect> tabs, Rect co
         Rect close = new Rect(panel.x() + 12, panel.y() + (header - CONTROL_HEIGHT) / 2, CONTROL_HEIGHT, CONTROL_HEIGHT);
         int refreshW = Math.max(CONTROL_HEIGHT, Math.min(refreshWidth, (w - 24) / 3));
         Rect refresh = new Rect(panel.right() - 12 - refreshW, close.y(), refreshW, CONTROL_HEIGHT);
-
-        int x = panel.x() + INSET;
-        int innerWidth = Math.max(0, w - 2 * INSET);
-        int tabY = bodyTop + INSET;
-        int tabWidth = Math.max(0, (innerWidth - (TAB_COUNT - 1) * GAP) / TAB_COUNT);
-        List<Rect> tabs = new ArrayList<>(TAB_COUNT);
-        for (int i = 0; i < TAB_COUNT; i++) {
-            int left = x + i * (tabWidth + GAP);
-            int right = i == TAB_COUNT - 1 ? x + innerWidth : left + tabWidth;
-            tabs.add(new Rect(left, tabY, right - left, CONTROL_HEIGHT));
-        }
         int bottom = panel.bottom() - 1 - INSET;
-        int contentTop = tabY + CONTROL_HEIGHT + INSET;
+
+        int buttonWidth = sidebarButtonWidth(tabLabelWidth, w);
+        int divider = sidebarDivider(panel.x(), buttonWidth);
+        int sideContentX = divider + 1 + CONTENT_PAD;
+        int sideContentRight = panel.right() - 1 - INSET;
+        int sidebarHeight = SIDEBAR_TOP + (TAB_COUNT - 1) * SIDEBAR_STEP + CONTROL_HEIGHT + INSET;
+        boolean sidebar = sideContentRight - sideContentX >= MIN_SIDEBAR_CONTENT
+                && panel.bottom() - 1 - bodyTop >= sidebarHeight;
+
+        List<Rect> tabs = new ArrayList<>(TAB_COUNT);
+        int x;
+        int right;
+        int contentTop;
+        if (sidebar) {
+            int tabX = panel.x() + 1 + SIDEBAR_INSET;
+            for (int i = 0; i < TAB_COUNT; i++) {
+                tabs.add(new Rect(tabX, bodyTop + SIDEBAR_TOP + i * SIDEBAR_STEP, buttonWidth, CONTROL_HEIGHT));
+            }
+            x = sideContentX;
+            right = sideContentRight;
+            contentTop = bodyTop + CONTENT_PAD;
+        } else {
+            divider = -1;
+            x = panel.x() + INSET;
+            right = panel.right() - INSET;
+            int innerWidth = Math.max(0, right - x);
+            int tabY = bodyTop + INSET;
+            int tabWidth = Math.max(0, (innerWidth - (TAB_COUNT - 1) * GAP) / TAB_COUNT);
+            for (int i = 0; i < TAB_COUNT; i++) {
+                int left = x + i * (tabWidth + GAP);
+                int r = i == TAB_COUNT - 1 ? x + innerWidth : left + tabWidth;
+                tabs.add(new Rect(left, tabY, r - left, CONTROL_HEIGHT));
+            }
+            contentTop = tabY + CONTROL_HEIGHT + INSET;
+        }
+        int innerWidth = Math.max(0, right - x);
         Rect footerRect = footer
                 ? new Rect(x, Math.max(contentTop, bottom - CONTROL_HEIGHT), innerWidth, CONTROL_HEIGHT)
                 : new Rect(x, bottom, innerWidth, 0);
         int contentBottom = footer ? footerRect.y() - GAP : bottom;
         Rect content = new Rect(x, contentTop, innerWidth, Math.max(0, contentBottom - contentTop));
-        return new ShopLayout(panel, close, refresh, List.copyOf(tabs), content, footerRect, bodyTop);
+        return new ShopLayout(panel, close, refresh, List.copyOf(tabs), content, footerRect, bodyTop, divider);
     }
+
+    /** Разделы показаны колонкой слева (а не вкладками сверху). */
+    boolean sidebar() {
+        return divider >= 0;
+    }
+
+    /** Индекс раздела под курсором или -1. */
+    int tabAt(double mx, double my) {
+        for (int i = 0; i < tabs.size(); i++) {
+            if (tabs.get(i).contains(mx, my)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Высота блока пустого состояния: строки заголовка, зазор и строки подсказки. */
+    static int emptyHeight(int titleLines, int hintLines, int lineHeight) {
+        return (titleLines + hintLines) * lineHeight + (hintLines > 0 ? EMPTY_TITLE_GAP : 0);
+    }
+
+    /**
+     * Пустое состояние (и загрузка/ошибка): заголовок и строки подсказки по центру содержимого.
+     *
+     * @return верх первой строки; если блок не помещается, прижимается к верху содержимого
+     */
+    static int emptyTop(Rect content, int titleLines, int hintLines, int lineHeight) {
+        return content.y() + Math.max(0, (content.height() - emptyHeight(titleLines, hintLines, lineHeight)) / 2);
+    }
+
+    /** Зазор между заголовком пустого состояния и подсказкой. */
+    static final int EMPTY_TITLE_GAP = 4;
 
     /** Заголовок: от кнопки «Назад» до «Обновить». */
     Rect title() {

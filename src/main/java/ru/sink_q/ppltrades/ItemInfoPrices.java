@@ -1,6 +1,5 @@
 package ru.sink_q.ppltrades;
 
-import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
@@ -60,50 +59,109 @@ final class ItemInfoPrices {
         }
     }
 
-    record Table(List<Rect> columns, List<Row> rows, int headerHeight, int height) {
+    /** Visible space between the median and its change when both share one line. */
+    static final int CHANGE_GAP = 3;
+    /** Minimum space between adjacent summary columns; numeric columns are right-aligned against it. */
+    static final int COLUMN_GAP = 6;
+    /** Padding above and below the text block of every period row. */
+    static final int ROW_PADDING = 3;
+    private static final int RISE = 0xF87171;
+    private static final int FALL = 0x4ADE80;
+
+    /**
+     * @param changeWidth width reserved at the right of the median column for the change when it is drawn on the
+     *                    same line as the median; {@code 0} means the change goes on the line below the median
+     */
+    record Table(List<Rect> columns, List<Row> rows, int headerHeight, int height, int changeWidth) {
+        boolean inlineChange() {
+            return changeWidth > 0;
+        }
     }
 
-    record Row(List<List<Component>> values, int height) {
+    /**
+     * @param change median change against the previous window, or {@code null}
+     * @param block  height of the row's text block (all cells start at its top, so the first lines share a baseline)
+     */
+    record Row(List<List<Component>> values, Component change, int block, int height) {
+    }
+
+    /** Period names are text; every other summary column holds numbers and is right-aligned. */
+    static boolean numeric(int column) {
+        return column > 0;
     }
 
     static Table table(Map<PriceStats.Window, PriceStats.Trend> prices, int unit, PriceCurrency currency,
                        int width, int line, ToIntFunction<Component> measure) {
         if (prices == null || prices.values().stream().noneMatch(trend -> trend.current() != null)) {
-            return new Table(List.of(), List.of(), 0, line);
+            return new Table(List.of(), List.of(), 0, line, 0);
         }
-        List<Rect> columns = row(new Rect(3, 0, Math.max(1, width - 6), line), GAP, columnWidths(measure));
-        List<Row> rows = new ArrayList<>();
-        int height = line + 5;
+        int available = Math.max(1, width - 6);
+        // The header-based budget only decides whether a mixed price breaks between its denominations.
+        List<Rect> budget = row(new Rect(3, 0, available, line), GAP, columnWidths(measure));
+        List<List<List<Component>>> cells = new ArrayList<>();
+        List<Component> changes = new ArrayList<>();
         List<Component> dash = List.of(Component.literal("—"));
         for (PriceStats.Window window : PriceStats.Window.values()) {
             var trend = prices.get(window);
             List<Component> period = List.of(Component.translatable("ppltrades.tooltip.price.window." + window.key));
-            List<List<Component>> values;
             if (trend == null || trend.current() == null) {
-                values = List.of(period, dash, dash, dash, dash);
-            } else {
-                var current = trend.current();
-                int medianWidth = columns.get(1).width();
-                var med = new ArrayList<>(PriceDisplay.tableLines(current.median() * unit, currency, medianWidth, measure));
-                Component change = change(current, trend.previous());
-                if (change != null) {
-                    Component joined = med.getLast().copy().append(" ").append(change);
-                    if (measure.applyAsInt(joined) <= medianWidth) {
-                        med.set(med.size() - 1, joined);
-                    } else {
-                        med.add(change);
-                    }
-                }
-                values = List.of(period, List.copyOf(med),
-                        PriceDisplay.tableLines(current.min() * unit, currency, columns.get(2).width(), measure),
-                        PriceDisplay.tableLines(current.avg() * unit, currency, columns.get(3).width(), measure),
-                        List.of(Component.literal(Integer.toString(current.n()))));
+                cells.add(List.of(period, dash, dash, dash, dash));
+                changes.add(null);
+                continue;
             }
-            int rowHeight = values.stream().mapToInt(List::size).max().orElse(1) * line + 5;
-            rows.add(new Row(values, rowHeight));
-            height += rowHeight;
+            var current = trend.current();
+            cells.add(List.of(period,
+                    PriceDisplay.tableLines(current.median() * unit, currency, budget.get(1).width(), measure),
+                    PriceDisplay.tableLines(current.min() * unit, currency, budget.get(2).width(), measure),
+                    PriceDisplay.tableLines(current.avg() * unit, currency, budget.get(3).width(), measure),
+                    List.of(Component.literal(Integer.toString(current.n())))));
+            changes.add(change(current, trend.previous()));
         }
-        return new Table(columns, List.copyOf(rows), line + 5, height);
+
+        int columnCount = HEADERS.size();
+        int[] natural = new int[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            natural[i] = measure.applyAsInt(HEADERS.get(i));
+            for (List<List<Component>> values : cells) {
+                for (Component value : values.get(i)) {
+                    natural[i] = Math.max(natural[i], measure.applyAsInt(value));
+                }
+            }
+        }
+        int changeWidth = changes.stream().filter(java.util.Objects::nonNull)
+                .mapToInt(measure).max().orElse(0);
+        int gaps = (columnCount - 1) * COLUMN_GAP;
+        int plain = Arrays.stream(natural).sum() + gaps;
+        boolean inline = changeWidth > 0
+                && cells.stream().allMatch(values -> values.get(1).size() == 1)
+                && plain + CHANGE_GAP + changeWidth <= available;
+        if (inline) {
+            natural[1] += CHANGE_GAP + changeWidth;
+        } else {
+            natural[1] = Math.max(natural[1], changeWidth);
+        }
+        List<Rect> columns = row(new Rect(3, 0, available, line), COLUMN_GAP, natural);
+
+        int[] blocks = new int[cells.size()];
+        int tallest = 0;
+        for (int r = 0; r < cells.size(); r++) {
+            int lines = cells.get(r).stream().mapToInt(List::size).max().orElse(1);
+            if (!inline && changes.get(r) != null) {
+                lines = Math.max(lines, cells.get(r).get(1).size() + 1);
+            }
+            blocks[r] = lines * line;
+            tallest = Math.max(tallest, blocks[r]);
+        }
+        // every period row gets the height of the tallest one, so "Час" without a trend line lines up
+        int rowHeight = tallest + 2 * ROW_PADDING;
+        int headerHeight = line + 5;
+        List<Row> rows = new ArrayList<>();
+        for (int r = 0; r < cells.size(); r++) {
+            rows.add(new Row(cells.get(r), changes.get(r), blocks[r], rowHeight));
+        }
+        // one-pixel separator under the last row closes the table
+        int height = headerHeight + rows.size() * rowHeight + 1;
+        return new Table(columns, List.copyOf(rows), headerHeight, height, inline ? changeWidth : 0);
     }
 
     private static Component change(PriceStats current, PriceStats previous) {
@@ -114,9 +172,13 @@ final class ItemInfoPrices {
         if (!Double.isFinite(pct)) {
             return null;
         }
+        long rounded = Math.round(Math.abs(pct));
+        if (rounded == 0) {
+            return null;
+        }
         boolean up = pct > 0;
-        return Component.literal((up ? "▲ +" : "▼ ") + Math.round(pct) + "%")
-                .withStyle(up ? ChatFormatting.RED : ChatFormatting.GREEN);
+        // The arrow already carries the sign; "▲38%" keeps the change short enough to sit beside the median.
+        return Component.literal((up ? "▲" : "▼") + rounded + "%").withColor(up ? RISE : FALL);
     }
 
     record Toolbar(Rect title, List<Rect> buttons, int bottom) {

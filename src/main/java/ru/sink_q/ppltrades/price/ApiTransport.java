@@ -21,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -34,7 +35,8 @@ import java.util.function.Function;
  * Прокси: {@code "system"} (по умолчанию: системный прокси Windows или переменные HTTPS_PROXY/HTTP_PROXY),
  * {@code "none"}, либо явный {@code "http://host:port"}. Встроенный HTTP-клиент Java работает только с HTTP-прокси
  * (у большинства VPN-клиентов это «mixed»/HTTP-порт, например 127.0.0.1:10809 или :7890).
- * Вызывается только из сетевого потока PriceApi.
+ * Вызывается из сетевого потока PriceApi и из потоков загрузки аватаров, поэтому общее состояние
+ * (клиенты, найденный прокси, последний рабочий маршрут) потокобезопасно.
  */
 final class ApiTransport {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(8);
@@ -46,6 +48,8 @@ final class ApiTransport {
 
     record Response(String base, HttpResponse<String> http) {}
 
+    private record Answer<T>(String base, HttpResponse<T> http) {}
+
     /** Маршрут: null = напрямую, иначе адрес HTTP-прокси. */
     private record Route(InetSocketAddress proxy) {
         String label() {
@@ -55,13 +59,15 @@ final class ApiTransport {
 
     private record PreferredRoute(List<String> bases, List<Route> routes, String base, Route route) {}
 
-    private static final Map<Route, HttpClient> CLIENTS = new LinkedHashMap<>();
+    /** Последний ответивший адрес и маршрут вместе с порядком маршрутов, при котором он был выбран. */
+    private record LastRoute(String base, Route route, List<Route> order) {}
+
+    private static final Map<Route, HttpClient> CLIENTS = new ConcurrentHashMap<>();
+    // detectedProxy под монитором класса (configuredProxy synchronized)
     private static InetSocketAddress detectedProxy;
-    private static long proxyDetectedAt;
-    private static PreferredRoute preferredRoute;
-    private static String lastBase;
-    private static Route lastRoute;
-    private static List<Route> lastRouteOrder = List.of();
+    private static volatile long proxyDetectedAt;
+    private static volatile PreferredRoute preferredRoute;
+    private static volatile LastRoute lastRoute = new LastRoute(null, null, List.of());
 
     private ApiTransport() {
     }
@@ -106,6 +112,22 @@ final class ApiTransport {
      * @throws IOException если ни один вариант не ответил
      */
     static Response send(String pinnedBase, Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        Answer<String> answer = send(pinnedBase, request, limitedHandler(), false);
+        return new Response(answer.base(), answer.http());
+    }
+
+    /**
+     * Как {@link #send}, но тело ответа — байты не длиннее {@code maxBytes} (иначе ошибка этого варианта).
+     * Тихий режим для мелких фоновых загрузок (аватары): не пишет в лог о смене/недоступности сервера,
+     * не сбрасывает определение прокси и не меняет запомненный рабочий маршрут, только пользуется им.
+     */
+    static HttpResponse<byte[]> sendBytes(String pinnedBase, Function<String, HttpRequest> request, int maxBytes)
+            throws IOException, InterruptedException {
+        return send(pinnedBase, request, bytesHandler(maxBytes), true).http();
+    }
+
+    private static <T> Answer<T> send(String pinnedBase, Function<String, HttpRequest> request,
+            HttpResponse.BodyHandler<T> handler, boolean quiet) throws IOException, InterruptedException {
         List<Map.Entry<String, Route>> attempts = new ArrayList<>();
         List<String> bases = baseUrls();
         List<Route> routes = bases.isEmpty() ? List.of() : routes();
@@ -130,9 +152,7 @@ final class ApiTransport {
             String base = attempt.getKey();
             Route route = attempt.getValue();
             try {
-                var handler = HttpResponse.BodyHandlers.limiting(
-                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES);
-                HttpResponse<String> response;
+                HttpResponse<T> response;
                 try {
                     response = client(route).send(request.apply(base), handler);
                 } catch (java.net.http.HttpTimeoutException slow) {
@@ -145,20 +165,25 @@ final class ApiTransport {
                 if (response.statusCode() >= 300 && response.statusCode() < 400) {
                     throw new IOException("Перенаправление сервиса цен не разрешено");
                 }
-                if (!base.equals(lastBase) || !route.equals(lastRoute)) {
+                if (quiet) {
+                    return new Answer<>(base, response);
+                }
+                LastRoute previous = lastRoute;
+                if (!base.equals(previous.base()) || !route.equals(previous.route())) {
                     Ppltrades.LOGGER.info("Сервер цен доступен: {} ({})", base, route.label());
                 }
-                lastBase = base;
-                lastRoute = route;
-                lastRouteOrder = routes;
+                lastRoute = new LastRoute(base, route, routes);
                 if (pinnedBase == null) {
                     preferredRoute = new PreferredRoute(bases, routes, base, route);
                 }
-                return new Response(base, response);
+                return new Answer<>(base, response);
             } catch (IOException e) {
                 last = e;
                 errors.add(base + " " + route.label() + ": " + e);
             }
+        }
+        if (quiet) {
+            throw last != null ? last : new IOException("нет адресов сервера цен");
         }
         // все варианты в лог: иначе видна только последняя ошибка (обычно "напрямую"), а причина
         // отказа прокси теряется
@@ -178,7 +203,8 @@ final class ApiTransport {
             throw new IOException("Адрес сервиса цен не разрешён");
         }
         List<Route> routes = routes();
-        Route route = pinnedBase.equals(lastBase) && routes.equals(lastRouteOrder) ? lastRoute : routes.getFirst();
+        LastRoute last = lastRoute;
+        Route route = pinnedBase.equals(last.base()) && routes.equals(last.order()) ? last.route() : routes.getFirst();
         HttpResponse<String> response = client(route).send(request.apply(pinnedBase), limitedHandler());
         if (response.statusCode() >= 300 && response.statusCode() < 400) {
             throw new IOException("Перенаправление сервиса цен не разрешено");
@@ -195,12 +221,31 @@ final class ApiTransport {
 
     /** Одна попытка к локальному серверу предпросмотра: напрямую (без прокси), без перенаправлений и повторов. */
     static Response sendPreview(Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        return new Response(PREVIEW_BASE, sendPreview(request, limitedHandler()));
+    }
+
+    /** {@link #sendPreview} с телом-байтами не длиннее {@code maxBytes}. */
+    static HttpResponse<byte[]> sendPreviewBytes(Function<String, HttpRequest> request, int maxBytes)
+            throws IOException, InterruptedException {
+        return sendPreview(request, bytesHandler(maxBytes));
+    }
+
+    private static <T> HttpResponse<T> sendPreview(Function<String, HttpRequest> request,
+            HttpResponse.BodyHandler<T> handler) throws IOException, InterruptedException {
         HttpRequest built = request.apply(PREVIEW_BASE);
         URI uri = built.uri();
         if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost()) || uri.getPort() != 8788
                 || uri.getRawUserInfo() != null) {
             throw new IOException("Предпросмотр комментариев допускает только " + PREVIEW_BASE);
         }
+        HttpResponse<T> response = previewClient().send(built, handler);
+        if (response.statusCode() >= 300 && response.statusCode() < 400) {
+            throw new IOException("Перенаправление сервера предпросмотра не разрешено");
+        }
+        return response;
+    }
+
+    private static synchronized HttpClient previewClient() {
         if (previewClient == null) {
             previewClient = HttpClient.newBuilder()
                     .connectTimeout(Duration.ofSeconds(3))
@@ -209,11 +254,7 @@ final class ApiTransport {
                     .proxy(HttpClient.Builder.NO_PROXY)
                     .build();
         }
-        HttpResponse<String> response = previewClient.send(built, limitedHandler());
-        if (response.statusCode() >= 300 && response.statusCode() < 400) {
-            throw new IOException("Перенаправление сервера предпросмотра не разрешено");
-        }
-        return new Response(PREVIEW_BASE, response);
+        return previewClient;
     }
 
     static HttpRequest mojangJoinRequest(String json) {
@@ -233,6 +274,13 @@ final class ApiTransport {
     private static HttpResponse.BodyHandler<String> limitedHandler() {
         return HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8),
                 MAX_RESPONSE_BYTES);
+    }
+
+    private static HttpResponse.BodyHandler<byte[]> bytesHandler(int maxBytes) {
+        if (maxBytes <= 0 || maxBytes > MAX_RESPONSE_BYTES) {
+            throw new IllegalArgumentException("maxBytes");
+        }
+        return HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), maxBytes);
     }
 
     /** Есть ли вообще прокси для попытки (для текста подсказки игроку). */
@@ -260,7 +308,7 @@ final class ApiTransport {
         });
     }
 
-    private static InetSocketAddress configuredProxy() {
+    private static synchronized InetSocketAddress configuredProxy() {
         String mode = PpltradesConfig.get().proxy;
         mode = mode == null ? "system" : mode.trim();
         if (mode.isEmpty() || mode.equalsIgnoreCase("none") || mode.equalsIgnoreCase("off")) {

@@ -18,7 +18,6 @@ import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
-import net.minecraft.util.Util;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.ItemInfoLayout.CommentLayout;
 import ru.sink_q.ppltrades.ItemInfoLayout.Rect;
@@ -27,13 +26,10 @@ import ru.sink_q.ppltrades.ItemInfoLayout.Scroll;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -90,7 +86,6 @@ final class ItemCommentsPane {
 
     private final String key;
     private final List<Card> cards = new ArrayList<>();
-    private final Map<UUID, CompletableFuture<Identifier>> heads = new HashMap<>();
     private final Set<ReportTarget> reported = new HashSet<>();
     private Font font;
     private TradeEditBox input;
@@ -525,10 +520,15 @@ final class ItemCommentsPane {
     private void drawCard(GuiGraphicsExtractor g, Rect clip, Card card, int y, int height, long age, boolean hover) {
         int left = clip.x();
         surface(g, left, y, clip.width(), height - 3, SURFACE, ROW_BORDER);
-        Identifier fallback = DefaultPlayerSkin.get(card.author()).body().texturePath();
-        Identifier texture = heads.computeIfAbsent(card.author(), id -> skin(id, fallback)).getNow(fallback);
-        g.blit(RenderPipelines.GUI_TEXTURED, texture, left + 5, y + 5, 8, 8, 18, 18, 8, 8, 64, 64);
-        g.blit(RenderPipelines.GUI_TEXTURED, texture, left + 5, y + 5, 40, 8, 18, 18, 8, 8, 64, 64);
+        CommentHeads.Head head = CommentHeads.get(card.author(), card.source());
+        if (head != null) {
+            int size = head.size();
+            g.blit(RenderPipelines.GUI_TEXTURED, head.texture(), left + 5, y + 5, 0, 0, 18, 18, size, size, size, size);
+        } else {
+            Identifier fallback = DefaultPlayerSkin.get(card.author()).body().texturePath();
+            g.blit(RenderPipelines.GUI_TEXTURED, fallback, left + 5, y + 5, 8, 8, 18, 18, 8, 8, 64, 64);
+            g.blit(RenderPipelines.GUI_TEXTURED, fallback, left + 5, y + 5, 40, 8, 18, 18, 8, 8, 64, 64);
+        }
         Component time = ItemInfoScreen.ago(age);
         int timeRight = clip.right() - 6;
         if (canReport(card)) {
@@ -554,15 +554,6 @@ final class ItemCommentsPane {
         }
     }
 
-
-    private static CompletableFuture<Identifier> skin(UUID id, Identifier fallback) {
-        Minecraft mc = Minecraft.getInstance();
-        return CompletableFuture.supplyAsync(() -> mc.services().profileResolver().fetchById(id), Util.backgroundExecutor())
-                .thenCompose(profile -> profile.map(mc.getSkinManager()::get)
-                        .orElseGet(() -> CompletableFuture.completedFuture(java.util.Optional.empty())))
-                .thenApply(skin -> skin.map(s -> s.body().texturePath()).orElse(fallback))
-                .exceptionally(error -> fallback);
-    }
 
     private static Component label(String key) {
         return Component.translatable("ppltrades.comments." + key);

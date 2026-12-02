@@ -561,7 +561,10 @@
   "ppltrades.shop.loading": "Загружаем ваши бочки…",
   "ppltrades.shop.error": "Не удалось загрузить данные. Проверьте подключение к сервису цен и нажмите «Обновить».",
   "ppltrades.shop.unauthorized": "Не удалось подтвердить аккаунт Minecraft. Панель работает только с лицензионным аккаунтом на PepeLand.",
-  "ppltrades.shop.empty": "Пока здесь пусто. Откройте свою торговую бочку в торговом мире: если на табличке написан ваш ник, бочка появится здесь. Покупки видны, когда бочку открывает кто-то с PPLTrades: покупатель или вы сами. Включите «Отправлять цены» в F7.",
+  "ppltrades.shop.empty": "Пока ничего нет",
+  "ppltrades.shop.empty.barrels": "Откройте свою торговую бочку — она появится здесь.",
+  "ppltrades.shop.empty.history": "Здесь появятся покупки и события ваших бочек.",
+  "ppltrades.shop.empty.collect": "Включите «Отправлять данные о ценах» в настройках (%s).",
   "ppltrades.shop.sold_out": "Закончилось",
   "ppltrades.shop.in_stock": "%s шт",
   "ppltrades.shop.updated": "обновлено %s",
@@ -644,6 +647,5 @@
   "ppltrades.shop.window.week": "7 дней",
   "ppltrades.shop.window.month": "30 дней",
   "ppltrades.shop.window.value": "%s шт · %s · покупок: %s",
-  "ppltrades.shop.window.buyers": "покупателей: %s",
-  "ppltrades.shop.history.empty": "Событий пока нет. Здесь будут покупки, закончившийся товар и конкуренты, поставившие цену ниже."
+  "ppltrades.shop.window.buyers": "покупателей: %s"
 }

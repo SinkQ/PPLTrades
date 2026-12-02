@@ -14,10 +14,12 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.Ppltrades;
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeScreenButton;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.shop.ShopLayout.Rect;
@@ -219,7 +221,11 @@ public final class ShopScreen extends Screen {
     /** Пересчитать разметку: ряд действий снизу нужен не всегда. */
     private void relayout() {
         boolean footer = barrelActions() || notice != null;
-        layout = ShopLayout.fit(width, height, font.width(refresh.getMessage()) + 16, footer);
+        int tabLabelWidth = 0;
+        for (TradeScreenButton button : tabButtons.values()) {
+            tabLabelWidth = Math.max(tabLabelWidth, font.width(button.getMessage()));
+        }
+        layout = ShopLayout.fit(width, height, font.width(refresh.getMessage()) + 16, tabLabelWidth, footer);
         Rect r = layout.refresh();
         refresh.place(r.x(), r.y(), r.width(), r.height(), true);
         for (Tab t : Tab.values()) {
@@ -335,6 +341,9 @@ public final class ShopScreen extends Screen {
         }
         Rect bounds = layout.panel();
         panel(g, bounds.x(), bounds.y(), bounds.width(), bounds.height(), layout.bodyTop());
+        if (layout.sidebar()) {
+            sidebar(g, bounds.x(), layout.bodyTop(), layout.divider(), bounds.bottom() - 1);
+        }
     }
 
     @Override
@@ -358,7 +367,7 @@ public final class ShopScreen extends Screen {
             return;
         }
         if (data.barrels().isEmpty() && tab != Tab.HISTORY) {
-            drawMessage(g, Component.translatable("ppltrades.shop.empty"), MUTED);
+            drawEmpty(g, "empty.barrels");
             return;
         }
         switch (tab) {
@@ -400,13 +409,38 @@ public final class ShopScreen extends Screen {
                 footer.y() + (footer.height() - font.lineHeight + 1) / 2, WARN, false);
     }
 
+    /** Загрузка или ошибка: строки по центру области содержимого. */
     private void drawMessage(GuiGraphicsExtractor g, Component text, int color) {
+        drawCentered(g, text, color, null);
+    }
+
+    /**
+     * Пустой раздел: короткое «Пока ничего нет» и одна приглушённая подсказка. Если отправка цен выключена,
+     * подсказка — включить её: без неё бочки и покупки сюда не попадают.
+     */
+    private void drawEmpty(GuiGraphicsExtractor g, String hintKey) {
+        Component hint = PpltradesConfig.get().collectPrices ? tr(hintKey)
+                : tr("empty.collect", Ppltrades.settingsKeyName());
+        drawCentered(g, tr("empty").withStyle(ChatFormatting.BOLD), TEXT, hint);
+    }
+
+    private void drawCentered(GuiGraphicsExtractor g, Component title, int titleColor, Component hint) {
         Rect content = layout.content();
-        int y = content.y() + 4;
+        int width = Math.max(1, content.width() - 8);
+        List<FormattedCharSequence> titleLines = font.split(title, width);
+        List<FormattedCharSequence> hintLines = hint == null ? List.of() : font.split(hint, width);
+        int line = font.lineHeight + 1;
+        int y = ShopLayout.emptyTop(content, titleLines.size(), hintLines.size(), line);
+        int centerX = content.x() + content.width() / 2;
         g.enableScissor(content.x(), content.y(), content.right(), content.bottom());
-        for (var line : font.split(text, Math.max(1, content.width() - 8))) {
-            g.text(font, line, content.x() + 4, y, color, false);
-            y += font.lineHeight + 1;
+        for (FormattedCharSequence text : titleLines) {
+            g.text(font, text, centerX - font.width(text) / 2, y, titleColor, false);
+            y += line;
+        }
+        y += ShopLayout.EMPTY_TITLE_GAP;
+        for (FormattedCharSequence text : hintLines) {
+            g.text(font, text, centerX - font.width(text) / 2, y, MUTED, false);
+            y += line;
         }
         g.disableScissor();
     }
@@ -827,7 +861,7 @@ public final class ShopScreen extends Screen {
             return;
         }
         if (history.isEmpty()) {
-            drawMessage(g, tr("history.empty"), MUTED);
+            drawEmpty(g, "empty.history");
             return;
         }
         Rect clip = ShopLayout.clip(layout.content());

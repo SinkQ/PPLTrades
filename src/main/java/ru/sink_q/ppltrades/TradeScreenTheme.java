@@ -27,7 +27,11 @@ public final class TradeScreenTheme {
     private static final int CONTROL = 0xFF1C1C1F;
     private static final int HOVER = 0xFF26262A;
 
-    public enum ButtonStyle { STANDARD, PRIMARY, NAV, RESET, CLOSE, DANGER, OPTION }
+    /** {@code TAB} is a segment inside {@link #tabTrack}: centred label, transparent until hovered or selected. */
+    public enum ButtonStyle { STANDARD, PRIMARY, NAV, TAB, RESET, CLOSE, DANGER, OPTION }
+
+    /** Inset of a tab segment inside its track, so the track border stays visible around the selected pill. */
+    public static final int TAB_INSET = 2;
 
     public record ButtonColors(int fill, int border, int text) {
     }
@@ -46,7 +50,7 @@ public final class TradeScreenTheme {
                                             boolean active, boolean dimmed) {
         int fill = switch (style) {
             case PRIMARY -> hovered ? ACCENT_TEXT : ACCENT;
-            case NAV -> selected ? (hovered ? ACCENT_TEXT : ACCENT) : hovered ? HOVER : 0x001C1C1F;
+            case NAV, TAB -> selected ? (hovered ? ACCENT_TEXT : ACCENT) : hovered ? HOVER : 0x001C1C1F;
             case RESET -> hovered ? HOVER : 0x401C1C1F;
             case CLOSE -> hovered ? 0xFF38242B : CONTROL;
             case DANGER -> hovered ? 0xFF3A2930 : 0xFF2A2227;
@@ -58,14 +62,14 @@ public final class TradeScreenTheme {
         }
         int text = !active ? (dimmed ? DISABLED_TEXT : 0xFF92929A) : switch (style) {
             case PRIMARY -> ACCENT_INK;
-            case NAV -> selected ? ACCENT_INK : hovered ? TEXT : MUTED;
+            case NAV, TAB -> selected ? ACCENT_INK : hovered ? TEXT : MUTED;
             case RESET -> hovered ? TEXT : MUTED;
             case CLOSE -> hovered ? 0xFFFFB4BF : TEXT;
             case DANGER -> 0xFFF1CACF;
             default -> selected ? ACCENT_TEXT : TEXT;
         };
         int border = switch (style) {
-            case NAV -> selected ? ACCENT : fill;
+            case NAV, TAB -> selected ? ACCENT : fill;
             case DANGER -> WARNING_BORDER;
             case PRIMARY -> active ? ACCENT : BORDER;
             case RESET -> hovered ? BORDER_HOVER : ROW_BORDER;
@@ -94,6 +98,51 @@ public final class TradeScreenTheme {
                 roundedOutline(g, x - 2, y - 2, w + 4, h + 4, FOCUS);
             }
         }
+    }
+
+    /**
+     * Shared track behind a row of {@link ButtonStyle#TAB} segments, styled like the outlined standard buttons.
+     * Thin dividers separate neighbouring segments unless one of them is selected or hovered (those draw a pill).
+     *
+     * @param segments outer segment bounds, left to right and touching
+     * @param emphasised whether each segment is selected or hovered
+     */
+    static void tabTrack(GuiGraphicsExtractor g, java.util.List<ItemInfoLayout.Rect> segments, boolean[] emphasised) {
+        if (segments.isEmpty()) {
+            return;
+        }
+        var first = segments.getFirst();
+        var last = segments.getLast();
+        surface(g, first.x(), first.y(), last.right() - first.x(), first.height(), CONTROL, BORDER);
+        for (int i = 1; i < segments.size(); i++) {
+            if (!emphasised[i - 1] && !emphasised[i]) {
+                int dx = segments.get(i).x();
+                g.fill(dx, first.y() + 5, dx + 1, first.bottom() - 5, BORDER);
+            }
+        }
+    }
+
+    /** Left section sidebar (settings, «Мои бочки»): padding around the NAV buttons. */
+    public static final int SIDEBAR_INSET = 8;
+    /** Gap between the header and the first sidebar button. */
+    public static final int SIDEBAR_TOP = 12;
+    /** Vertical step between sidebar buttons. */
+    public static final int SIDEBAR_STEP = CONTROL_HEIGHT + 8;
+
+    /** Width of the sidebar NAV buttons: the longest label plus padding, at most a quarter of the panel. */
+    public static int sidebarButtonWidth(int labelWidth, int panelWidth) {
+        return Math.min(labelWidth + 20, panelWidth / 4);
+    }
+
+    /** X of the 1px divider right of a sidebar whose buttons are {@code buttonWidth} wide; content starts one pixel later. */
+    public static int sidebarDivider(int panelLeft, int buttonWidth) {
+        return panelLeft + 1 + SIDEBAR_INSET + buttonWidth + SIDEBAR_INSET;
+    }
+
+    /** Sidebar backdrop from the panel's left border to the divider, plus the divider itself. */
+    public static void sidebar(GuiGraphicsExtractor g, int panelLeft, int top, int dividerX, int bottom) {
+        g.fill(panelLeft + 1, top, dividerX, bottom, SIDEBAR);
+        g.fill(dividerX, top, dividerX + 1, bottom, ROW_BORDER);
     }
 
     public static void closeIcon(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {

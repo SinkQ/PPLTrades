@@ -34,6 +34,12 @@ public class Ppltrades implements ClientModInitializer {
     private static String lastWorld;
     private static KeyMapping settingsKey;
 
+    /** Клавиша настроек (F7 по умолчанию) — для подсказок вроде «включите … в F7». */
+    public static net.minecraft.network.chat.Component settingsKeyName() {
+        return settingsKey == null ? net.minecraft.network.chat.Component.literal("F7")
+                : settingsKey.getTranslatedKeyMessage();
+    }
+
     @Override
     public void onInitializeClient() {
         PpltradesConfig.load();

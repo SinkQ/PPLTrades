@@ -96,6 +96,17 @@ final class ItemInfoTest {
                         "A tab overlaps another control or the scroll view");
                 edge = tab.right();
             }
+            var tabs = layout.tabs();
+            for (int i = 1; i < tabs.size(); i++) {
+                check(tabs.get(i).x() == tabs.get(i - 1).right(), "Tab segments must touch inside one track");
+            }
+        }
+        for (ItemInfoLayout layout : List.of(wide, narrow)) {
+            var tabs = layout.tabs();
+            int widest = tabs.stream().mapToInt(Rect::width).max().getAsInt();
+            boolean equal = widest - tabs.stream().mapToInt(Rect::width).min().getAsInt() <= 1;
+            check(tabs.getLast().right() == layout.work().right() && (equal || layout == narrow),
+                    "Tabs that fit must be equal segments spanning the work area");
         }
         var longTitle = Component.literal("Очень длинное имя предмета из сборки ".repeat(8));
         check(font.width(TradeScreenButton.elide(font, longTitle, cramped.identity().width()))
@@ -145,11 +156,47 @@ final class ItemInfoTest {
         var hourly = table.rows().getFirst();
         check(hourly.values().get(1).size() >= 2
                 && hourly.values().get(1).stream().anyMatch(value -> value.getString().startsWith("+ "))
-                && hourly.values().get(1).stream().anyMatch(value -> value.getString().contains("%"))
-                && hourly.height() >= hourly.values().get(1).size() * line + 5,
+                && hourly.change() != null && hourly.change().getString().contains("%") && !table.inlineChange()
+                && hourly.block() == (hourly.values().get(1).size() + 1) * line
+                && hourly.height() >= hourly.block() + 2 * ItemInfoPrices.ROW_PADDING,
                 "Mixed price denominations and median change must fit inside the same period row");
         check(table.columns().getLast().right() <= 206 && table.height() > table.headerHeight(),
                 "Summary columns did not fit their width");
+        check(table.rows().stream().allMatch(row -> row.height() == hourly.height() && row.block() <= row.height()),
+                "Period rows must share one height, even when a window has no trend line");
+
+        // the screenshot case: diamonds, "Час" without data, day/week with a median change
+        var daily = Map.of(Window.HOUR, new PriceStats.Trend(null, null),
+                Window.DAY, new PriceStats.Trend(new PriceStats(44, 51.83, 47.5, 6), new PriceStats(40, 50, 52.2, 5)),
+                Window.WEEK, new PriceStats.Trend(new PriceStats(44, 54.93, 55, 14), new PriceStats(30, 40, 39.9, 9)));
+        for (int width : new int[]{196, 206, 214}) {
+            var summary = ItemInfoPrices.table(daily, 1, PriceCurrency.DIAMONDS, width, line, font::width);
+            check(summary.inlineChange() && summary.rows().get(1).change().getString().equals("▼9%")
+                            && summary.rows().get(2).change().getString().equals("▲38%"),
+                    "A short median change must sit on the median's line: " + width);
+            check(summary.rows().stream().allMatch(row -> row.height() == line + 2 * ItemInfoPrices.ROW_PADDING
+                            && row.block() == line),
+                    "Single-line period rows must not keep an empty second line: " + width);
+            var cols = summary.columns();
+            check(cols.getFirst().x() >= 3 && cols.getLast().right() <= width - 3, "Summary overflowed: " + width);
+            for (int i = 1; i < cols.size(); i++) {
+                check(cols.get(i).x() - cols.get(i - 1).right() >= ItemInfoPrices.COLUMN_GAP,
+                        "Adjacent summary columns touch: " + width);
+            }
+            for (var row : summary.rows()) {
+                for (int i = 0; i < cols.size(); i++) {
+                    int room = cols.get(i).width() - (i == 1 ? ItemInfoPrices.CHANGE_GAP + summary.changeWidth() : 0);
+                    for (Component value : row.values().get(i)) {
+                        check(font.width(value) <= room, "A summary value is squeezed: " + value.getString());
+                    }
+                }
+                if (row.change() != null) {
+                    check(font.width(row.change()) <= summary.changeWidth(), "The median change is squeezed");
+                }
+            }
+            check(summary.height() == summary.headerHeight() + 3 * summary.rows().getFirst().height() + 1,
+                    "Summary height must cover the header, rows and the closing separator");
+        }
         var one = Data.history(true, false, 1);
         check(one == Data.SINGLE_POINT && one.height(line, 72) > 72, "Single point must include its separate status");
         check(Data.history(false, false, -1) == Data.UNSUPPORTED && Data.history(true, true, -1) == Data.FAILED
@@ -262,6 +309,9 @@ final class ItemInfoTest {
         check(tab.fill() == action.fill() && tab.fill() == TradeScreenTheme.ACCENT
                 && tab.text() == TradeScreenTheme.ACCENT_INK && idle.fill() >>> 24 == 0 && hover.fill() >>> 24 == 255,
                 "Navigation must use the shared settings states");
+        check(TradeScreenTheme.buttonColors(ButtonStyle.TAB, true, false, true, false).equals(tab)
+                        && TradeScreenTheme.buttonColors(ButtonStyle.TAB, false, false, true, false).fill() >>> 24 == 0,
+                "Item window tabs must keep the navigation states inside their track");
         check(disabled.fill() != action.fill() && closeHover.border() == TradeScreenTheme.WARNING_BORDER,
                 "Disabled actions and the close hover must be visually distinguishable");
         check(TradeScreenTheme.highlightFill(true, false) != TradeScreenTheme.SURFACE,

@@ -22,6 +22,7 @@ import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TooltipHandler;
 import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.TradeEditBox;
+import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.compat.litematica.LitematicaMixinPlugin;
 import ru.sink_q.ppltrades.price.PriceStats;
 
@@ -49,7 +50,6 @@ public final class PpltradesConfigScreen extends Screen {
     private static final int STACKED_HEADER_HEIGHT = 64;
     private static final int GAP = 8;
     private static final int INSET = 12;
-    private static final int SIDEBAR_INSET = 8;
     private static final int PREVIEW = 206;
     private static final int PREVIEW_TEXT_TOP = 36;
     private static final int PREVIEW_NOTE_GAP = 8;
@@ -85,7 +85,7 @@ public final class PpltradesConfigScreen extends Screen {
             int right = left + panelWidth;
             int top = (height - panelHeight) / 2;
             boolean narrow = panelWidth < 590 || panelHeight < 205;
-            int sidebarButtonWidth = narrow ? 0 : Math.min(tabLabelWidth + 20, panelWidth / 4);
+            int sidebarButtonWidth = narrow ? 0 : TradeScreenTheme.sidebarButtonWidth(tabLabelWidth, panelWidth);
             // A preview should never squeeze the actual settings into a sliver.
             int settingsWidth = panelWidth - sidebarButtonWidth - 2 * SIDEBAR_INSET - 2
                     - INSET - PREVIEW - GAP;
@@ -105,7 +105,7 @@ public final class PpltradesConfigScreen extends Screen {
         }
 
         int listLeft() {
-            return narrow ? left + 1 : sidebarButtonX() + sidebarButtonWidth + SIDEBAR_INSET + 1;
+            return narrow ? left + 1 : sidebarDivider(left, sidebarButtonWidth) + 1;
         }
 
         int popupHeight(int contentHeight) {
@@ -256,7 +256,7 @@ public final class PpltradesConfigScreen extends Screen {
             tabButton.selected = true;
             tabButton.setTooltip(Tooltip.create(text(tab.key)));
         } else {
-            int y = layout.bodyTop() + 12;
+            int y = layout.bodyTop() + SIDEBAR_TOP;
             for (Tab target : Tab.values()) {
                 MenuButton button = button(layout.sidebarButtonX(), y, layout.sidebarButtonWidth(), text(target.key),
                         ButtonStyle.NAV, () -> showTab(target));
@@ -265,7 +265,7 @@ public final class PpltradesConfigScreen extends Screen {
                     tabButton = button;
                 }
                 addRenderableWidget(button);
-                y += BUTTON_HEIGHT + GAP;
+                y += SIDEBAR_STEP;
             }
         }
     }
@@ -937,8 +937,7 @@ public final class PpltradesConfigScreen extends Screen {
         panel(g, layout.left(), layout.top(), layout.right() - layout.left(),
                 layout.bottom() - layout.top(), layout.bodyTop());
         if (!layout.narrow()) {
-            g.fill(layout.left() + 1, layout.bodyTop(), layout.listLeft() - 1, layout.bodyBottom(), SIDEBAR);
-            g.fill(layout.listLeft() - 1, layout.bodyTop(), layout.listLeft(), layout.bodyBottom(), ROW_BORDER);
+            sidebar(g, layout.left(), layout.bodyTop(), layout.listLeft() - 1, layout.bodyBottom());
         }
         if (layout.sidePreview()) {
             int dividerX = layout.listRight() + GAP / 2;

@@ -26,6 +26,7 @@ public final class ApiTransportTest {
 
     public static void main(String[] args) throws Exception {
         MapPreviewTest.run();
+        AvatarCacheTest.run();
         String challenge = "0123456789abcdef0123456789abcdef01234567";
         String nonce = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         if (!"9adc201261739e42e1bee1e8eb5d91ec5d7de7c3".equals(AuthProof.derive(challenge, nonce))
@@ -58,6 +59,7 @@ public final class ApiTransportTest {
         expect("http://:80", null);
         testMojangUsesConfiguredHttpProxy();
         testReorderedMirrors();
+        testSendBytesLimit();
 
         InetSocketAddress system = ApiTransport.detectSystemProxy();
         System.out.println("system proxy on this machine: " + (system == null ? "none" : system));
@@ -121,6 +123,41 @@ public final class ApiTransportTest {
             server.stop(0);
             config.proxy = oldProxy;
             config.mirrorUrls = oldMirrors;
+        }
+    }
+
+    private static void testSendBytesLimit() throws Exception {
+        var config = PpltradesConfig.get();
+        String oldProxy = config.proxy;
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            byte[] body = new byte["/big".equals(exchange.getRequestURI().getPath())
+                    ? PriceApi.MAX_AVATAR_BYTES + 1 : 300];
+            body[0] = (byte) 0x89;
+            try (exchange) {
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            config.proxy = "none";
+            String loopback = "http://127.0.0.1:" + server.getAddress().getPort();
+            var small = ApiTransport.sendBytes(null,
+                    base -> HttpRequest.newBuilder(URI.create(loopback + "/small")).build(), PriceApi.MAX_AVATAR_BYTES);
+            if (small.statusCode() != 200 || small.body().length != 300 || small.body()[0] != (byte) 0x89) {
+                throw new AssertionError("Binary body was not returned intact");
+            }
+            try {
+                ApiTransport.sendBytes(null, base -> HttpRequest.newBuilder(URI.create(loopback + "/big")).build(),
+                        PriceApi.MAX_AVATAR_BYTES);
+                throw new AssertionError("Oversized binary body accepted");
+            } catch (IOException expected) {
+                // The size limit protects the game thread from decoding large images.
+            }
+        } finally {
+            server.stop(0);
+            config.proxy = oldProxy;
         }
     }
 
