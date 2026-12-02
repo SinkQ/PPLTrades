@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.block.state.properties.WoodType;
 import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.mixin.AbstractSignEditScreenAccessor;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
@@ -30,38 +31,44 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * Подсказка на экране редактирования таблички торговой бочки: что за товар, график цены, ползунок
- * «быстрее продать ↔ дороже продать» с тремя рекомендованными точками и замечания по формату.
+ * Подсказка на экране редактирования таблички торговой бочки, в стиле окон мода (как {@link DealPanel}).
+ * <p>
+ * Краткий вид (по умолчанию): товар с иконкой и строка цены, которую советуем вписать; до двух коротких
+ * плашек-замечаний, только если с табличкой что-то не так; кнопка «Заполнить» (Tab). Подробный вид добавляет
+ * график цены, статистику рынка, ползунок «быстрее продать ↔ дороже продать» и все замечания.
  * <p>
  * Панель — обычный виджет экрана, но место для себя она ищет каждый кадр: собирает прямоугольники всех
  * остальных кнопок (ванильных, Stendhal и любых других модов) и самой таблички и встаёт в свободную область —
  * снизу по центру, справа или слева. Если места мало, сворачивается до одной-двух строк; если нет совсем — прячется.
  */
 final class SignHintPanel extends AbstractWidget {
-    private static final int PAD = 5;
-    private static final int GAP = 4;
+    private static final int PAD = PanelKit.PAD;
     private static final int LINE = 10;
     private static final int MAX_WIDTH = 300;
     private static final int MIN_FULL_WIDTH = 190;
     private static final int MIN_COMPACT_WIDTH = 120;
+    private static final int MINI_MIN_WIDTH = 120;
+    private static final int MINI_MAX_WIDTH = 220;
     private static final int CHART_H = 30;
     private static final int SLIDER_H = 22;
+    private static final int BUTTON_H = 14;
     private static final long FETCH_DELAY_MS = 350;
     private static final long REFRESH_INTERVAL_MS = 5_000;
     private static final double MIN_CONFIDENCE = 0.55;
 
-    private static final int C_BG = 0xE0101418;
-    private static final int C_BORDER = 0xFF3C4650;
-    private static final int C_TEXT = 0xFFFFFFFF;
-    private static final int C_MUTED = 0xFFA0A8B0;
-    private static final int C_ACCENT = 0xFF55DD77;
-    private static final int C_OWN = 0xFFFFFFFF;
-    private static final int C_ERROR = 0xFFFF6060;
-    private static final int C_WARN = 0xFFFFC850;
+    // цвета — из общей темы окон мода
+    private static final int C_TEXT = TradeScreenTheme.TEXT;
+    private static final int C_MUTED = TradeScreenTheme.MUTED;
+    private static final int C_ACCENT = TradeScreenTheme.ACCENT_TEXT;
+    private static final int C_ERROR = TradeScreenTheme.ERROR;
+    private static final int C_WARN = PanelKit.WARN_TEXT;
     private static final int C_INFO = 0xFF80C8FF;
-    private static final int C_TRACK = 0xFF505860;
 
-    private enum Mode { FULL, NO_CHART, COMPACT }
+    /** Подробный вид: FULL → NO_CHART → COMPACT; краткий: MINI → MINI_SHORT (без плашек замечаний). */
+    private enum Mode { FULL, NO_CHART, COMPACT, MINI, MINI_SHORT }
+
+    private static final List<Mode> DETAILED_MODES = List.of(Mode.FULL, Mode.NO_CHART, Mode.COMPACT);
+    private static final List<Mode> MINI_MODES = List.of(Mode.MINI, Mode.MINI_SHORT);
 
     private record Rect(int x, int y, int w, int h) {
         int right() {
@@ -104,6 +111,10 @@ final class SignHintPanel extends AbstractWidget {
     private Integer packHint;
     private int maxPack;
     private List<SignLint.Issue> issues = List.of();
+    /** Замечания для краткого вида: пусто, если с табличкой всё в порядке. */
+    private List<SignLint.Issue> briefIssues = List.of();
+    /** Есть ли что вписать по Tab / кнопке «Заполнить». */
+    private boolean fillUseful;
 
     // --- ползунок ---
     private double slider = PriceAdvisor.OPTIMAL_AT;
@@ -115,6 +126,9 @@ final class SignHintPanel extends AbstractWidget {
 
     private Mode mode;
     private Component flash;
+    /** То же сообщение коротко — для строки-кнопки в кратком виде. */
+    private Component flashShort;
+    private boolean flashOk;
     private long flashUntil;
 
     SignHintPanel(AbstractSignEditScreen screen, BlockPos barrelPos) {
@@ -248,6 +262,22 @@ final class SignHintPanel extends AbstractWidget {
                 barrelKey, barrelKey == null ? null : SignNames.displayName(barrelKey), slotSize, maxStack,
                 reference, codes, text.getColor() != DyeColor.BLACK, text.hasGlowingText(),
                 sign.ppltrades$getWoodType() != WoodType.OAK, example));
+        boolean blank = blankSign(messages);
+        briefIssues = SignLint.brief(issues, blank, SignLint.BRIEF_MAX);
+        boolean anyBlank = Arrays.stream(messages).anyMatch(String::isBlank);
+        fillUseful = fillUseful(blank, barrel != null || key != null && confident,
+                parts.name().isEmpty() && key != null && messages[0].isBlank(),
+                offer == null && quote != null && (barrel == null || barrel.key().equals(key)),
+                parts.nickLine() < 0 && anyBlank);
+    }
+
+    /**
+     * Показывать ли кнопку «Заполнить»: пустую табличку заполняем целиком, если товар известен; на начатой —
+     * только дописываем недостающее (название, цену, ник), написанное не трогаем.
+     */
+    static boolean fillUseful(boolean blank, boolean itemKnown, boolean nameMissing, boolean priceMissing,
+                              boolean nickMissing) {
+        return blank ? itemKnown : nameMissing || priceMissing || nickMissing;
     }
 
     /** Рынок запрашиваем, когда товар перестал меняться при наборе; товар из бочки — сразу. */
@@ -328,9 +358,9 @@ final class SignHintPanel extends AbstractWidget {
         if (changed) {
             signature = "";
             refresh();
-            flash(Component.translatable("ppltrades.sign.applied"));
+            flash("applied", "done", true);
         } else if (quote == null) {
-            flash(Component.translatable("ppltrades.sign.nothing_to_apply"));
+            flash("nothing_to_apply", "nothing", false);
         }
         return changed;
     }
@@ -347,13 +377,13 @@ final class SignHintPanel extends AbstractWidget {
         refresh();
         String target = barrel != null ? barrel.key() : confident ? key : null;
         if (target == null) {
-            flash(Component.translatable("ppltrades.sign.fill_unknown"));
+            flash("fill_unknown", "unknown", false);
             return false;
         }
         int maxWidth = sign.ppltrades$getSign().getMaxTextLineWidth();
         List<String> name = SignNames.signName(target, font, maxWidth);
         if (name.isEmpty()) {
-            flash(Component.translatable("ppltrades.sign.fill_unknown"));
+            flash("fill_unknown", "unknown", false);
             return false;
         }
         double keepSlider = slider;
@@ -372,10 +402,9 @@ final class SignHintPanel extends AbstractWidget {
             write(3, player);
         }
         if (target.equals(key) && quote != null && write(2, PriceAdvisor.signLine(quote, maxStack))) {
-            flash(Component.translatable("ppltrades.sign.filled"));
+            flash("filled", "done", true);
         } else {
-            flash(Component.translatable(loading ? "ppltrades.sign.filled_no_price.loading"
-                    : "ppltrades.sign.filled_no_price"));
+            flash(loading ? "filled_no_price.loading" : "filled_no_price", loading ? "loading" : "no_price", false);
         }
         signature = "";
         refresh();
@@ -405,9 +434,16 @@ final class SignHintPanel extends AbstractWidget {
         return line.substring(0, offer.start()) + price + line.substring(offer.end());
     }
 
-    private void flash(Component message) {
-        flash = message;
-        flashUntil = System.currentTimeMillis() + 1500;
+    /** Сообщение после Tab / «Заполнить»: полное (ppltrades.sign.{full}) и короткое (ppltrades.sign.flash.{brief}). */
+    private void flash(String full, String brief, boolean ok) {
+        flash = Component.translatable("ppltrades.sign." + full);
+        flashShort = Component.translatable("ppltrades.sign.flash." + brief);
+        flashOk = ok;
+        flashUntil = System.currentTimeMillis() + (minimal() ? 2000 : 1500);
+    }
+
+    private boolean flashing() {
+        return flash != null && System.currentTimeMillis() < flashUntil;
     }
 
     // =============================================================================================
@@ -447,12 +483,15 @@ final class SignHintPanel extends AbstractWidget {
             maxRight = Math.max(maxRight, r.right());
             minLeft = Math.min(minLeft, r.x());
         }
+        boolean mini = minimal();
+        // краткая панель шириной по содержимому, подробная — сколько влезет
+        int widest = mini ? miniWidth() : MAX_WIDTH;
         Rect bottom = new Rect(4, maxBottom + 4, sw - 8, sh - maxBottom - 8);
         Rect right = new Rect(maxRight + 6, 4, sw - maxRight - 10, sh - 8);
         Rect left = new Rect(4, 4, minLeft - 10, sh - 8);
         // Область снизу может быть шире, если кнопки по краям выше: ищем самый нижний занятый край в полосе
         // будущей панели, а не по всему экрану.
-        int bw = Math.min(MAX_WIDTH, sw - 8);
+        int bw = Math.min(widest, sw - 8);
         int bx = (sw - bw) / 2;
         int bandBottom = 0;
         for (Rect r : busy) {
@@ -462,13 +501,14 @@ final class SignHintPanel extends AbstractWidget {
         }
         Rect band = new Rect(bx, bandBottom + 4, bw, sh - bandBottom - 8);
 
-        for (Mode m : Mode.values()) {
+        for (Mode m : mini ? MINI_MODES : DETAILED_MODES) {
             for (Rect region : List.of(band, bottom, right, left)) {
-                int minWidth = m == Mode.COMPACT ? MIN_COMPACT_WIDTH : MIN_FULL_WIDTH;
+                int minWidth = mini ? Math.min(widest, MINI_MIN_WIDTH)
+                        : m == Mode.COMPACT ? MIN_COMPACT_WIDTH : MIN_FULL_WIDTH;
                 if (region.w() < minWidth || region.h() <= 0) {
                     continue;
                 }
-                int w = Math.min(region == right || region == left ? 260 : MAX_WIDTH, region.w());
+                int w = Math.min(mini ? widest : region == right || region == left ? 260 : MAX_WIDTH, region.w());
                 int h = measure(m, w);
                 if (h <= region.h()) {
                     mode = m;
@@ -493,12 +533,138 @@ final class SignHintPanel extends AbstractWidget {
     }
 
     // =============================================================================================
-    // Содержимое
+    // Краткий вид: товар и цена, замечания только при проблемах, кнопка «Заполнить»
+    // =============================================================================================
+
+    /** Настройку читаем каждый кадр, чтобы панель переключалась сразу после сохранения. */
+    private static boolean minimal() {
+        return PpltradesConfig.get().panelStyle != PpltradesConfig.PanelStyle.DETAILED;
+    }
+
+    /** Кнопка видна, пока есть что вписать, и ещё немного после нажатия — чтобы показать результат. */
+    private boolean fillShown() {
+        return fillUseful || flashing();
+    }
+
+    /**
+     * Шапка, а под разделителем — плашки замечаний (если есть) и строка-кнопка «Заполнить» (если есть что вписать).
+     * Когда места мало ({@link Mode#MINI_SHORT}) — без плашек.
+     */
+    private void miniRows(List<Row> rows, int inner, boolean withIssues) {
+        rows.add(new Row(PanelKit.HEADER_H, p -> drawMiniHeader(p, inner)));
+        List<Row> body = new ArrayList<>();
+        if (withIssues) {
+            for (SignLint.Issue issue : briefIssues) {
+                if (!body.isEmpty()) {
+                    body.add(new Row(PanelKit.GAP, p -> {
+                    }));
+                }
+                body.add(new Row(PanelKit.PILL_H, p -> drawIssuePill(p, inner, issue)));
+            }
+        }
+        if (fillShown()) {
+            if (!body.isEmpty()) {
+                body.add(new Row(PanelKit.GAP, p -> {
+                }));
+            }
+            body.add(new Row(PanelKit.ROW_H, p -> drawFillRow(p, inner)));
+        }
+        if (!body.isEmpty()) {
+            rows.add(new Row(PanelKit.DIVIDER_H, p -> PanelKit.divider(current, p[0], p[1], inner)));
+            rows.addAll(body);
+        }
+    }
+
+    private Component miniTitle() {
+        if (key == null) {
+            return Component.translatable(parts != null && !parts.name().isEmpty()
+                    ? "ppltrades.sign.unknown" : "ppltrades.sign.start");
+        }
+        MutableComponent name = Component.literal(SignNames.displayName(key));
+        if (!confident) {
+            name = name.append(Component.literal(" ?").withColor(C_WARN));
+        }
+        return name;
+    }
+
+    /** Вторая строка шапки: цена, которую советуем вписать («1 ст - 3 алм»), или почему её пока нет. */
+    private Component miniSub() {
+        if (key == null) {
+            return null;
+        }
+        if (!confident) {
+            return alternatives();
+        }
+        if (quote != null) {
+            return Component.literal(PriceAdvisor.signLine(quote, maxStack));
+        }
+        return Component.translatable(loading ? "ppltrades.sign.loading" : "ppltrades.sign.no_data");
+    }
+
+    private Component issuePillText(SignLint.Issue issue) {
+        return Component.translatable(SignLint.shortKey(issue), issue.args().toArray());
+    }
+
+    private Component fillLabel() {
+        return flashing() && flashShort != null ? flashShort : Component.translatable("ppltrades.sign.fill");
+    }
+
+    /** Ширина краткой панели по самой длинной строке. */
+    private int miniWidth() {
+        int content = PanelKit.headerWidth(font, key != null, miniTitle(), miniSub());
+        for (SignLint.Issue issue : briefIssues) {
+            content = Math.max(content, PanelKit.pillWidth(font, issuePillText(issue)));
+        }
+        if (fillShown()) {
+            content = Math.max(content, font.width(fillLabel()) + font.width("Tab") + 22);
+        }
+        return Math.max(MINI_MIN_WIDTH, Math.min(MINI_MAX_WIDTH, content + PAD * 2));
+    }
+
+    private void drawMiniHeader(int[] p, int inner) {
+        ItemStack icon = key == null ? ItemStack.EMPTY : SignNames.icon(key);
+        PanelKit.header(current, font, icon, miniTitle(), key == null ? C_MUTED : C_TEXT, miniSub(), p[0], p[1], inner);
+    }
+
+    /** Плашка замечания: ошибка — красная, предупреждение и пропущенный ник — янтарные; полный текст в подсказке. */
+    private void drawIssuePill(int[] p, int inner, SignLint.Issue issue) {
+        boolean error = issue.severity() == SignLint.Severity.ERROR;
+        int w = PanelKit.pill(current, font, p[0], p[1], inner, issuePillText(issue),
+                error ? PanelKit.PILL_FILL : PanelKit.WARN_FILL, error ? PanelKit.PILL_BORDER : PanelKit.WARN_BORDER,
+                error ? PanelKit.PILL_TEXT : PanelKit.WARN_TEXT);
+        if (hoverX >= p[0] && hoverX < p[0] + w && hoverY >= p[1] && hoverY < p[1] + PanelKit.PILL_H) {
+            tooltip(issueText(issue));
+        }
+    }
+
+    /** Строка-кнопка на всю ширину: «Заполнить» слева, клавиша «Tab» справа; после нажатия — коротко, что вышло. */
+    private void drawFillRow(int[] p, int inner) {
+        Rect r = new Rect(p[0], p[1], inner, PanelKit.ROW_H);
+        fillButton = r;
+        boolean hover = hoverX >= r.x() && hoverX < r.right() && hoverY >= r.y() && hoverY < r.bottom();
+        PanelKit.actionRow(current, r.x(), r.y(), r.w(), hover);
+        boolean shown = flashing() && flashShort != null;
+        Component hint = Component.literal("Tab");
+        int hw = font.width(hint);
+        textAt(r.right() - 5 - hw, r.y() + 4, hint, C_MUTED);
+        int labelColor = shown ? (flashOk ? C_ACCENT : C_WARN) : C_TEXT;
+        textAt(r.x() + 5, r.y() + 4, PanelKit.clip(font, fillLabel(), inner - hw - 16), labelColor);
+        if (hover) {
+            tooltip(shown && !flashOk ? flash : Component.translatable("ppltrades.sign.fill.tip"));
+        }
+    }
+
+    // =============================================================================================
+    // Подробный вид: график, статистика, ползунок, все замечания
     // =============================================================================================
 
     private List<Row> rows(Mode m, int w) {
         int inner = w - PAD * 2;
         List<Row> rows = new ArrayList<>();
+        if (m == Mode.MINI || m == Mode.MINI_SHORT) {
+            miniRows(rows, inner, m == Mode.MINI);
+            return rows;
+        }
         if (m == Mode.COMPACT) {
             MutableComponent head = key == null ? Component.translatable("ppltrades.sign.unknown")
                     : Component.literal(SignNames.displayName(key));
@@ -507,9 +673,9 @@ final class SignHintPanel extends AbstractWidget {
                         .withColor(C_ACCENT)).append(Component.literal(" [Tab]").withColor(C_MUTED));
             }
             Component headFinal = head;
-            rows.add(new Row(LINE + 4, p -> {
-                int bw = drawFillButton(p[0] + inner, p[1] - 1);
-                textAt(p[0], p[1] + 2, ellipsize(headFinal, inner - bw - 4), C_TEXT);
+            rows.add(new Row(BUTTON_H + 2, p -> {
+                int bw = drawFillButton(p[0] + inner, p[1]);
+                textAt(p[0], p[1] + 3, ellipsize(headFinal, inner - bw - 4), C_TEXT);
             }));
             SignLint.Issue first = issues.isEmpty() ? null : issues.getFirst();
             if (first != null) {
@@ -518,26 +684,15 @@ final class SignHintPanel extends AbstractWidget {
             return rows;
         }
 
-        // заголовок: иконка, название, альтернативы
-        rows.add(new Row(20, p -> {
-            int bw = drawFillButton(p[0] + inner, p[1] + 2);
-            drawHeader(p, inner - bw - 4);
+        // заголовок: иконка, название, альтернативы; под ним разделитель
+        rows.add(new Row(PanelKit.HEADER_H, p -> {
+            int bw = drawFillButton(p[0] + inner, p[1] + 3);
+            drawHeader(p, inner - bw - (bw > 0 ? 4 : 0));
         }));
-        boolean minimal = minimal();
-        if (key != null && confident && minimal) {
-            // кратко: только рекомендованная («оптимальная») цена
-            if (quote != null) {
-                Component rec = Component.translatable("ppltrades.sign.recommended",
-                                Component.literal(PriceAdvisor.signLine(quote, maxStack)).withColor(C_ACCENT))
-                        .append(Component.literal("  [Tab]").withColor(C_MUTED));
-                rows.add(new Row(LINE + 1, p -> text(p, ellipsize(rec, inner), C_TEXT)));
-            } else {
-                Component status = Component.translatable(loading ? "ppltrades.sign.loading" : "ppltrades.sign.no_data");
-                rows.add(new Row(LINE + 1, p -> text(p, ellipsize(status, inner), C_MUTED)));
-            }
-        } else if (key != null && confident) {
+        rows.add(new Row(PanelKit.DIVIDER_H, p -> PanelKit.divider(current, p[0], p[1], inner)));
+        if (key != null && confident) {
             if (m == Mode.FULL && history.size() >= 2) {
-                rows.add(new Row(CHART_H + 2, p -> drawChart(p, inner)));
+                rows.add(new Row(CHART_H + 3, p -> drawChart(p, inner)));
             }
             Component stats = statsLine();
             if (stats != null) {
@@ -569,14 +724,11 @@ final class SignHintPanel extends AbstractWidget {
                 rows.add(new Row(LINE, p -> text(p, status, C_MUTED)));
             }
         }
-        // замечания: ошибки и предупреждения целиком, справки — пока есть место
-        int shown = 0;
+        // замечания: ошибки, предупреждения и справки, отделены от рынка ещё одним разделителем
+        List<Row> issueRows = new ArrayList<>();
         for (SignLint.Issue issue : issues) {
-            if (shown >= (minimal ? 3 : 4)) {
+            if (issueRows.size() >= 4) {
                 break;
-            }
-            if (minimal && issue.severity() == SignLint.Severity.INFO) {
-                continue;
             }
             List<net.minecraft.util.FormattedCharSequence> lines = font.split(issueText(issue), inner - 8);
             int count = Math.min(lines.size(), 2);
@@ -586,64 +738,50 @@ final class SignHintPanel extends AbstractWidget {
                 case WARNING -> "⚠";
                 case INFO -> "•";
             };
-            rows.add(new Row(count * LINE, p -> {
+            issueRows.add(new Row(count * LINE, p -> {
                 textAt(p[0], p[1], Component.literal(mark), color);
                 for (int i = 0; i < count; i++) {
                     textAt(p[0] + 8, p[1] + i * LINE, lines.get(i), color);
                 }
             }));
-            shown++;
         }
-        if (flash != null && System.currentTimeMillis() < flashUntil) {
+        if (!issueRows.isEmpty()) {
+            if (key != null && confident) {
+                rows.add(new Row(PanelKit.DIVIDER_H, p -> PanelKit.divider(current, p[0], p[1], inner)));
+            }
+            rows.addAll(issueRows);
+        }
+        if (flashing()) {
             Component f = flash;
-            rows.add(new Row(LINE, p -> text(p, ellipsize(f, inner), C_ACCENT)));
+            rows.add(new Row(LINE + 2, p -> textAt(p[0], p[1] + 2, ellipsize(f, inner), C_ACCENT)));
+        }
+        // последняя строка не должна упираться в нижний край: разделитель без строк после него не нужен
+        if (rows.getLast().height() == PanelKit.DIVIDER_H && rows.size() == 2) {
+            rows.removeLast();
         }
         return rows;
     }
 
-    /** Настройку читаем каждый кадр, чтобы панель переключалась сразу после сохранения. */
-    private static boolean minimal() {
-        return PpltradesConfig.get().panelStyle != PpltradesConfig.PanelStyle.DETAILED;
-    }
-
-    /** Кнопка «Заполнить» правым краем в {@code right}; возвращает ширину. */
+    /** Кнопка «Заполнить» в стиле основной кнопки темы, правым краем в {@code right}; возвращает ширину. */
     private int drawFillButton(int right, int y) {
-        if (!blankSign(sign.ppltrades$getMessages())) {
+        if (!fillShown()) {
             return 0;
         }
-        boolean can = barrel != null || (key != null && confident);
         Component label = Component.translatable("ppltrades.sign.fill");
-        int w = font.width(label) + 10;
-        int h = 13;
+        int w = font.width(label) + 12;
         int x = right - w;
-        fillButton = can ? new Rect(x, y, w, h) : null;
-        boolean hover = can && hoverX >= x && hoverX < x + w && hoverY >= y && hoverY < y + h;
-        int bg = !can ? 0xFF2A2F34 : hover ? 0xFF3E9C5A : 0xFF2E7D46;
-        current.fill(x, y, x + w, y + h, bg);
-        current.outline(x, y, w, h, can ? 0xFF6FD08C : 0xFF444B52);
-        textAt(x + 5, y + 3, label, can ? C_TEXT : C_MUTED);
+        fillButton = new Rect(x, y, w, BUTTON_H);
+        boolean hover = hoverX >= x && hoverX < x + w && hoverY >= y && hoverY < y + BUTTON_H;
+        var colors = TradeScreenTheme.buttonColors(TradeScreenTheme.ButtonStyle.PRIMARY, false, hover, true, false);
+        TradeScreenTheme.paintButton(current, x, y, w, BUTTON_H, TradeScreenTheme.ButtonStyle.PRIMARY, colors, false);
+        textAt(x + 6, y + 3, label, colors.text());
+        if (hover) {
+            tooltip(Component.translatable("ppltrades.sign.fill.tip"));
+        }
         return w;
     }
 
-    private void drawHeader(int[] p, int inner) {
-        int x = p[0];
-        int y = p[1];
-        if (key == null) {
-            Component t = Component.translatable(parts != null && !parts.name().isEmpty()
-                    ? "ppltrades.sign.unknown" : "ppltrades.sign.start");
-            textAt(x, y + 5, ellipsize(t, inner), C_MUTED);
-            return;
-        }
-        ItemStack icon = SignNames.icon(key);
-        if (!icon.isEmpty()) {
-            g().item(icon, x, y);
-        }
-        MutableComponent name = Component.literal(SignNames.displayName(key));
-        if (!confident) {
-            name = name.append(Component.literal(" ?").withColor(C_WARN));
-        }
-        textAt(x + 20, y, ellipsize(name, inner - 20), C_TEXT);
-        // кто ещё подходит
+    private Component alternatives() {
         List<String> alts = new ArrayList<>();
         for (int i = 1; i < matches.size(); i++) {
             ItemNameIndex.Match m = matches.get(i);
@@ -651,12 +789,20 @@ final class SignHintPanel extends AbstractWidget {
                 alts.add(SignNames.displayName(m.key()));
             }
         }
-        Component sub = !alts.isEmpty()
-                ? Component.translatable("ppltrades.sign.alternatives", String.join(", ", alts))
+        return alts.isEmpty() ? null : Component.translatable("ppltrades.sign.alternatives", String.join(", ", alts));
+    }
+
+    private void drawHeader(int[] p, int inner) {
+        if (key == null) {
+            PanelKit.header(current, font, null, miniTitle(), C_MUTED, null, p[0], p[1], inner);
+            return;
+        }
+        Component alts = alternatives();
+        Component sub = alts != null ? alts
                 : barrel != null && barrel.key().equals(key)
                 ? Component.translatable("ppltrades.sign.from_barrel", barrel.count())
                 : Component.translatable("ppltrades.sign.recognized");
-        textAt(x + 20, y + 10, ellipsize(sub, inner - 20), C_MUTED);
+        PanelKit.header(current, font, SignNames.icon(key), miniTitle(), C_TEXT, sub, p[0], p[1], inner);
     }
 
     private void drawChart(int[] p, int inner) {
@@ -664,7 +810,7 @@ final class SignHintPanel extends AbstractWidget {
         int y0 = p[1];
         int h = CHART_H;
         GuiGraphicsExtractor g = g();
-        g.fill(x0, y0, x0 + inner, y0 + h, 0x40000000);
+        TradeScreenTheme.surface(g, x0, y0, inner, h, 0xFF111113, TradeScreenTheme.ROW_BORDER);
         double lo = Double.MAX_VALUE;
         double hi = 0;
         for (SignMarket.Point pt : history) {
@@ -685,15 +831,15 @@ final class SignHintPanel extends AbstractWidget {
         }
         long t0 = history.getFirst().t();
         long t1 = Math.max(t0 + 1, history.getLast().t());
-        int labelW = Math.max(font.width(price(hi)), font.width(price(lo))) + 4;
+        int labelW = Math.max(font.width(price(hi)), font.width(price(lo))) + 6;
         int px = x0 + labelW;
-        int pw = inner - labelW - 2;
-        int py = y0 + 2;
-        int ph = h - 4;
-        textAt(x0 + 1, y0 + 1, Component.literal(price(hi)), C_MUTED);
-        textAt(x0 + 1, y0 + h - 9, Component.literal(price(lo)), C_MUTED);
+        int pw = inner - labelW - 4;
+        int py = y0 + 3;
+        int ph = h - 6;
+        textAt(x0 + 3, y0 + 2, Component.literal(price(hi)), C_MUTED);
+        textAt(x0 + 3, y0 + h - 10, Component.literal(price(lo)), C_MUTED);
         if (quote != null) {
-            hline(g, px, pw, yOf(quote.unit(), lo, hi, py, ph), 0xA055DD77);
+            hline(g, px, pw, yOf(quote.unit(), lo, hi, py, ph), 0xA02DD4BF);
         }
         if (ownUnit != null && ownUnit >= lo && ownUnit <= hi) {
             hline(g, px, pw, yOf(ownUnit, lo, hi, py, ph), 0x90FFFFFF);
@@ -709,8 +855,8 @@ final class SignHintPanel extends AbstractWidget {
             prevX = x;
             prevY = y;
         }
-        textAt(px + pw - font.width(Component.translatable("ppltrades.sign.week")) , y0 + 1,
-                Component.translatable("ppltrades.sign.week"), C_MUTED);
+        Component week = Component.translatable("ppltrades.sign.week");
+        textAt(px + pw - font.width(week), y0 + 2, week, C_MUTED);
     }
 
     private void drawSlider(int[] p, int inner) {
@@ -802,7 +948,7 @@ final class SignHintPanel extends AbstractWidget {
     protected void extractWidgetRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         refresh();
         if (minimal() && slider != PriceAdvisor.OPTIMAL_AT) {
-            // без ползунка всегда советуем оптимальную цену
+            // ползунок только в подробном виде; без него всегда советуем оптимальную цену
             slider = PriceAdvisor.OPTIMAL_AT;
             dragging = false;
             updateQuote();
@@ -823,8 +969,7 @@ final class SignHintPanel extends AbstractWidget {
         fillButton = null;
         hoverX = mouseX;
         hoverY = mouseY;
-        g.fill(r.x(), r.y(), r.right(), r.bottom(), C_BG);
-        g.outline(r.x(), r.y(), r.w(), r.h(), C_BORDER);
+        PanelKit.background(g, r.x(), r.y(), r.w(), r.h(), dragging);
         int[] cursor = {r.x() + PAD, r.y() + PAD};
         for (Row row : rows(mode, r.w())) {
             int[] at = {cursor[0], cursor[1]};
@@ -832,6 +977,10 @@ final class SignHintPanel extends AbstractWidget {
             cursor[1] += row.height();
         }
         current = null;
+    }
+
+    private void tooltip(Component line) {
+        current.setComponentTooltipForNextFrame(font, List.of(line), hoverX, hoverY);
     }
 
     private void text(int[] p, Component c, int color) {
@@ -847,13 +996,7 @@ final class SignHintPanel extends AbstractWidget {
     }
 
     private Component ellipsize(Component c, int width) {
-        if (font.width(c) <= width) {
-            return c;
-        }
-        String plain = c.getString();
-        String cut = font.plainSubstrByWidth(plain, Math.max(0, width - font.width("…")));
-        // теряем цвета частей, но строка остаётся читаемой
-        return Component.literal(cut + "…").withStyle(c.getStyle());
+        return PanelKit.clip(font, c, width);
     }
 
     private static int yOf(double v, double lo, double hi, int py, int ph) {
@@ -879,9 +1022,8 @@ final class SignHintPanel extends AbstractWidget {
         }
     }
 
-
     // =============================================================================================
-    // Мышь: только ползунок; остальная панель клики не перехватывает
+    // Мышь: кнопка «Заполнить» и ползунок; остальная панель клики не перехватывает
     // =============================================================================================
 
     private boolean onTrack(double mx, double my) {
@@ -902,7 +1044,8 @@ final class SignHintPanel extends AbstractWidget {
         if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && b != null && event.x() >= b.x() && event.x() < b.right()
                 && event.y() >= b.y() && event.y() < b.bottom()) {
             playDownSound(Minecraft.getInstance().getSoundManager());
-            fillAll();
+            // то же, что Tab: пустую табличку заполняет целиком, на начатой дописывает недостающее
+            applySuggestion();
             return true;
         }
         if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && onTrack(event.x(), event.y())) {

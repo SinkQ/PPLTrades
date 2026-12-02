@@ -149,6 +149,39 @@ public final class DealMath {
         return false;
     }
 
+    /** Меньше этой переплаты (доля от самой низкой цены) краткая панель не показывается: «переплата 0%» не новость. */
+    public static final double MIN_OVERPAY = 0.005;
+
+    /**
+     * Что показывает краткая панель: на сколько процентов эта бочка дороже самого дешёвого лота и сам этот лот.
+     *
+     * @param overpayPercent переплата в процентах, округлённая, не меньше 1
+     */
+    public record Brief(long overpayPercent, Lot cheapest) {
+    }
+
+    /**
+     * Краткая панель видна, только когда здесь можно купить и где-то этот товар заметно дешевле.
+     *
+     * @return null, если панель не нужна: эта бочка самая дешёвая (или вровень), сравнивать не с чем
+     * или товара в бочке меньше партии
+     */
+    public static Brief brief(Verdict v) {
+        if (v == null || !v.hasMarket() || v.here().stock() < v.here().pack()) {
+            return null;
+        }
+        Lot best = v.best();
+        if (best == null || !(best.unit() > 0) || !(v.here().unit() > 0)) {
+            return null;
+        }
+        double overpay = v.here().unit() / best.unit() - 1;
+        long pct = Math.round(overpay * 100);
+        if (!(overpay >= MIN_OVERPAY) || pct < 1) {
+            return null;
+        }
+        return new Brief(pct, best);
+    }
+
     /**
      * @param weekMedian недельная медиана сделок из /v1/prices или null
      */

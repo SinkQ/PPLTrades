@@ -18,6 +18,8 @@ public final class DealMathTest {
         weekMedianFallback();
         fillWalksTheBook();
         histogramAndStats();
+        briefShownOnlyWhenOverpriced();
+        briefHiddenWhenCheapest();
         System.out.println("DealMathTest: OK");
     }
 
@@ -110,6 +112,36 @@ public final class DealMathTest {
         check(v.q1() < v.median() && v.median() < v.q3(), "quartiles ordered");
         equal(0, DealMath.bin(v.histLo(), v.histLo(), v.histHi()), "low edge");
         equal(DealMath.HISTOGRAM_BINS - 1, DealMath.bin(v.histHi(), v.histLo(), v.histHi()), "high edge");
+    }
+
+    /** Кактус «64шт – 1 алм» при самом дешёвом лоте 0.5 алм/ст: переплата 100% и продавец этого лота. */
+    private static void briefShownOnlyWhenOverpriced() {
+        List<Lot> lots = List.of(new Lot(0.5 / 64, 640, 64, "xDragonborn", 60, 1, 64, 0),
+                new Lot(0.75 / 64, 640, 64, "Other", 60, 2, 64, 0));
+        Verdict v = DealMath.evaluate(new Here(1.0 / 64, 64, 576, 100, 64, 0), lots, "Me", null);
+        DealMath.Brief b = DealMath.brief(v);
+        check(b != null, "pricier than the cheapest listing: panel is shown");
+        equal(100L, b.overpayPercent(), "overpay vs the cheapest listing");
+        equal("xDragonborn", b.cheapest().seller(), "cheapest seller");
+        // меньше партии в бочке — купить нечего, панель не нужна
+        Verdict empty = DealMath.evaluate(new Here(1.0 / 64, 64, 10, 100, 64, 0), lots, "Me", null);
+        check(DealMath.brief(empty) == null, "sold out: hidden");
+        // переплата меньше полупроцента («0%») не показывается
+        Verdict tiny = DealMath.evaluate(new Here(1.001, 1, 5, 100, 64, 0), List.of(lot(1, 5, "A", 1)), "Me", null);
+        check(tiny.best() != null && DealMath.brief(tiny) == null, "negligible overpay: hidden");
+        // сравнивать не с чем
+        check(DealMath.brief(DealMath.evaluate(new Here(5, 1, 3, 0, 0, 0), List.of(), null, 10.0)) == null,
+                "no other listings: hidden");
+        check(DealMath.brief(null) == null, "no verdict: hidden");
+    }
+
+    /** Эта бочка самая дешёвая или вровень с самой дешёвой: панели нет. */
+    private static void briefHiddenWhenCheapest() {
+        List<Lot> lots = List.of(lot(40, 5, "A", 1), lot(41, 5, "B", 2), lot(60, 5, "C", 3));
+        check(DealMath.brief(DealMath.evaluate(new Here(39, 1, 3, 100, 64, 0), lots, "Me", null)) == null,
+                "cheapest: hidden");
+        check(DealMath.brief(DealMath.evaluate(new Here(40, 1, 3, 100, 64, 0), lots, "Me", null)) == null,
+                "tied with the cheapest: hidden");
     }
 
     private static void check(boolean ok, String what) {

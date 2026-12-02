@@ -263,6 +263,68 @@ public final class SignHintLogicTest {
         var decorated = List.of("Бутылочки", "опыта", "16шт - 2алм", "✦Fogi_night✦");
         var o4 = SignOfferParser.parse(decorated);
         equal(3, SignLint.parts(decorated, o4, null).nickLine(), "decorated nick");
+
+        brief(clean, issues, colored);
+    }
+
+    // --- краткий вид подсказки --------------------------------------------------------------------
+
+    private static void brief(List<SignLint.Issue> clean, List<SignLint.Issue> noPrice, List<SignLint.Issue> colored) {
+        check(SignLint.brief(clean, false, SignLint.BRIEF_MAX).isEmpty(), "a fine sign shows no issue pills");
+        check(SignLint.brief(noPrice, true, SignLint.BRIEF_MAX).isEmpty(),
+                "a blank sign shows no issue pills: the fill button covers it");
+        var shown = SignLint.brief(noPrice, false, SignLint.BRIEF_MAX);
+        equal(2, shown.size(), "missing price and nick: " + shown);
+        check(has(shown, "ppltrades.sign.issue.no_price.example") && has(shown, "ppltrades.sign.issue.no_nick"),
+                "missing price and nick are both essential: " + shown);
+
+        var many = List.of(
+                new SignLint.Issue(SignLint.Severity.ERROR, "ppltrades.sign.issue.non_oak"),
+                new SignLint.Issue(SignLint.Severity.ERROR, "ppltrades.sign.issue.formatting"),
+                new SignLint.Issue(SignLint.Severity.WARNING, "ppltrades.sign.issue.no_currency"),
+                new SignLint.Issue(SignLint.Severity.INFO, "ppltrades.sign.issue.no_nick"));
+        var two = SignLint.brief(many, false, SignLint.BRIEF_MAX);
+        equal(List.of("ppltrades.sign.issue.non_oak", "ppltrades.sign.issue.formatting"),
+                two.stream().map(SignLint.Issue::key).toList(), "at most two pills, errors first");
+        var infos = List.of(
+                new SignLint.Issue(SignLint.Severity.INFO, "ppltrades.sign.issue.no_quantity"),
+                new SignLint.Issue(SignLint.Severity.INFO, "ppltrades.sign.issue.slot"));
+        check(SignLint.brief(infos, false, SignLint.BRIEF_MAX).isEmpty(), "hints are not shown in the brief view");
+        check(has(SignLint.brief(colored, false, SignLint.BRIEF_MAX), "ppltrades.sign.issue.formatting"),
+                "formatting codes are an essential problem");
+
+        equal("ppltrades.sign.issue.no_price.short",
+                SignLint.shortKey(new SignLint.Issue(SignLint.Severity.ERROR, "ppltrades.sign.issue.no_price.example", "x")),
+                "example variant shares the short text");
+        equal("ppltrades.sign.issue.no_nick.short",
+                SignLint.shortKey(new SignLint.Issue(SignLint.Severity.INFO, "ppltrades.sign.issue.no_nick")), "short key");
+
+        // каждое замечание, которое может попасть в краткий вид, имеет короткий текст в обоих языках
+        String ru = resource("/assets/ppltrades/lang/ru_ru.json");
+        String en = resource("/assets/ppltrades/lang/en_us.json");
+        for (String key : List.of("non_oak", "formatting", "dye", "unknown_item", "forbidden", "currency_item",
+                "barrel_mismatch", "no_price", "no_price.example", "no_currency", "fractional_price", "fractional_pack",
+                "stack_unstackable", "price_cap", "too_expensive", "too_cheap", "no_nick")) {
+            String shortKey = SignLint.shortKey(new SignLint.Issue(SignLint.Severity.ERROR, "ppltrades.sign.issue." + key));
+            check(ru.contains("\"" + shortKey + "\"") && en.contains("\"" + shortKey + "\""), "missing " + shortKey);
+        }
+
+        // «Заполнить»: пустую табличку — если товар известен; начатую — если чего-то не хватает
+        check(SignHintPanel.fillUseful(true, true, false, false, false), "blank sign with a known item");
+        check(!SignHintPanel.fillUseful(true, false, false, false, false), "blank sign, unknown item: nothing to fill");
+        check(!SignHintPanel.fillUseful(false, true, false, false, false), "complete sign: no fill button");
+        check(SignHintPanel.fillUseful(false, true, false, true, false), "price missing");
+        check(SignHintPanel.fillUseful(false, true, false, false, true), "nick missing");
+        check(SignHintPanel.fillUseful(false, true, true, false, false), "name missing");
+    }
+
+    private static String resource(String path) {
+        try (var in = SignHintLogicTest.class.getResourceAsStream(path)) {
+            check(in != null, "resource " + path);
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static SignLint.Input input(List<String> lines, Offer offer, SignLint.Parts parts, String key,

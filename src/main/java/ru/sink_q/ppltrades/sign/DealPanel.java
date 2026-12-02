@@ -26,6 +26,7 @@ import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import ru.sink_q.ppltrades.BarrelHighlight;
+import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
@@ -47,7 +48,10 @@ import java.util.function.Consumer;
  * сжимается до двух строк над окном.
  */
 final class DealPanel extends AbstractWidget {
+    /** Отступ от края в подробном виде; в кратком — {@link #MINI_PAD}, как в окнах настроек. */
     private static final int PAD = 5;
+    private static final int MINI_PAD = PanelKit.PAD;
+    private static final int MINI_MIN_WIDTH = 120;
     private static final int LINE = 10;
     private static final int MAX_WIDTH = 236;
     private static final int MIN_WIDTH = 168;
@@ -58,16 +62,14 @@ final class DealPanel extends AbstractWidget {
     /** С какой уверенностью название с таблички считается распознанным (как в подсказке к табличке). */
     private static final double MIN_NAME_CONFIDENCE = 0.55;
 
-    private static final int C_BG = 0xE0101418;
-    private static final int C_BORDER = 0xFF3C4650;
-    private static final int C_TEXT = 0xFFFFFFFF;
-    private static final int C_MUTED = 0xFFA0A8B0;
-    private static final int C_DIM = 0xFF6A737C;
+    // цвета — из общей темы окон мода (настройки, окно предмета, «Мои бочки»)
+    private static final int C_TEXT = TradeScreenTheme.TEXT;
+    private static final int C_MUTED = TradeScreenTheme.MUTED;
+    private static final int C_DIM = 0xFF6E6E78;
     private static final int C_GOOD = 0xFF55DD77;
     private static final int C_BAD = 0xFFFF6060;
     private static final int C_WARN = 0xFFFFC850;
     private static final int C_INFO = 0xFF80C8FF;
-    private static final int C_HOVER = 0x30FFFFFF;
 
     /** Свёрнута ли панель: запоминается до перезапуска игры. */
     private static boolean collapsed;
@@ -127,6 +129,8 @@ final class DealPanel extends AbstractWidget {
     /** Сколько разных товаров в бочке: «Кораллы» на табличке и пять видов внутри. */
     private int kinds;
     private DealMath.Verdict verdict;
+    /** Что показать в кратком виде; null — краткая панель не нужна (здесь самое дешёвое или не с чем сравнить). */
+    private DealMath.Brief brief;
     private boolean loading;
     private Double weekMedian;
     private Double trend;
@@ -200,6 +204,7 @@ final class DealPanel extends AbstractWidget {
             return;
         }
         signature = sig;
+        brief = null;
         wallet = diamonds;
         String player = mc.getUser().getName();
 
@@ -308,6 +313,7 @@ final class DealPanel extends AbstractWidget {
         DealMath.Here here = new DealMath.Here(offer.priceDiamonds() / pack, pack, stock,
                 barrelPos.getX(), barrelPos.getY(), barrelPos.getZ());
         verdict = DealMath.evaluate(here, SignMarket.dealLots(entry), player, weekMedian);
+        brief = DealMath.brief(verdict);
         status = Status.READY;
         if (!loading && !own) {
             if (stock >= pack) {
@@ -381,24 +387,28 @@ final class DealPanel extends AbstractWidget {
         int leftSpace = left - 10;
         int rightSpace = sw - (left + CHEST_WIDTH) - 10;
         compact = false;
+        // краткая панель шириной по содержимому, подробная — сколько влезет
+        boolean mini = minimal();
+        int widest = mini ? miniWidth() : MAX_WIDTH;
+        int need = mini ? widest : MIN_WIDTH;
         int w;
         int h;
         double ax;
         double ay;
-        if (leftSpace >= MIN_WIDTH) {
+        if (leftSpace >= need) {
             // слева от бочки: растёт влево, чтобы не наползать на окно
-            w = Math.min(MAX_WIDTH, leftSpace);
+            w = Math.min(widest, leftSpace);
             h = measure(w, (int) ((sh - 8) / s));
             ax = left - 6 - w * s;
             ay = Math.max(4, Math.min(top, sh - 4 - h * s));
-        } else if (rightSpace >= MIN_WIDTH) {
-            w = Math.min(MAX_WIDTH, rightSpace);
+        } else if (rightSpace >= need) {
+            w = Math.min(widest, rightSpace);
             h = measure(w, (int) ((sh - 8) / s));
             ax = left + CHEST_WIDTH + 6;
             ay = Math.max(4, Math.min(top, sh - 4 - h * s));
         } else {
             compact = true;
-            w = CHEST_WIDTH;
+            w = mini ? Math.min(widest, sw - 8) : CHEST_WIDTH;
             h = measure(w, offsetX == 0 && offsetY == 0 ? (int) ((top - 6) / s) : (int) ((sh - 8) / s));
             ax = left + (CHEST_WIDTH - w * s) / 2;
             ay = top - 4 - h * s;
@@ -417,18 +427,22 @@ final class DealPanel extends AbstractWidget {
     }
 
     private int measure(int w, int maxH) {
-        int h = PAD * 2;
-        for (Row r : fit(rows(w), maxH)) {
+        int h = pad() * 2;
+        for (Row r : fit(rows(w), maxH, pad())) {
             h += r.height();
         }
         return h > maxH ? -1 : h;
     }
 
+    private static int pad() {
+        return minimal() ? MINI_PAD : PAD;
+    }
+
     /** Убирает наименее важные строки, пока панель не поместится по высоте. */
-    private static List<Row> fit(List<Row> rows, int maxH) {
+    private static List<Row> fit(List<Row> rows, int maxH, int pad) {
         List<Row> out = new ArrayList<>(rows);
         while (true) {
-            int h = PAD * 2;
+            int h = pad * 2;
             for (Row r : out) {
                 h += r.height();
             }
@@ -448,9 +462,15 @@ final class DealPanel extends AbstractWidget {
     // =============================================================================================
 
     private List<Row> rows(int w) {
-        int inner = w - PAD * 2;
+        int inner = w - pad() * 2;
         List<Row> rows = new ArrayList<>();
         if (status == Status.WAITING) {
+            return rows;
+        }
+        if (minimal()) {
+            if (status == Status.READY && brief != null) {
+                miniRows(rows, inner, brief);
+            }
             return rows;
         }
         if (compact) {
@@ -470,16 +490,8 @@ final class DealPanel extends AbstractWidget {
             case NO_ITEM -> addText(rows, tr("empty"), C_MUTED, 0, inner);
             case NO_PRICE -> addText(rows, tr(offer == null ? "no_price" : "bad_pack"), C_WARN, 0, inner);
             default -> {
-                boolean minimal = ru.sink_q.ppltrades.PpltradesConfig.get().panelStyle
-                        != ru.sink_q.ppltrades.PpltradesConfig.PanelStyle.DETAILED;
                 if (soldOut()) {
-                    if (minimal) {
-                        minimalSoldOutRows(rows, inner);
-                    } else {
-                        soldOutRows(rows, inner);
-                    }
-                } else if (minimal) {
-                    minimalReadyRows(rows, inner);
+                    soldOutRows(rows, inner);
                 } else {
                     readyRows(rows, inner);
                 }
@@ -494,18 +506,11 @@ final class DealPanel extends AbstractWidget {
     }
 
     /**
-     * В кратком виде панель не показываем, когда сказать нечего: на табличке нет цены, бочка пуста
-     * или других лотов этого товара на ТЗ нет (и пока они загружаются).
+     * Краткая панель видна, только если этот товар где-то заметно дешевле ({@link DealMath#brief}): здесь самое
+     * дешёвое, цена вровень, бочка пуста, лоты ещё грузятся или сравнивать не с чем — панели нет.
      */
     private boolean uninformative() {
-        if (!minimal()) {
-            return false;
-        }
-        return switch (status) {
-            case NO_ITEM, NO_PRICE -> true;
-            case READY -> verdict == null || !verdict.hasMarket() || verdict.competitors().isEmpty();
-            default -> false;
-        };
+        return minimal() && (status != Status.READY || brief == null);
     }
 
     /** Есть что купить и есть с чем сравнить: можно ставить оценку. */
@@ -620,51 +625,69 @@ final class DealPanel extends AbstractWidget {
         rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
     }
 
-    /** Краткий вид: товар и цена в заголовке, «дешевле N из M лотов» (или «лучшая цена») и самый дешёвый лот. */
-    private void minimalReadyRows(List<Row> rows, int inner) {
-        DealMath.Verdict v = verdict;
-        if (own) {
-            addText(rows, tr("own"), C_INFO, 0, inner, 0, 2);
-        }
-        if (!v.hasMarket()) {
-            addText(rows, tr(loading ? "loading" : "only_seller"), loading ? C_MUTED : C_INFO, 0, inner, 1, 2);
-            return;
-        }
-        addText(rows, minimalVerdict(v), C_TEXT, 0, inner, 1, 2);
-        DealMath.Lot best = v.best();
-        if (best != null) {
-            addText(rows, tr("mini.cheapest"), C_WARN, 1, inner, 3, 1);
-            rows.add(new Row(LINE + 1, 2, p -> drawAlternative(p, inner, -1, best)));
-        }
+    // --- краткий вид: только товар, цена с таблички, переплата и самый дешёвый продавец ---
+
+    /** Иконка + название, под ним цена с таблички, разделитель, плашка «переплата N%» и строка самого дешёвого лота. */
+    private void miniRows(List<Row> rows, int inner, DealMath.Brief b) {
+        rows.add(new Row(PanelKit.HEADER_H, 0, p -> drawMiniHeader(p, inner)));
+        rows.add(new Row(PanelKit.DIVIDER_H, 0, p -> PanelKit.divider(g, p[0], p[1], inner)));
+        rows.add(new Row(PanelKit.PILL_H, 0, p -> drawOverpayPill(p, inner, b)));
+        rows.add(new Row(PanelKit.GAP, 0, p -> {
+        }));
+        rows.add(new Row(PanelKit.ROW_H, 0, p -> drawCheapestRow(p, inner, b.cheapest())));
     }
 
-    private void minimalSoldOutRows(List<Row> rows, int inner) {
-        DealMath.Verdict v = verdict;
-        int stock = v.here().stock();
-        addText(rows, stock > 0 ? tr("short_stock", stock) : decor ? tr("sold_out_decor") : tr("sold_out"),
-                C_WARN, 0, inner, 1, 2);
-        if (!v.hasMarket() || v.competitors().isEmpty()) {
-            addText(rows, tr(loading ? "loading" : "no_market"), C_MUTED, 0, inner);
-            return;
-        }
-        DealMath.Lot first = v.competitors().getFirst();
-        addText(rows, tr("mini.cheapest"), C_INFO, 1, inner, 3, 1);
-        rows.add(new Row(LINE + 1, 2, p -> drawAlternative(p, inner, -1, first)));
+    private Component miniName() {
+        return Component.literal(key == null ? "" : SignNames.displayName(key));
     }
 
-    private Component minimalVerdict(DealMath.Verdict v) {
-        DealMath.Lot best = v.best();
-        if (best == null) {
-            return tr("verdict.s").withColor(C_GOOD);
+    private Component miniOffer() {
+        return Component.literal(offerText == null ? "" : offerText);
+    }
+
+    private Component overpayText(DealMath.Brief b) {
+        return tr("mini.overpay", b.overpayPercent() + "%");
+    }
+
+    private Component cheapestText(DealMath.Lot lot, boolean hover) {
+        return Component.literal(sellerName(lot)).withColor(hover ? C_TEXT : C_MUTED)
+                .append(Component.literal(" " + unitPrice(lot.unit())).withColor(TradeScreenTheme.ACCENT_TEXT));
+    }
+
+    /** Ширина краткой панели по самой длинной строке. */
+    private int miniWidth() {
+        DealMath.Brief b = brief;
+        if (status != Status.READY || b == null) {
+            return MINI_MIN_WIDTH;
         }
-        int others = v.competitors().size();
-        if (v.pricier() > 0) {
-            // «из 21 лота», но «из 15 лотов»
-            String form = others % 10 == 1 && others % 100 != 11 ? "mini.beats.one" : "mini.beats";
-            return tr(form, v.pricier(), others).withColor(C_TEXT);
+        int content = PanelKit.headerWidth(font, true, miniName(), miniOffer());
+        content = Math.max(content, PanelKit.pillWidth(font, overpayText(b)));
+        content = Math.max(content, font.width(cheapestText(b.cheapest(), false)) + 10);
+        return Math.max(MINI_MIN_WIDTH, Math.min(MAX_WIDTH, content + MINI_PAD * 2));
+    }
+
+    private void drawMiniHeader(int[] p, int inner) {
+        int x = p[0];
+        int y = p[1];
+        headerRect = new Rect(0, 0, inner + MINI_PAD * 2, MINI_PAD + PanelKit.HEADER_H);
+        PanelKit.header(g, font, icon, miniName(), C_TEXT, miniOffer(), x, y, inner);
+    }
+
+    private void drawOverpayPill(int[] p, int inner, DealMath.Brief b) {
+        PanelKit.pill(g, font, p[0], p[1], inner, overpayText(b), PanelKit.PILL_FILL, PanelKit.PILL_BORDER,
+                PanelKit.PILL_TEXT);
+    }
+
+    /** Самый дешёвый продавец — кнопка на всю ширину: клик подсвечивает его бочку в мире. */
+    private void drawCheapestRow(int[] p, int inner, DealMath.Lot lot) {
+        Rect r = new Rect(p[0], p[1], inner, PanelKit.ROW_H);
+        altHits.add(new AltHit(r, lot));
+        boolean hover = r.contains(mouseX, mouseY) && !(pressed && moved);
+        PanelKit.actionRow(g, r.x(), r.y(), r.w(), hover);
+        g.text(font, clip(cheapestText(lot, hover), inner - 10), r.x() + 5, r.y() + 4, C_TEXT, false);
+        if (hover) {
+            tooltip(tr("tip.click").withColor(C_MUTED));
         }
-        long pct = Math.round((v.here().unit() / best.unit() - 1) * 100);
-        return tr("mini.overpay", pct + "%").withColor(C_BAD);
     }
 
     private void alternativeRows(List<Row> rows, int inner, List<DealMath.Lot> lots) {
@@ -881,6 +904,9 @@ final class DealPanel extends AbstractWidget {
             sub = tr("title").withColor(C_MUTED);
         }
         g.text(font, clip(sub, tw), tx, y + 12, C_MUTED, false);
+        if (!collapsed) {
+            g.fill(x, y + HEADER_H - 2, x + inner, y + HEADER_H - 1, TradeScreenTheme.ROW_BORDER);
+        }
         String arrow = collapsed ? "▸" : "▾";
         if (headerRect.contains(mouseX, mouseY)) {
             g.text(font, Component.literal(arrow), x - 4, y + 1, C_DIM, false);
@@ -1002,15 +1028,14 @@ final class DealPanel extends AbstractWidget {
         altHits.add(new AltHit(r, lot));
         boolean hover = r.contains(mouseX, mouseY);
         if (hover) {
-            g.fill(r.x(), r.y(), r.right(), r.bottom(), C_HOVER);
+            TradeScreenTheme.surface(g, r.x(), r.y(), r.w(), r.h(), TradeScreenTheme.highlightFill(false, true), 0);
         }
         String delta = signedPercent(lot.unit() / verdict.here().unit() - 1);
         MutableComponent left = Component.literal(index < 0 ? "" : (index + 1) + ". ").withColor(C_DIM)
                 .append(Component.literal(sellerName(lot)).withColor(hover ? C_TEXT : C_MUTED))
                 .append(Component.literal(" " + unitPrice(lot.unit())).withColor(C_GOOD))
                 .append(Component.literal(" " + delta).withColor(C_GOOD));
-        Component where = minimal() ? Component.empty()
-                : Component.literal(direction(lot) + " " + distance(lot) + tr("blocks").getString()).withColor(C_INFO);
+        Component where = Component.literal(direction(lot) + " " + distance(lot) + tr("blocks").getString()).withColor(C_INFO);
         int ww = font.width(where);
         g.text(font, clip(left, inner - ww - 4), p[0], p[1], C_TEXT, false);
         g.text(font, where, p[0] + inner - ww, p[1], C_INFO, false);
@@ -1093,23 +1118,24 @@ final class DealPanel extends AbstractWidget {
         g.pose().pushMatrix();
         g.pose().translate(pl.x(), pl.y());
         g.pose().scale(s, s);
-        g.fill(0, 0, r.w(), r.h(), C_BG);
-        int border = rated() && !compact ? (gradeColor(verdict.grade()) & 0x00FFFFFF) | 0x90000000
-                : soldOut() ? 0xFF6A5A30 : C_BORDER;
-        if (pressed && moved) {
-            border = 0xFFFFFFFF;
-        }
-        g.outline(0, 0, r.w(), r.h(), border);
-        int[] cursor = {PAD, PAD};
+        // скруглённая подложка, как у окон настроек и «Моих бочек»; при перетаскивании рамка подсвечивается
+        PanelKit.background(g, 0, 0, r.w(), r.h(), pressed && moved);
+        int pad = pad();
+        int[] cursor = {pad, pad};
         int maxH = compact && offsetX == 0 && offsetY == 0 ? r.h() : (int) ((screen.height - 8) / scale);
-        for (Row row : fit(rows(r.w()), maxH)) {
+        for (Row row : fit(rows(r.w()), maxH, pad)) {
             row.draw().accept(new int[]{cursor[0], cursor[1]});
             cursor[1] += row.height();
         }
         g.pose().popMatrix();
         if (headerRect != null && headerRect.contains(mouseX, mouseY) && !pressed) {
-            tooltip(tr("controls.move").withColor(C_MUTED), tr("controls.zoom", Math.round(scale * 100)).withColor(C_MUTED),
-                    tr("controls.reset").withColor(C_MUTED), tr("controls.collapse").withColor(C_MUTED));
+            if (minimal()) {
+                tooltip(tr("controls.move").withColor(C_MUTED), tr("controls.zoom", Math.round(scale * 100)).withColor(C_MUTED),
+                        tr("controls.reset").withColor(C_MUTED));
+            } else {
+                tooltip(tr("controls.move").withColor(C_MUTED), tr("controls.zoom", Math.round(scale * 100)).withColor(C_MUTED),
+                        tr("controls.reset").withColor(C_MUTED), tr("controls.collapse").withColor(C_MUTED));
+            }
         }
         g = null;
     }
@@ -1193,7 +1219,7 @@ final class DealPanel extends AbstractWidget {
                 return;
             }
         }
-        if (headerRect != null && headerRect.contains(x, y)) {
+        if (headerRect != null && headerRect.contains(x, y) && !minimal()) {
             collapsed = !collapsed;
             playDownSound(Minecraft.getInstance().getSoundManager());
         }
@@ -1258,11 +1284,7 @@ final class DealPanel extends AbstractWidget {
     }
 
     private Component clip(Component c, int width) {
-        if (font.width(c) <= width) {
-            return c;
-        }
-        String cut = font.plainSubstrByWidth(c.getString(), Math.max(0, width - font.width("…")));
-        return Component.literal(cut + "…").withStyle(c.getStyle());
+        return PanelKit.clip(font, c, width);
     }
 
     private static Component join(List<Component> parts) {

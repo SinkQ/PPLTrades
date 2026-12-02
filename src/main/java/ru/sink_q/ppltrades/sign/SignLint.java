@@ -186,6 +186,35 @@ public final class SignLint {
         return out;
     }
 
+    /** Сколько замечаний показывает краткая подсказка. */
+    public static final int BRIEF_MAX = 2;
+
+    /**
+     * Замечания для краткого вида: только то, что стоит исправить (ошибки, предупреждения и пропущенный ник),
+     * не больше {@code max}. На пустой табличке — ничего: её целиком заполняет кнопка.
+     */
+    public static List<Issue> brief(List<Issue> issues, boolean blankSign, int max) {
+        if (blankSign) {
+            return List.of();
+        }
+        List<Issue> out = new ArrayList<>();
+        for (Issue issue : issues) {
+            if (out.size() >= max) {
+                break;
+            }
+            if (issue.severity() != Severity.INFO || issue.key().equals("ppltrades.sign.issue.no_nick")) {
+                out.add(issue);
+            }
+        }
+        return out;
+    }
+
+    /** Короткий текст замечания для плашки: «Нет цены», «Нет ника». */
+    public static String shortKey(Issue issue) {
+        String key = issue.key();
+        return (key.endsWith(".example") ? key.substring(0, key.length() - ".example".length()) : key) + ".short";
+    }
+
     private static boolean sameItem(String key, String barrelKey) {
         if (key.equals(barrelKey)) {
             return true;
