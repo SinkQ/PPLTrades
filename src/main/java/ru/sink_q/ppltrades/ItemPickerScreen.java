@@ -72,8 +72,10 @@ public final class ItemPickerScreen extends Screen {
     private PickerButton price;
     private PickerButton toggle;
     private PickerButton barrels;
+    private PickerButton settings;
     /** Создаётся с экраном: до привязки компонентов предметов статический ItemStack ломает запуск. */
     private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
+    private final ItemStack settingsIcon = new ItemStack(Items.COMPARATOR);
     private final ItemStack mapIcon = new ItemStack(Items.FILLED_MAP);
     private final GalleryTextures galleryTextures = new GalleryTextures();
     private final Map<String, Lot> galleryLots = new LinkedHashMap<>();
@@ -117,11 +119,16 @@ public final class ItemPickerScreen extends Screen {
         Component closeLabel = Component.translatable("ppltrades.config.close");
         addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
         Component barrelsLabel = text("my_barrels");
-        barrels = addButton(layout.myBarrels(font.width(barrelsLabel) + 30, titleX() + font.width(title)),
+        Rect barrelsRect = layout.myBarrels(font.width(barrelsLabel) + 30, titleX() + font.width(title));
+        barrels = addButton(barrelsRect,
                 barrelsLabel, Control.BARRELS, null,
                 () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.shop.ShopScreen(this)));
         barrels.setTooltip(Tooltip.create(Component.translatable("ppltrades.picker.my_barrels.tooltip",
                 ru.sink_q.ppltrades.shop.ShopScreen.keyName())));
+        Component settingsLabel = text("settings");
+        settings = addButton(layout.settings(barrelsRect), settingsLabel, Control.SETTINGS, null,
+                () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen(this)));
+        settings.setTooltip(Tooltip.create(settingsLabel));
         Rect field = layout.search();
         Component searchLabel = text("search");
         search = new TradeEditBox(font, field.x(), field.y(), field.width(), field.height(), searchLabel);
@@ -568,7 +575,7 @@ public final class ItemPickerScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
         Rect close = layout.close();
-        g.text(font, fit(title, Math.max(0, barrels.getX() - 6 - titleX())), titleX(),
+        g.text(font, fit(title, Math.max(0, settings.getX() - 6 - titleX())), titleX(),
                 close.y() + (close.height() - font.lineHeight) / 2, TEXT, false);
         if (categoryMenuOpen || layout.results().height() == 0) {
             return;
@@ -786,7 +793,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS
+        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, SETTINGS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
@@ -835,7 +842,7 @@ public final class ItemPickerScreen extends Screen {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
-                case PRICE, BARRELS -> ButtonStyle.STANDARD;
+                case PRICE, BARRELS, SETTINGS -> ButtonStyle.STANDARD;
             };
             boolean marked = control == Control.TOGGLE || selected;
             var colors = buttonColors(style, marked, isHovered(), active, false);
@@ -859,6 +866,7 @@ public final class ItemPickerScreen extends Screen {
                     }
                 }
                 case CATEGORY -> drawCategory(g, color);
+                case SETTINGS -> g.item(settingsIcon, getX() + (getWidth() - 16) / 2, getY() + (getHeight() - 16) / 2);
                 case BARRELS -> {
                     boolean iconOnly = getWidth() <= getHeight();
                     int iconX = iconOnly ? getX() + (getWidth() - 16) / 2 : getX() + 4;

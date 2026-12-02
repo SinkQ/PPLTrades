@@ -92,7 +92,7 @@ public final class PpltradesConfig {
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
-    public boolean dealHints = false;
+    public boolean dealHints = true;
     /** Насколько подробны панели подсказок на табличке и оценки сделки. */
     public PanelStyle panelStyle = PanelStyle.MINIMAL;
     /** Сдвиг панели оценки сделки от места по умолчанию (перетаскивание мышью) и её масштаб (колесо). */

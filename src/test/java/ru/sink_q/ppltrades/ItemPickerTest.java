@@ -399,6 +399,9 @@ public final class ItemPickerTest {
                     && barrels.right() <= layout.panel().right(), "My barrels button left the header or covers Close");
             check(layout.myBarrels(80, layout.panel().right()).width() == TradeScreenTheme.CONTROL_HEIGHT,
                     "My barrels button should shrink to an icon when the label does not fit");
+            Rect settings = layout.settings(barrels);
+            check(settings.right() < barrels.x() && settings.x() >= layout.close().right()
+                    && settings.y() == barrels.y(), "Settings button should sit left of My barrels in the header");
             check(!layout.results().contains(layout.search().x(), layout.search().y()), "Search scrolls with results");
             check(!layout.results().contains(layout.price().x(), layout.price().y()), "Price filter scrolls with results");
         }

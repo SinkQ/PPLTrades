@@ -81,6 +81,63 @@ public final class PriceDisplay {
                 : mixed(blocks, remainder);
     }
 
+    /** Валюта из настроек («Валюта цены»): ею пишутся все суммы в моде. */
+    public static PriceCurrency currency() {
+        PriceCurrency c = PpltradesConfig.get().priceCurrency;
+        return c == null ? PriceCurrency.DIAMONDS : c;
+    }
+
+    /** Сумма с единицей в валюте из настроек: «180 алм», «20 АБ», «2 АБ + 3 алм». */
+    public static String amount(double diamonds) {
+        return amount(diamonds, currency());
+    }
+
+    /** Цена за штуку или за стак с единицей: «44 алм/шт», «1 АБ + 2 алм/ст». */
+    public static String perUnit(double diamonds, boolean stack) {
+        return Component.translatable(stack ? "ppltrades.price.per_stack" : "ppltrades.price.per_item",
+                amount(diamonds)).getString();
+    }
+
+    /**
+     * Короткая запись для подписей: целые от 100, десятые от 1, две значащие цифры дешевле.
+     * Остаток в «блоки + остаток» меньше девяти, поэтому всегда до десятых.
+     */
+    public static String amount(double diamonds, PriceCurrency currency) {
+        if (!Double.isFinite(diamonds) || diamonds < 0) {
+            return "?";
+        }
+        return switch (currency) {
+            case DIAMONDS -> Component.translatable("ppltrades.price.mixed.diamonds", compact(diamonds)).getString();
+            case BLOCKS -> Component.translatable("ppltrades.price.mixed.blocks",
+                    compact(diamonds / DIAMONDS_PER_BLOCK)).getString();
+            case MIXED -> {
+                double tenths = Math.round(diamonds * 10) / 10.0;
+                long blocks = (long) Math.floor((tenths + 1e-9) / DIAMONDS_PER_BLOCK);
+                if (blocks == 0) {
+                    yield Component.translatable("ppltrades.price.mixed.diamonds", compact(diamonds)).getString();
+                }
+                double rest = Math.round((tenths - blocks * DIAMONDS_PER_BLOCK) * 10) / 10.0;
+                yield rest < 0.05
+                        ? Component.translatable("ppltrades.price.mixed.blocks", Long.toString(blocks)).getString()
+                        : Component.translatable("ppltrades.price.mixed", Long.toString(blocks), compact(rest)).getString();
+            }
+        };
+    }
+
+    static String compact(double value) {
+        if (value >= 100) {
+            return Long.toString(Math.round(value));
+        }
+        if (value >= 1) {
+            String s = String.format(Locale.ROOT, "%.1f", value);
+            return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+        }
+        if (value == 0) {
+            return "0";
+        }
+        return new BigDecimal(value).round(new MathContext(2, RoundingMode.HALF_UP)).stripTrailingZeros().toPlainString();
+    }
+
     private static MutableComponent mixed(double diamonds) {
         var amount = split(diamonds);
         return mixed(amount.blocks().toPlainString(), amount.remainder().toPlainString());

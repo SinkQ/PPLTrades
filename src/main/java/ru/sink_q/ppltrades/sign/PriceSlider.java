@@ -88,7 +88,8 @@ public final class PriceSlider {
         double unit = PriceAdvisor.priceAt(anchors, value);
         // Округление до целых алмазов не должно ставить лот за следующим конкурентом в очереди.
         Double below = PriceAdvisor.nextAbove(anchors, unit);
-        return PriceAdvisor.snap(unit, maxStack, packHint, below, maxPack, anchors.marketPacks());
+        PriceAdvisor.Quote q = PriceAdvisor.snap(unit, maxStack, packHint, below, maxPack, anchors.marketPacks());
+        return PriceAdvisor.toBlocks(q, below, ru.sink_q.ppltrades.PpltradesConfig.get().priceCurrency);
     }
 
     public static int speedColor(PriceAdvisor.Speed speed) {
@@ -100,10 +101,10 @@ public final class PriceSlider {
         };
     }
 
-    /** «44 алм/шт · впереди 120 шт у 3 продавцов»: покупатели берут самое дешёвое, это очередь. */
+    /** «44 алм/шт (или в блоках, по настройке) · впереди 120 шт у 3 продавцов»: покупатели берут самое дешёвое, это очередь. */
     public static Component position(PriceAdvisor.Anchors anchors, double unit, Double weekMedian) {
         PriceAdvisor.Position pos = PriceAdvisor.position(anchors, unit, weekMedian);
-        String price = SignHintPanel.price(unit);
+        String price = ru.sink_q.ppltrades.PriceDisplay.perUnit(unit, false);
         if (pos.total() == 0) {
             return Component.translatable("ppltrades.sign.position.none", price);
         }

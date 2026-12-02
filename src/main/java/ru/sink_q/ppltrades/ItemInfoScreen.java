@@ -952,7 +952,7 @@ public final class ItemInfoScreen extends Screen {
         y = recommendations(lines, anchors, maxStack, y + 7, w);
         int have = inventoryCount();
         if (have > 0) {
-            y = wrapSellText(lines, text("sell.inventory", have, Math.round(have * quote.unit())), 0, y + 6, w, TEXT);
+            y = wrapSellText(lines, text("sell.inventory", have, PriceDisplay.amount(Math.round(have * quote.unit()), view.currency)), 0, y + 6, w, TEXT);
         }
         y = wrapSellText(lines, text("sell.tip"), 0, y + 6, w, MUTED);
         Scroll scroll = new Scroll(clip, y, sellOffset);

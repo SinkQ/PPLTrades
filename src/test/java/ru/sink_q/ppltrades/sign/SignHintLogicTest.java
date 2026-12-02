@@ -212,6 +212,17 @@ public final class SignHintLogicTest {
         equal("2 ст - 1 алм", PriceAdvisor.signLine(cheap, 64), "cheap blocks");
         equal("1 шт - 40 алм", PriceAdvisor.signLine(PriceAdvisor.snap(40, 64, null, null), 64), "expensive");
         equal("1 шт - 2 аб", PriceAdvisor.signLine(PriceAdvisor.snap(18, 1, null, null), 1), "blocks");
+        var mixed = ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency.MIXED;
+        equal("20 аб", PriceAdvisor.priceText(180, mixed), "180 diamonds as blocks");
+        equal("1 аб", PriceAdvisor.priceText(9, mixed), "one block with block currency");
+        equal("9 алм", PriceAdvisor.priceText(9, ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency.DIAMONDS), "one block stays diamonds");
+        equal("20 алм", PriceAdvisor.priceText(20, mixed), "signs cannot hold a mixed amount");
+        equal(171, PriceAdvisor.toBlocks(new PriceAdvisor.Quote(1, 175), null, mixed).price(), "175 rounds to 19 blocks");
+        equal(180, PriceAdvisor.toBlocks(new PriceAdvisor.Quote(1, 177), null, mixed).price(), "177 rounds to 20 blocks");
+        equal(171, PriceAdvisor.toBlocks(new PriceAdvisor.Quote(1, 177), 178.0, mixed).price(), "not behind the next competitor");
+        equal(175, PriceAdvisor.toBlocks(new PriceAdvisor.Quote(1, 175), null,
+                ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency.DIAMONDS).price(), "diamonds stay exact");
+        equal(30, PriceAdvisor.toBlocks(new PriceAdvisor.Quote(1, 30), null, mixed).price(), "cheap prices stay exact");
         // партия игрока сохраняется
         equal(new PriceAdvisor.Quote(64, 3), PriceAdvisor.snap(3.1 / 64, 64, 64, null), "keep player's pack");
         equal("1.5 ст - 1 алм", PriceAdvisor.signLine(new PriceAdvisor.Quote(96, 1), 64), "half stacks");

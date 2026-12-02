@@ -84,8 +84,15 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
      */
     Rect myBarrels(int fullWidth, int titleEnd) {
         int right = panel.right() - 12;
-        int width = right - fullWidth >= titleEnd + GAP * 2 ? fullWidth : CONTROL_HEIGHT;
-        return new Rect(Math.max(close.right() + GAP, right - width), close.y(), width, CONTROL_HEIGHT);
+        // слева от «Мои бочки» ещё квадратная кнопка настроек
+        int reserved = CONTROL_HEIGHT + GAP;
+        int width = right - fullWidth - reserved >= titleEnd + GAP * 2 ? fullWidth : CONTROL_HEIGHT;
+        return new Rect(Math.max(close.right() + GAP + reserved, right - width), close.y(), width, CONTROL_HEIGHT);
+    }
+
+    /** Квадратная кнопка настроек сразу слева от «Мои бочки». */
+    Rect settings(Rect myBarrels) {
+        return new Rect(myBarrels.x() - GAP - CONTROL_HEIGHT, myBarrels.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
     }
 
     int contentWidth() {
