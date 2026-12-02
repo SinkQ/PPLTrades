@@ -149,8 +149,6 @@ final class DealPanel extends AbstractWidget {
     private Rect headerRect;
     private final List<AltHit> altHits = new ArrayList<>();
     private boolean compact;
-    private Component flash;
-    private long flashUntil;
 
     private DealPanel(ContainerScreen screen, BlockPos barrelPos) {
         super(0, 0, 0, 0, Component.empty());
@@ -481,10 +479,12 @@ final class DealPanel extends AbstractWidget {
                 }
             }
         }
-        if (flash != null && System.currentTimeMillis() < flashUntil) {
-            addText(rows, flash, C_GOOD, 0, inner, 2, 2);
-        }
         return rows;
+    }
+
+    private static boolean minimal() {
+        return ru.sink_q.ppltrades.PpltradesConfig.get().panelStyle
+                != ru.sink_q.ppltrades.PpltradesConfig.PanelStyle.DETAILED;
     }
 
     /** Есть что купить и есть с чем сравнить: можно ставить оценку. */
@@ -599,7 +599,7 @@ final class DealPanel extends AbstractWidget {
         rows.add(new Row(LINE + 3, 9, p -> drawFooter(p, inner)));
     }
 
-    /** Краткий вид: оценка в заголовке, одна строка вердикта и самый дешёвый лот. */
+    /** Краткий вид: товар и цена в заголовке, «дешевле N из M лотов» (или «лучшая цена») и самый дешёвый лот. */
     private void minimalReadyRows(List<Row> rows, int inner) {
         DealMath.Verdict v = verdict;
         if (own) {
@@ -632,26 +632,18 @@ final class DealPanel extends AbstractWidget {
     }
 
     private Component minimalVerdict(DealMath.Verdict v) {
-        MutableComponent c = tr("verdict." + v.grade().name().toLowerCase(Locale.ROOT)).withColor(gradeColor(v.grade()));
-        int others = v.competitors().size();
         DealMath.Lot best = v.best();
-        Component detail = null;
-        if (others > 0 && v.pricier() > 0) {
+        if (best == null) {
+            return tr("verdict.s").withColor(C_GOOD);
+        }
+        int others = v.competitors().size();
+        if (v.pricier() > 0) {
             // «из 21 лота», но «из 15 лотов»
             String form = others % 10 == 1 && others % 100 != 11 ? "mini.beats.one" : "mini.beats";
-            detail = tr(form, v.pricier(), others).withColor(C_TEXT);
-        } else if (best != null) {
-            long pct = Math.round((v.here().unit() / best.unit() - 1) * 100);
-            detail = tr("mini.overpay", pct + "%").withColor(C_BAD);
-        } else if (others > 0) {
-            detail = tr("rank_short", v.rank(), v.total()).withColor(C_MUTED);
-        } else if (!Double.isNaN(v.vsWeek())) {
-            detail = tr("vs_week", signedPercent(v.vsWeek())).withColor(deltaColor(v.vsWeek()));
+            return tr(form, v.pricier(), others).withColor(C_TEXT);
         }
-        if (detail != null) {
-            c.append(Component.literal(" · ").withColor(C_DIM)).append(detail);
-        }
-        return c;
+        long pct = Math.round((v.here().unit() / best.unit() - 1) * 100);
+        return tr("mini.overpay", pct + "%").withColor(C_BAD);
     }
 
     private void alternativeRows(List<Row> rows, int inner, List<DealMath.Lot> lots) {
@@ -834,7 +826,7 @@ final class DealPanel extends AbstractWidget {
         int y = p[1];
         headerRect = new Rect(x - PAD, y - PAD, inner + PAD * 2, HEADER_H + PAD);
         int badge = 22;
-        DealMath.Grade grade = rated() ? verdict.grade() : null;
+        DealMath.Grade grade = rated() && !minimal() ? verdict.grade() : null;
         int right = x + inner;
         if (grade != null) {
             int bx = right - badge;
@@ -996,7 +988,8 @@ final class DealPanel extends AbstractWidget {
                 .append(Component.literal(sellerName(lot)).withColor(hover ? C_TEXT : C_MUTED))
                 .append(Component.literal(" " + price(lot.unit())).withColor(C_GOOD))
                 .append(Component.literal(" " + delta).withColor(C_GOOD));
-        Component where = Component.literal(direction(lot) + " " + distance(lot) + tr("blocks").getString()).withColor(C_INFO);
+        Component where = minimal() ? Component.empty()
+                : Component.literal(direction(lot) + " " + distance(lot) + tr("blocks").getString()).withColor(C_INFO);
         int ww = font.width(where);
         g.text(font, clip(left, inner - ww - 4), p[0], p[1], C_TEXT, false);
         g.text(font, where, p[0] + inner - ww, p[1], C_INFO, false);
@@ -1175,8 +1168,6 @@ final class DealPanel extends AbstractWidget {
             if (hit.rect().contains(x, y)) {
                 DealMath.Lot lot = hit.lot();
                 BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()));
-                flash = tr("highlighted", sellerName(lot), lot.x(), lot.y(), lot.z());
-                flashUntil = System.currentTimeMillis() + 3000;
                 playDownSound(Minecraft.getInstance().getSoundManager());
                 return;
             }
