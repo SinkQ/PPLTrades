@@ -100,10 +100,10 @@ public final class PriceSlider {
         };
     }
 
-    /** «44 алм/шт · впереди 120 шт у 3 продавцов»: покупатели берут самое дешёвое, это очередь. */
+    /** «44 алм/шт (или в блоках, по настройке) · впереди 120 шт у 3 продавцов»: покупатели берут самое дешёвое, это очередь. */
     public static Component position(PriceAdvisor.Anchors anchors, double unit, Double weekMedian) {
         PriceAdvisor.Position pos = PriceAdvisor.position(anchors, unit, weekMedian);
-        String price = SignHintPanel.price(unit);
+        String price = ru.sink_q.ppltrades.PriceDisplay.perUnit(unit, false);
         if (pos.total() == 0) {
             return Component.translatable("ppltrades.sign.position.none", price);
         }

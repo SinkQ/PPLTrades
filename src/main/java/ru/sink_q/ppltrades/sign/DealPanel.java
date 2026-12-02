@@ -512,7 +512,7 @@ final class DealPanel extends AbstractWidget {
                 // единственный продавец: без оценки, но со статистикой, какая есть
                 addText(rows, tr("only_seller"), C_INFO, 0, inner, 1, 3);
                 if (weekMedian != null) {
-                    addText(rows, tr("week_median_only", price(weekMedian), signedPercent(v.vsWeek())), C_MUTED, 1, inner);
+                    addText(rows, tr("week_median_only", unitPrice(weekMedian), signedPercent(v.vsWeek())), C_MUTED, 1, inner);
                 }
                 if (history.size() >= 2) {
                     rows.add(new Row(SPARK_H + 3, 5, p -> drawSparkline(p, inner, v)));
@@ -672,7 +672,7 @@ final class DealPanel extends AbstractWidget {
                 C_TEXT, 0, inner, 0, 1);
         DealMath.Lot best = v.best();
         if (best != null) {
-            addText(rows, tr("compact_best", sellerName(best), price(best.unit()),
+            addText(rows, tr("compact_best", sellerName(best), unitPrice(best.unit()),
                     percent(best.unit() / v.here().unit() - 1)), C_WARN, 1, inner, 0, 1);
         }
     }
@@ -745,14 +745,14 @@ final class DealPanel extends AbstractWidget {
         MutableComponent c = tr("sold_out_short");
         if (v.hasMarket() && !v.competitors().isEmpty()) {
             DealMath.Lot first = v.competitors().getFirst();
-            c.append(Component.literal(" · ")).append(tr("compact_best", sellerName(first), price(first.unit()),
+            c.append(Component.literal(" · ")).append(tr("compact_best", sellerName(first), unitPrice(first.unit()),
                     signedPercent(first.unit() / v.here().unit() - 1)));
         }
         return c;
     }
 
     private Component marketLine(DealMath.Verdict v) {
-        return tr("market_line", v.competitors().size(), price(v.competitors().getFirst().unit()), price(v.median()));
+        return tr("market_line", v.competitors().size(), unitPrice(v.competitors().getFirst().unit()), unitPrice(v.median()));
     }
 
     private Component rankLine(DealMath.Verdict v) {
@@ -760,7 +760,7 @@ final class DealPanel extends AbstractWidget {
         if (v.same() > 0) {
             c.append(tr("rank_same", v.same()));
         }
-        c.append(Component.literal(" · ")).append(tr("median", price(v.median())))
+        c.append(Component.literal(" · ")).append(tr("median", unitPrice(v.median())))
                 .append(Component.literal(" " + signedPercent(v.vsMedian())).withColor(deltaColor(v.vsMedian())));
         return c;
     }
@@ -768,7 +768,7 @@ final class DealPanel extends AbstractWidget {
     private Component spreadLine(DealMath.Verdict v) {
         List<Component> parts = new ArrayList<>();
         if (v.competitors().size() >= 4) {
-            parts.add(tr("iqr", price(v.q1()), price(v.q3())));
+            parts.add(tr("iqr", price(v.q1()), unitPrice(v.q3())));
         }
         if (!Double.isNaN(v.zScore())) {
             parts.add(Component.literal(String.format(Locale.ROOT, "z = %+.1fσ", v.zScore()))
@@ -785,7 +785,7 @@ final class DealPanel extends AbstractWidget {
         if (v.same() > 0) {
             return tr("cheapest_tied", v.same());
         }
-        return next == null ? tr("cheapest") : tr("cheapest_next", sellerName(next), price(next.unit()),
+        return next == null ? tr("cheapest") : tr("cheapest_next", sellerName(next), unitPrice(next.unit()),
                 signedPercent(next.unit() / v.here().unit() - 1));
     }
 
@@ -806,9 +806,9 @@ final class DealPanel extends AbstractWidget {
         DealMath.Lot best = v.best();
         if (best != null) {
             int items = (int) Math.floor(wallet / best.unit());
-            return tr("wallet_best", wallet, here, pack, items, sellerName(best));
+            return tr("wallet_best", money(wallet), here, pack, items, sellerName(best));
         }
-        return tr("wallet", wallet, here, pack);
+        return tr("wallet", money(wallet), here, pack);
     }
 
     private Component trendAdvice() {
@@ -855,7 +855,7 @@ final class DealPanel extends AbstractWidget {
         MutableComponent sub;
         if (offerText != null && verdict != null) {
             sub = Component.literal(offerText).withColor(C_INFO).append(Component.literal(" · ").withColor(C_DIM))
-                    .append(Component.literal(price(verdict.here().unit()) + " " + unitLabel()).withColor(C_MUTED));
+                    .append(Component.literal(unitPrice(verdict.here().unit())).withColor(C_MUTED));
         } else {
             sub = tr("title").withColor(C_MUTED);
         }
@@ -921,7 +921,7 @@ final class DealPanel extends AbstractWidget {
             int bin = (int) Math.min(DealMath.HISTOGRAM_BINS - 1, Math.max(0, (mouseX - x0 - offset) / Math.max(1, bw)));
             double from = Math.exp(Math.log(lo) + (Math.log(hi) - Math.log(lo)) * bin / DealMath.HISTOGRAM_BINS);
             double to = Math.exp(Math.log(lo) + (Math.log(hi) - Math.log(lo)) * (bin + 1) / DealMath.HISTOGRAM_BINS);
-            tooltip(tr("hist_tip", price(from), price(to), hist[bin], unitLabel()));
+            tooltip(tr("hist_tip", price(from), unitPrice(to), hist[bin]));
         }
     }
 
@@ -972,7 +972,7 @@ final class DealPanel extends AbstractWidget {
         g.text(font, Component.literal(hiText), x0 + inner - font.width(hiText) - 2, y0 + h - 9, C_DIM, false);
         if (new Rect(x0, y0, inner, h).contains(mouseX, mouseY)) {
             tooltip(tr("week_tip.median").withColor(0xFF6FB7FF), tr("week_tip.min").withColor(C_GOOD),
-                    tr("week_tip.here", price(v.here().unit()), unitLabel()));
+                    tr("week_tip.here", unitPrice(v.here().unit())));
         }
     }
 
@@ -999,7 +999,7 @@ final class DealPanel extends AbstractWidget {
             if (lot.pack() > 0) {
                 tip.add(tr("tip.offer", PriceAdvisor.quantityText(lot.pack(), maxStack), money(lot.packPrice())));
             }
-            tip.add(tr("tip.unit", price(lot.unit()), delta, unitLabel()));
+            tip.add(tr("tip.unit", unitPrice(lot.unit()), delta));
             tip.add(tr("tip.stock", lot.count()));
             tip.add(tr("tip.pos", lot.x(), lot.y(), lot.z()));
             tip.add(tr("tip.seen", age(lot.ageSeconds())));
@@ -1302,23 +1302,19 @@ final class DealPanel extends AbstractWidget {
         return tr("age.day", seconds / 86_400);
     }
 
-    /** Цена за штуку в выбранной единице: за штуку или за стак (см. {@link #perStack}). */
+    /** Цена за штуку (или за стак, см. {@link #perStack}) в валюте из настроек, без «/шт». */
     private String price(double unit) {
-        return SignHintPanel.price(perStack ? unit * maxStack : unit);
+        return ru.sink_q.ppltrades.PriceDisplay.amount(perStack ? unit * maxStack : unit);
     }
 
-    /** «алм/шт» или «алм/ст». */
-    private String unitLabel() {
-        return tr(perStack ? "per_stack" : "per_item").getString();
+    /** То же с единицей: «44 алм/шт», «1 АБ + 2 алм/ст». */
+    private String unitPrice(double unit) {
+        return ru.sink_q.ppltrades.PriceDisplay.perUnit(perStack ? unit * maxStack : unit, perStack);
     }
 
-    /** Сумма в алмазах: целые, если больше 10, иначе с десятыми. */
+    /** Сумма в валюте из настроек: «180 алм», «20 АБ», «2 АБ + 3 алм». */
     private static String money(double diamonds) {
-        if (Math.abs(diamonds) >= 10) {
-            return Long.toString(Math.round(diamonds));
-        }
-        String s = String.format(Locale.ROOT, "%.1f", diamonds);
-        return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+        return ru.sink_q.ppltrades.PriceDisplay.amount(diamonds);
     }
 
     private static String signedPercent(double delta) {

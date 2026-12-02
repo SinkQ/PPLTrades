@@ -530,7 +530,16 @@ public final class PriceAdvisor {
     }
 
     public static String priceText(int diamonds) {
-        if (diamonds >= 18 && diamonds % 9 == 0) {
+        return priceText(diamonds, ru.sink_q.ppltrades.PpltradesConfig.get().priceCurrency);
+    }
+
+    /**
+     * Сумма для таблички. Смешанную запись («2 аб 3 алм») табличка не понимает, поэтому блоками пишем,
+     * только когда сумма делится на 9: с валютой «блоки» или «блоки + остаток» — уже с 1 аб, с алмазами — с 2 аб.
+     */
+    public static String priceText(int diamonds, ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency currency) {
+        int minBlocks = currency == null || currency == ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency.DIAMONDS ? 2 : 1;
+        if (diamonds >= 9 * minBlocks && diamonds % 9 == 0) {
             return diamonds / 9 + " аб";
         }
         return diamonds + " алм";

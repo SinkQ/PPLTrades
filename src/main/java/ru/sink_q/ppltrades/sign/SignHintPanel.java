@@ -554,7 +554,7 @@ final class SignHintPanel extends AbstractWidget {
                         rows.add(new Row(LINE, p -> text(p, ellipsize(why, inner), C_MUTED)));
                     }
                     if (barrel != null && barrel.key().equals(key) && barrel.count() > 0) {
-                        long total = Math.round(barrel.count() * quote.unit());
+                        String total = ru.sink_q.ppltrades.PriceDisplay.amount(Math.round(barrel.count() * quote.unit()));
                         rows.add(new Row(LINE, p -> text(p, ellipsize(Component.translatable("ppltrades.sign.barrel_total",
                                 barrel.count(), total), inner), C_MUTED)));
                     }
@@ -735,7 +735,7 @@ final class SignHintPanel extends AbstractWidget {
                     price(anchors.cheapest())));
         }
         if (weekMedian != null) {
-            parts.add(Component.translatable("ppltrades.sign.stat.median", price(weekMedian)));
+            parts.add(Component.translatable("ppltrades.sign.stat.median", ru.sink_q.ppltrades.PriceDisplay.perUnit(weekMedian, false)));
         }
         if (trend != null && Math.abs(trend) >= 0.01) {
             String arrow = trend > 0 ? "▲" : "▼";
@@ -761,7 +761,7 @@ final class SignHintPanel extends AbstractWidget {
 
     private Component ownLine(double unit) {
         PriceAdvisor.Position pos = PriceAdvisor.position(anchors, unit, weekMedian);
-        return Component.translatable("ppltrades.sign.own", price(unit),
+        return Component.translatable("ppltrades.sign.own", ru.sink_q.ppltrades.PriceDisplay.perUnit(unit, false),
                 Component.translatable("ppltrades.sign.speed." + pos.speed().name().toLowerCase(Locale.ROOT)));
     }
 
@@ -781,16 +781,9 @@ final class SignHintPanel extends AbstractWidget {
         return PriceSlider.speedColor(speed);
     }
 
-    /** Цена за 1 шт.: «40», «2.5», «0.0078». */
+    /** Цена за 1 шт. в валюте из настроек: «40 алм», «4 АБ + 4 алм», «0.0078 алм». */
     static String price(double unit) {
-        if (unit >= 100) {
-            return Long.toString(Math.round(unit));
-        }
-        if (unit >= 1) {
-            String s = String.format(Locale.ROOT, "%.1f", unit);
-            return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
-        }
-        return new java.math.BigDecimal(unit).round(new java.math.MathContext(2)).stripTrailingZeros().toPlainString();
+        return ru.sink_q.ppltrades.PriceDisplay.amount(unit);
     }
 
     // =============================================================================================
