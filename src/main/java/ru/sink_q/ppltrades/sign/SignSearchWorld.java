@@ -89,6 +89,11 @@ public final class SignSearchWorld {
         return SESSION.start(mc.level, SignSearchSession.mask(mask), item);
     }
 
+    public static boolean startBook(Minecraft mc, String variant, ItemStack item) {
+        return mc.level != null
+                && SESSION.startBook(mc.level, new SignBookOffers(mc.level.registryAccess(), variant), item);
+    }
+
     public static boolean startText(Minecraft mc, String text) {
         return SESSION.start(mc.level, SignSearchSession.text(text));
     }

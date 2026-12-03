@@ -97,6 +97,13 @@ final class SignSearchSession {
         }, item);
     }
 
+    boolean startBook(Object world, SignBookOffers books, ItemStack item) {
+        return startSearch(world, (candidate, resolve) -> {
+            var front = books.inspect(candidate.front(), candidate.contents());
+            return front != null ? front : books.inspect(candidate.back(), candidate.contents());
+        }, item);
+    }
+
     private boolean startSearch(Object world, Search search, ItemStack item) {
         clear();
         if (world == null || search == null) {

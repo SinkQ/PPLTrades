@@ -13,18 +13,23 @@ import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.Enchantment;
 import ru.sink_q.ppltrades.compat.jei.PpltradesJeiPlugin;
 import ru.sink_q.ppltrades.compat.rei.PpltradesReiPlugin;
 import ru.sink_q.ppltrades.mixin.AbstractContainerScreenAccessor;
 import ru.sink_q.ppltrades.mixin.CreativeModeInventoryScreenAccessor;
+import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.sign.SignSearchWorld;
 
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /** Точки входа в поиск по табличкам из инвентаря, карточки предмета и чата. */
 public final class SignSearch {
@@ -108,6 +113,20 @@ public final class SignSearch {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || stack.isEmpty()) {
             return false;
+        }
+
+        if (stack.is(Items.ENCHANTED_BOOK)) {
+            var enchantments = stack.get(DataComponents.STORED_ENCHANTMENTS);
+            if (enchantments != null && !enchantments.isEmpty()) {
+                String variant = ItemVariants.variant(stack);
+                String title = enchantments.entrySet().stream()
+                        .map(entry -> Enchantment.getFullname(entry.getKey(), entry.getIntValue()).getString())
+                        .sorted().collect(Collectors.joining(", "));
+                return launchItemSearch(variant, query -> SignSearchWorld.startBook(mc, query, stack), () -> {
+                    notifySearch(mc, Component.literal(title), variant);
+                    afterStarted.run();
+                });
+            }
         }
 
         var id = BuiltInRegistries.ITEM.getKey(stack.getItem());

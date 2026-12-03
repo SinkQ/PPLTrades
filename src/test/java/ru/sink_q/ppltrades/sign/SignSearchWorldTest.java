@@ -67,6 +67,7 @@ public final class SignSearchWorldTest {
         blocks();
         matching();
         pricesWithoutService();
+        bookOffers();
         lifecycleAndRender();
         stockAndRanking();
         scannerBudget();
@@ -213,6 +214,67 @@ public final class SignSearchWorldTest {
 
     private static SignSearchOffer.Listing inspect(List<String> lines, BarrelContents contents) {
         return SignSearchOffer.inspect(lines, contents, name -> SignProduct.search(name, names, contents, registries));
+    }
+
+    private static void bookOffers() {
+        var wind = new SignBookOffers(registries, "wind_burst=3");
+        var stack = SignNames.variantIcon("enchanted_book@wind_burst=3", registries);
+        var fixture = new Fixture();
+        var wanted = new BlockPos(0, 60, 10);
+        var wrongLevel = wanted.east();
+        var unrelated = wrongLevel.east();
+        for (var pos : List.of(wanted, wrongLevel, unrelated)) {
+            fixture.supports.put(pos.north(), barrelState);
+        }
+        fixture.sign(wanted, Direction.SOUTH, BLANK, List.of("Wind Burst", "III", "1 шт - 21 аб", "Phaeton123"));
+        fixture.sign(wrongLevel, Direction.SOUTH, List.of("Wind Burst I", "1 шт - 21 аб", "", "Phaeton123"), BLANK);
+        fixture.sign(unrelated, Direction.SOUTH, List.of("Починка", "3 алм", "", "Baba4KiH"), BLANK);
+        fixture.session.startBook(fixture.world, wind, stack);
+        fixture.cycle();
+        equal(List.of(wanted), fixture.session.snapshot(fixture.world).stream().map(SignSearchSession.Marker::pos).toList(),
+                "selected enchantment and level on a wrapped back side");
+        equal("189", fixture.label(wanted).diamonds(), "book payment in diamond blocks");
+        equal("Phaeton123", fixture.marker(wanted).seller(), "book seller uses the existing sign format");
+        equal(null, wind.inspect(List.of("Wind Burst", "3 алм"), EMPTY), "payment is not an enchantment level");
+        equal(null, wind.inspect(List.of("Wind Charge", "3 шт - 21 аб"), EMPTY), "wind charges are not books");
+        var knownStock = BarrelContents.read(new SimpleContainer(stack));
+        expect(wind.inspect(List.of("Wind Burst", "21 аб"), knownStock).offer() != null,
+                "observed stock can confirm a missing level");
+        var mixedLevels = BarrelContents.read(new SimpleContainer(stack,
+                SignNames.variantIcon("enchanted_book@wind_burst=1", registries)));
+        equal(null, wind.inspect(List.of("Wind Burst", "21 аб"), mixedLevels), "ambiguous stock cannot confirm a level");
+        expect(wind.inspect(List.of("Порыв 3", "21 аб"), EMPTY).offer() != null, "short Russian spelling");
+        var styled = wind.inspect(List.of("Порыв 𝟥", "𝟣 шт - ٢𝟣 аб", "Phaeton123"), EMPTY).offer();
+        equal(189.0, styled.payment(), "Unicode decimal digits in both the level and the price");
+        equal(1, styled.packSize(), "supplementary Unicode digit in the pack quantity");
+        expect(wind.inspect(List.of("Порыв III", "нет цены"), EMPTY).offer() == null, "unknown price stays unknown");
+
+        var mending = new SignBookOffers(registries, "mending=1");
+        var shared = mending.inspect(List.of("Починка", "Прочность III", "1 шт - 2 алм", "KAPIBATOK"), EMPTY).offer();
+        equal("enchanted_book@mending=1,unbreaking=3", shared.product().key(), "two enchantments on one book");
+        equal(2.0, shared.payment(), "one price for the combined book");
+        var slot = mending.inspect(List.of("Починка", "Прочность 3", "1 слот 4 алмаза", "FreeRun4ik"), EMPTY).offer();
+        equal(1, slot.packSize(), "an unstackable book occupies a whole slot");
+        expect(mending.inspect(List.of("Починка", "Sharpness", "1 шт - 2 алм"), EMPTY).offer() == null,
+                "a known enchantment is searchable when the other enchantment lacks a level");
+        var separate = mending.inspect(List.of("Починка 3 алм", "Прочность III 7 алм", "", "DriMix42"), EMPTY).offer();
+        equal("enchanted_book@mending=1", separate.product().key(), "separately priced books are not one book");
+        equal(3.0, separate.payment(), "separate price belongs to the selected enchantment");
+        equal(null, new SignBookOffers(registries, "mending=1,unbreaking=3")
+                .inspect(List.of("Починка 3 алм", "Прочность III 7 алм"), EMPTY),
+                "multiple selected enchantments must be advertised together");
+        equal(null, mending.inspect(List.of("Кирка с Починкой", "3 алм"), EMPTY), "an enchanted tool is not a book");
+
+        var sharpness = new SignBookOffers(registries, "sharpness=5");
+        var compact = sharpness.inspect(List.of("Острот 5-10 алм", "Lunge 3 - 15 алм", "", "Baba4KiH"), EMPTY).offer();
+        equal(1, compact.packSize(), "abbreviated inline level is not a pack quantity");
+        equal(10.0, compact.payment(), "correct inline price after an abbreviated level");
+        var lunge = new SignBookOffers(registries, "lunge=2");
+        expect(lunge.inspect(List.of("Lunge", "2 лвл - 6 алм", "Baba4KiH"), EMPTY).offer() != null,
+                "explicit level on a following line");
+        var silk = new SignBookOffers(registries, "silk_touch=1");
+        expect(silk.inspect(List.of("Шёлковое", "Касание", "3 алмаза", "Baba4KiH"), EMPTY).offer() != null,
+                "wrapped Russian title of a single-level enchantment");
     }
 
     private static void lifecycleAndRender() {
