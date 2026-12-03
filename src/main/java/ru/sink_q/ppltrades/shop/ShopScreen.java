@@ -266,15 +266,9 @@ public final class ShopScreen extends Screen {
     }
 
     private void highlight(ShopData.Barrel b) {
-        List<String> sign = b.signs().isEmpty() ? List.of() : b.signs().getFirst();
-        int shown = BarrelHighlight.showShops(List.of(new BarrelHighlight.ShopTarget(
-                b.world(), b.dimension(), new BlockPos(b.x(), b.y(), b.z()), sign)));
-        if (shown > 0) {
+        if (BarrelHighlight.inCurrentWorld(b.world(), b.dimension())
+                && BarrelHighlight.showOwnBarrel(new BlockPos(b.x(), b.y(), b.z()))) {
             minecraft.gui.setScreen(null);
-            if (minecraft.player != null) {
-                minecraft.player.sendSystemMessage(Component.translatable("ppltrades.shop.highlighted",
-                        ShopText.coords(b.x(), b.y(), b.z())).withStyle(ChatFormatting.GRAY));
-            }
         } else {
             notice = Component.translatable("ppltrades.shop.highlight.failed");
         }

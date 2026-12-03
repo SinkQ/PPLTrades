@@ -52,6 +52,8 @@ public final class BarrelHighlight {
     private static final long DURATION_MS = 5 * 60_000;
     private static final long SHOP_DURATION_MS = 10 * 60_000;
     public static final int STANDARD_COLOR = 0x702DD4BF;
+    private static final int OWN_BARREL_COLOR = 0x709B63F0;
+    private static final int OWN_BARREL_EDGE = 0xFFDAB8FF;
     private static final int SHOP_COLOR = 0x80FFF8DF;
     private static final double SHOP_RANGE_SQUARED = 64.0 * 64.0;
     private static final int MAX_SHOP_DRAWS = 32;
@@ -102,6 +104,10 @@ public final class BarrelHighlight {
     /** Highlights one barrel in the current client level. */
     public static boolean show(BlockPos pos) {
         return show(pos, locationMessage(pos));
+    }
+
+    public static boolean showOwnBarrel(BlockPos pos) {
+        return show(pos, locationMessage(pos), OWN_BARREL_COLOR, OWN_BARREL_EDGE);
     }
 
     private static Component locationMessage(BlockPos pos) {
