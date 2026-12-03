@@ -5,6 +5,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.price.ItemVariants;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -77,13 +78,8 @@ final class SignSearchSession {
         return Normalizer.normalize(text, Normalizer.Form.NFC).toLowerCase(Locale.ROOT).replace('ё', 'е');
     }
 
-    static List<String> matchingSide(Predicate<String> query, Candidate candidate) {
-        for (List<String> side : List.of(candidate.front(), candidate.back())) {
-            if (side.stream().anyMatch(line -> !line.isBlank()) && query.test(String.join(" ", side))) {
-                return side;
-            }
-        }
-        return null;
+    static boolean matchesSide(Predicate<String> query, List<String> side) {
+        return side.stream().anyMatch(line -> !line.isBlank()) && query.test(String.join(" ", side));
     }
 
     boolean start(Object world, Predicate<String> query) {
@@ -91,17 +87,36 @@ final class SignSearchSession {
     }
 
     boolean start(Object world, Predicate<String> query, ItemStack item) {
-        return startSearch(world, query == null ? null : (candidate, resolve) -> {
-            List<String> side = matchingSide(query, candidate);
-            return side == null ? null : resolve.apply(side, candidate.contents());
-        }, item);
+        String target = item.isEmpty() ? null : ItemVariants.priceKey(item);
+        return startSearch(world, query == null ? null : (candidate, resolve) -> findOnSides(candidate, side -> {
+            if (!matchesSide(query, side)) {
+                return null;
+            }
+            var listing = resolve.apply(side, candidate.contents());
+            String product = listing.productKey();
+            return target == null || product == null || product.equals(target) || product.startsWith(target + "@")
+                    ? listing : null;
+        }), item);
     }
 
     boolean startBook(Object world, SignBookOffers books, ItemStack item) {
-        return startSearch(world, (candidate, resolve) -> {
-            var front = books.inspect(candidate.front(), candidate.contents());
-            return front != null ? front : books.inspect(candidate.back(), candidate.contents());
-        }, item);
+        return startSearch(world, (candidate, resolve) -> findOnSides(candidate,
+                side -> books.inspect(side, candidate.contents())), item);
+    }
+
+    private static SignSearchOffer.Listing findOnSides(Candidate candidate,
+                                                       Function<List<String>, SignSearchOffer.Listing> resolve) {
+        var front = resolve.apply(candidate.front());
+        if (hasAvailablePrice(front)) {
+            return front;
+        }
+        var back = resolve.apply(candidate.back());
+        return front == null || hasAvailablePrice(back) || front.observedEmpty() && back != null && !back.observedEmpty()
+                ? back : front;
+    }
+
+    private static boolean hasAvailablePrice(SignSearchOffer.Listing listing) {
+        return listing != null && !listing.observedEmpty() && listing.offer() != null;
     }
 
     private boolean startSearch(Object world, Search search, ItemStack item) {

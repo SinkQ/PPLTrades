@@ -69,6 +69,7 @@ public final class SignSearchWorldTest {
         pricesWithoutService();
         bookOffers();
         lifecycleAndRender();
+        itemSearchUsesMatchingOffer();
         stockAndRanking();
         scannerBudget();
         changingFastutilChunk();
@@ -113,15 +114,32 @@ public final class SignSearchWorldTest {
         expect(text.test("Дикая бере\u0308за") && text.test("литерал [x+]") && !text.test("xxx x+"),
                 "free text is literal, Unicode-normalized and matches any word");
         var mask = SignSearchSession.mask("(?iuU)(?<!\\p{L})редстоун\\s+блок(?!\\p{L})");
-        BlockPos barrel = new BlockPos(0, 4, 0);
-        var board = oak.getShape(EmptyBlockGetter.INSTANCE, barrel).bounds();
         var back = List.of("РЕДСТОУН", "БЛОК", "1 ст - 3 алм", "");
-        equal(back, SignSearchSession.matchingSide(mask, new SignSearchSession.Candidate(barrel, board, BLANK, back, EMPTY)),
-                "empty front, wrapped match on the back");
-        equal(null, SignSearchSession.matchingSide(mask, new SignSearchSession.Candidate(barrel,
-                board, List.of("редстоун"), List.of("блок"), EMPTY)), "do not concatenate the two sides");
-        equal(null, SignSearchSession.matchingSide(SignSearchSession.mask(".*"),
-                new SignSearchSession.Candidate(barrel, board, BLANK, BLANK, EMPTY)), "blank sides must not match");
+        expect(SignSearchSession.matchesSide(mask, back), "wrapped match on a single side");
+        expect(!SignSearchSession.matchesSide(mask, List.of("редстоун"))
+                && !SignSearchSession.matchesSide(mask, List.of("блок")), "partial titles must not match");
+        expect(!SignSearchSession.matchesSide(SignSearchSession.mask(".*"), BLANK), "blank sides must not match");
+    }
+
+    private static void itemSearchUsesMatchingOffer() {
+        var fixture = new Fixture();
+        var sign = new BlockPos(0, 60, 10);
+        var otherProduct = new BlockPos(1, 60, 10);
+        fixture.supports.put(sign.north(), barrelState);
+        fixture.supports.put(otherProduct.north(), barrelState);
+        var cobblestone = List.of("Cobblestone", "1 ст - 1 алм");
+        fixture.sign(sign, Direction.SOUTH, List.of("Stone"), List.of("Stone", "1 cтк - 7 алм"));
+        fixture.sign(otherProduct, Direction.SOUTH, cobblestone, BLANK);
+        fixture.session.start(fixture.world, SignSearchSession.mask("(?i)stone"), new ItemStack(Items.STONE));
+        fixture.tick(PriceUnit.AUTO);
+        equal(List.of(sign), fixture.session.snapshot(fixture.world).stream().map(SignSearchSession.Marker::pos).toList(),
+                "the selected item excludes other products that match the mask");
+        equal("7", fixture.label(sign).diamonds(), "a priced reverse offer beats an unpriced front");
+        fixture.tick(PriceUnit.SHULKER);
+        equal(1728, fixture.label(sign).quantity(), "upstream shulker unit works for world-search prices");
+        fixture.sign(sign, Direction.SOUTH, cobblestone, List.of("Stone", "1 ст - 7 алм"));
+        fixture.cycle();
+        equal("7", fixture.label(sign).diamonds(), "a different front-side product cannot hide the right back-side offer");
     }
 
     private static void pricesWithoutService() {

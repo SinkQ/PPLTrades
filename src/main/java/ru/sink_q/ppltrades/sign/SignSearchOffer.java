@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 record SignSearchOffer(SignProduct product, int packSize, double payment) {
     private static final Pattern PLAYER_NAME = Pattern.compile("[A-Za-z0-9_]{3,16}");
 
-    record Listing(SignSearchOffer offer, boolean observedEmpty, String seller) {}
+    record Listing(SignSearchOffer offer, boolean observedEmpty, String seller, String productKey) {}
 
     static Listing inspect(List<String> side, BarrelContents contents, Function<String, SignProduct> findProduct) {
         List<SignOfferParser.Offer> offers = SignOfferParser.searchOffers(side);
@@ -26,7 +26,8 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
     static Listing listing(List<String> side, SignLint.Parts parts, BarrelContents contents,
                            SignProduct product, List<SignOfferParser.Offer> offers) {
         String seller = parts.nickLine() < 0 ? null : primarySeller(side.get(parts.nickLine()));
-        return new Listing(price(offers, product), contents.seenWithout(product == null ? null : product.key()), seller);
+        String key = product == null ? null : product.key();
+        return new Listing(price(offers, product), contents.seenWithout(key), seller, key);
     }
 
     private static String primarySeller(String line) {
