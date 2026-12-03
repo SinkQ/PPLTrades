@@ -104,7 +104,7 @@ public final class ShopScreen extends Screen {
 
     public static void register() {
         key = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.my_barrels",
-                InputConstants.Type.KEYBOARD, InputConstants.KEY_B, Ppltrades.KEY_CATEGORY));
+                InputConstants.Type.KEYBOARD, InputConstants.UNKNOWN.getValue(), Ppltrades.KEY_CATEGORY));
     }
 
     /** Из игрового тика: клавиша или команда {@code /ppltrades barrels}. */

@@ -473,6 +473,10 @@ _BUNDLE_TITLE = re.compile(
     # a set is a lot, not an item, so its price is never attributed to one thing in the barrel.
     r"|(?=.*\bнезер(?:ит[а-я]*)?\b)(?=.*\b(?:сет[а-я]*|брон[а-я]*)\b)"
 )
+_COMPOSITE_PRODUCT_TITLE = re.compile(
+    r"(?=.*\bалм(?:аз[а-я]*)?\b)(?=.*\bсет(?:ы|ов)?\b)"
+    r"|\bнастольн(?:ая\s+игра|ые\s+игры|ой\s+игры)\b"
+)
 # «Настольная игра "Кости"»: a name in quotes is the seller's own product (a renamed item, a set, a game).
 # The vanilla item whose word it contains is only the material, so its price must not count for that item.
 _QUOTED_PRODUCT = re.compile(r"[\"«„“”][^\"«»„“”]{2,40}[\"»“”]")
@@ -575,6 +579,10 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
 
     titles = _sign_titles(signs)
     headings = [_label(title) for title in titles]
+    # A kit/game is not a vanilla item, even if a component has a catalog name.
+    # Check before catalog fallback or sold-out detection can attribute its price/stock.
+    if any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     curated, _ = _titled_products(titles)
     phrases = _named_by_phrase(signs)
     labels = _catalog_products(signs) if not curated and not phrases else []

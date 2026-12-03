@@ -292,6 +292,20 @@ def test_netherite_set_signs_are_never_priced() -> None:
         assert (variant, price) == ("unresolved", None)
 
 
+@pytest.mark.parametrize(("title", "subtitle", "item"), [
+    ("Фулл алм сет", "1шт - 10аб", "diamond_chestplate"),
+    ("Алмазный", "сет", "diamond_helmet"),
+    ("Настольная игра", '"Кости"', "bone"),
+    ("Настольная игра", "Кости", "bone"),
+])
+def test_composite_products_are_not_priced_as_components(title: str, subtitle: str, item: str) -> None:
+    candidate = c(item, 16)
+    signs = [[title, subtitle, "1шт - 10аб" if "10аб" not in subtitle else "=-=-=-=-", "Seller"]]
+    for candidates in ([], [candidate], [candidate, c("paper", 1)]):
+        _, variant, count, _, price, _ = resolve_offer(candidates, signs, candidate)
+        assert (variant, count, price) == ("unresolved", 0, None)
+
+
 def test_netherite_set_signs_are_not_scrap() -> None:
     for title in ("Фулловый / незеритовый сет", "Фулл незер сет / с проворством"):
         sign = [[*title.split(" / "), "1 сет - 32аб", "spumapumachey"]]
