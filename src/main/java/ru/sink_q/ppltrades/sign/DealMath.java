@@ -127,26 +127,13 @@ public final class DealMath {
             if (here != null && lot.x() == here.x() && lot.y() == here.y() && lot.z() == here.z()) {
                 continue;
             }
-            if (playerName != null && sameSeller(lot.seller(), playerName)) {
+            if (playerName != null && SignNicks.includes(lot.seller(), playerName)) {
                 continue;
             }
             out.add(lot);
         }
         out.sort(Comparator.comparingDouble(Lot::unit));
         return out;
-    }
-
-    /** Ник продавца совпадает: на табличке бывает «Ник1/Ник2». */
-    public static boolean sameSeller(String sign, String player) {
-        if (sign == null || player == null) {
-            return false;
-        }
-        for (String part : sign.split("[/,&\\s]+")) {
-            if (part.equalsIgnoreCase(player)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** Меньше этой переплаты (доля от самой низкой цены) краткая панель не показывается: «переплата 0%» не новость. */

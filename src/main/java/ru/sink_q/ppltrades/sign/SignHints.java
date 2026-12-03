@@ -11,10 +11,7 @@ import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 import net.minecraft.world.inventory.MenuType;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.block.BarrelBlock;
-import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
 import com.mojang.blaze3d.platform.InputConstants;
 import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.PpltradesConfig;
@@ -104,12 +101,7 @@ public final class SignHints {
         if (sign == null || mc.level == null) {
             return null;
         }
-        BlockState state = sign.getBlockState();
-        if (!(state.getBlock() instanceof WallSignBlock)) {
-            return null;
-        }
-        BlockPos behind = sign.getBlockPos().relative(state.getValue(WallSignBlock.FACING).getOpposite());
-        return mc.level.getBlockState(behind).getBlock() instanceof BarrelBlock ? behind : null;
+        return BarrelSigns.barrelBehind(mc.level, sign.getBlockPos(), sign.getBlockState());
     }
 
     /** Чтобы не дублировать: экран, у которого уже есть панель. */

@@ -4,9 +4,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import ru.sink_q.ppltrades.price.ListingJson;
+import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.util.Json;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -35,7 +36,6 @@ final class ItemPickerGallery {
     private static final int MAX_CURSOR = 256;
     private static final int MAX_TEXT = 64;
     private static final Pattern BASE64_PNG = Pattern.compile("iVBORw0KGgo[A-Za-z0-9+/]*={0,2}");
-    private static final Pattern NICK = Pattern.compile("[^A-Za-z0-9_]*([A-Za-z0-9_]{3,16})[^A-Za-z0-9_]*");
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
 
     /** Один лот: картинка карты (base64 PNG), подпись и цена за штуку в алмазах. */
@@ -65,13 +65,13 @@ final class ItemPickerGallery {
 
     static String request(String cursor) {
         String path = "/v1/listings?key=filled_map&limit=" + PAGE + "&includeMapPreviews=true";
-        return cursor == null ? path : path + "&cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);
+        return cursor == null ? path : path + "&cursor=" + PriceApi.query(cursor);
     }
 
     /** Разбирает страницу {@code /v1/listings}; null, если ответ не похож на список лотов. */
     static Page parse(JsonObject json) {
-        if (json == null || !(json.get("listings") instanceof JsonArray listings)
-                || listings.size() > MAX_PAGE_LISTINGS) {
+        JsonArray listings = Json.array(json, "listings");
+        if (listings == null || listings.size() > MAX_PAGE_LISTINGS) {
             return null;
         }
         List<Lot> lots = new ArrayList<>(listings.size());
@@ -92,69 +92,42 @@ final class ItemPickerGallery {
     }
 
     private static Lot lot(JsonObject listing) {
-        String image = listing.get("mapPreview") instanceof JsonPrimitive p && p.isString() ? p.getAsString() : null;
+        String image = Json.string(listing, "mapPreview");
         if (!validPreview(image)) {
             return null;
         }
-        Double price = number(listing, "price", 1e-6, 900_000);
-        Double x = number(listing, "x", -30_000_000, 30_000_000);
-        Double y = number(listing, "y", -2048, 2048);
-        Double z = number(listing, "z", -30_000_000, 30_000_000);
-        if (price == null || x == null || y == null || z == null) {
+        int x;
+        int y;
+        int z;
+        double price;
+        try {
+            price = ListingJson.price(listing, "price");
+            x = ListingJson.x(listing);
+            y = ListingJson.y(listing);
+            z = ListingJson.z(listing);
+        } catch (IllegalArgumentException e) {
             return null;
         }
-        Double count = number(listing, "count", 1, 100_000);
-        JsonArray sign = sign(listing);
-        return new Lot(image, title(sign), price, count == null ? 1 : count.intValue(), seller(sign),
-                text(listing, "world"), text(listing, "dimension"), x.intValue(), y.intValue(), z.intValue());
+        Double count = Json.number(listing, "count", 1, ListingJson.MAX_COUNT);
+        List<String> sign = ListingJson.sign(listing, 0); // первая табличка: её же сайт берёт для названия
+        return new Lot(image, title(sign), price, count == null ? 1 : count.intValue(), ListingJson.seller(sign),
+                ListingJson.world(listing), ListingJson.dimension(listing), x, y, z);
     }
 
     static boolean validPreview(String image) {
         return image != null && image.length() <= MAX_PREVIEW_CHARS && BASE64_PNG.matcher(image).matches();
     }
 
-    /** Первая табличка лота (её же сайт берёт для названия). */
-    private static JsonArray sign(JsonObject listing) {
-        return listing.get("signs") instanceof JsonArray signs && !signs.isEmpty()
-                && signs.get(0) instanceof JsonArray lines ? lines : null;
-    }
-
     /** Название — первая строка первой таблички. */
-    static String title(JsonArray sign) {
-        if (sign == null || sign.isEmpty() || !(sign.get(0) instanceof JsonPrimitive line) || !line.isString()) {
+    static String title(List<String> sign) {
+        if (sign.isEmpty()) {
             return null;
         }
-        String title = line.getAsString().strip();
+        String title = sign.getFirst().strip();
         if (title.length() > MAX_TEXT) {
             title = title.substring(0, MAX_TEXT);
         }
         return title.isEmpty() ? null : title;
-    }
-
-    /** Продавец — последняя строка таблички, похожая на ник. */
-    static String seller(JsonArray sign) {
-        if (sign == null) {
-            return null;
-        }
-        for (int i = Math.min(sign.size(), 4) - 1; i >= 0; i--) {
-            if (sign.get(i) instanceof JsonPrimitive line && line.isString()) {
-                String nick = nick(line.getAsString());
-                if (nick != null) {
-                    return nick;
-                }
-            }
-        }
-        return null;
-    }
-
-    static String nick(String line) {
-        if (line == null || line.length() > MAX_TEXT) {
-            return null;
-        }
-        var matcher = NICK.matcher(line.strip());
-        // «100 алм» — цена, а не ник: ник без единой буквы или «_» не принимаем.
-        return matcher.matches() && matcher.group(1).chars().anyMatch(c -> !Character.isDigit(c))
-                ? matcher.group(1) : null;
     }
 
     /**
@@ -248,21 +221,5 @@ final class ItemPickerGallery {
     private static long readInt(byte[] bytes, int offset) {
         return ((bytes[offset] & 0xFFL) << 24) | ((bytes[offset + 1] & 0xFFL) << 16)
                 | ((bytes[offset + 2] & 0xFFL) << 8) | (bytes[offset + 3] & 0xFFL);
-    }
-
-    private static Double number(JsonObject object, String name, double min, double max) {
-        if (!(object.get(name) instanceof JsonPrimitive p) || !p.isNumber()) {
-            return null;
-        }
-        double value = p.getAsDouble();
-        return Double.isFinite(value) && value >= min && value <= max ? value : null;
-    }
-
-    private static String text(JsonObject object, String name) {
-        if (!(object.get(name) instanceof JsonPrimitive p) || !p.isString()) {
-            return "";
-        }
-        String value = p.getAsString();
-        return value.length() > MAX_TEXT ? "" : value;
     }
 }

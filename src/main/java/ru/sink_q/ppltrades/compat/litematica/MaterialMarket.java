@@ -3,12 +3,11 @@ package ru.sink_q.ppltrades.compat.litematica;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
+import ru.sink_q.ppltrades.price.ListingJson;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.util.Json;
 import ru.sink_q.ppltrades.price.PriceStats;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -159,7 +158,7 @@ public final class MaterialMarket {
         lastRequestAtNanos = now;
         hasStartedRequest = true;
 
-        String path = "/v1/listings?key=" + URLEncoder.encode(key, StandardCharsets.UTF_8);
+        String path = PriceApi.listingsPath(key);
         try {
             PriceApi.fetchJson(path, response -> finishRequest(key, requestId, generation, response));
         } catch (RuntimeException exception) {
@@ -218,7 +217,7 @@ public final class MaterialMarket {
             }
             try {
                 JsonObject listing = listingElement.getAsJsonObject();
-                int count = integer(listing, "count", 1, (int) MAX_REPORTED_COUNT);
+                int count = (int) Json.requireInteger(listing, "count", 1, MAX_REPORTED_COUNT);
                 total += count;
                 PurchasePlan.Lot lot = readLot(listing, count);
                 if (lot == null) {
@@ -240,70 +239,33 @@ public final class MaterialMarket {
 
     private static PurchasePlan.Lot readLot(JsonObject listing, int count) {
         try {
-            int packSize = integer(listing, "packSize", 1, 100_000 * 54 * 99);
-            int packPrice = integer(listing, "packPrice", 1, 900_000);
+            int packSize = (int) Json.requireInteger(listing, "packSize", 1, 100_000 * 54 * 99);
+            int packPrice = (int) Json.requireInteger(listing, "packPrice", 1, (long) ListingJson.MAX_PRICE);
             double unit = (double) packPrice / packSize;
-            if (!(listing.get("price") instanceof JsonPrimitive price) || !price.isNumber()
-                    || !Double.isFinite(price.getAsDouble()) || Math.abs(price.getAsDouble() / unit - 1) > 1e-8) {
+            Double price = Json.number(listing, "price");
+            if (price == null || Math.abs(price / unit - 1) > 1e-8) {
                 return null;
             }
-            var world = string(listing, "world");
+            var world = ListingJson.world(listing);
             if (!world.matches("[0-9a-f]{1,16}")) {
                 world = "";
             }
-            var dimension = string(listing, "dimension");
+            var dimension = ListingJson.dimension(listing);
             if (!dimension.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
                 dimension = "";
             }
-            int x = integer(listing, "x", -30_000_000, 30_000_000);
-            int y = integer(listing, "y", -2048, 2048);
-            int z = integer(listing, "z", -30_000_000, 30_000_000);
+            int x = ListingJson.x(listing);
+            int y = ListingJson.y(listing);
+            int z = ListingJson.z(listing);
             return new PurchasePlan.Lot(world, dimension, x, y, z, count, packSize, packPrice, readSign(listing));
         } catch (IllegalArgumentException ex) {
             return null;
         }
     }
 
+    /** Табличка лота (4 строки) для подсветки нужной таблички на бочке; пустая — не знаем. */
     private static List<String> readSign(JsonObject listing) {
-        try {
-            int index = integer(listing, "signIndex", 0, 3);
-            JsonElement signs = listing.get("signs");
-            if (signs == null || !signs.isJsonArray() || signs.getAsJsonArray().size() <= index) {
-                return List.of();
-            }
-            JsonElement sign = signs.getAsJsonArray().get(index);
-            if (!sign.isJsonArray() || sign.getAsJsonArray().size() > 4) {
-                return List.of();
-            }
-            var lines = new ArrayList<String>(4);
-            for (JsonElement line : sign.getAsJsonArray()) {
-                if (!(line instanceof JsonPrimitive text) || !text.isString() || text.getAsString().length() > 90) {
-                    return List.of();
-                }
-                lines.add(text.getAsString());
-            }
-            while (lines.size() < 4) {
-                lines.add("");
-            }
-            return lines.stream().allMatch(String::isBlank) ? List.of() : List.copyOf(lines);
-        } catch (IllegalArgumentException ex) {
-            return List.of();
-        }
-    }
-
-    private static String string(JsonObject listing, String key) {
-        return listing.get(key) instanceof JsonPrimitive text && text.isString() && text.getAsString().length() <= 128
-                ? text.getAsString() : "";
-    }
-
-    private static int integer(JsonObject listing, String key, int min, int max) {
-        if (!(listing.get(key) instanceof JsonPrimitive num) || !num.isNumber()) {
-            throw new IllegalArgumentException(key);
-        }
-        double value = num.getAsDouble();
-        if (!Double.isFinite(value) || value < min || value > max || value != Math.rint(value)) {
-            throw new IllegalArgumentException(key);
-        }
-        return (int) value;
+        List<String> sign = ListingJson.sign(listing);
+        return sign.stream().allMatch(String::isBlank) ? List.of() : sign;
     }
 }

@@ -18,6 +18,11 @@ public final class TradeScreenTheme {
     public static final int FOCUS = 0xFF70E8D8;
     public static final int ERROR = 0xFFFF9E9E;
     public static final int WARNING_BORDER = 0xFF76515A;
+    /** Смысловые цвета: выгодно / плохо / внимание / справка. Одни на все окна и панели мода. */
+    public static final int GOOD = 0xFF4ADE80;
+    public static final int BAD = 0xFFF87171;
+    public static final int WARN = 0xFFFBBF24;
+    public static final int INFO = 0xFF80C8FF;
     public static final int SCROLL_THUMB = 0xFF777780;
     public static final int CONTROL_HEIGHT = 20;
     public static final int HEADER_HEIGHT = 36;
@@ -37,6 +42,21 @@ public final class TradeScreenTheme {
     }
 
     private TradeScreenTheme() {
+    }
+
+    /** Тот же цвет с другой прозрачностью (0–255). */
+    public static int withAlpha(int color, int alpha) {
+        return (alpha & 0xFF) << 24 | color & 0xFFFFFF;
+    }
+
+    /** Цвет для {@code Component.withColor}: без прозрачности. */
+    public static int rgb(int color) {
+        return color & 0xFFFFFF;
+    }
+
+    /** «[PPLTrades] » в начале сообщений мода в чате. */
+    public static net.minecraft.network.chat.MutableComponent chatPrefix() {
+        return net.minecraft.network.chat.Component.literal("[PPLTrades] ").withColor(rgb(ACCENT));
     }
 
     public static int highlightFill(boolean selected, boolean hovered) {

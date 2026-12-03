@@ -280,6 +280,6 @@ public final class ShopNotifier {
     }
 
     private static MutableComponent prefix() {
-        return Component.literal("[PPLTrades] ").withStyle(ChatFormatting.DARK_AQUA);
+        return ru.sink_q.ppltrades.TradeScreenTheme.chatPrefix();
     }
 }

@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.mixin.litematica;
 
+import ru.sink_q.ppltrades.TextFit;
 import fi.dy.masa.litematica.gui.widgets.WidgetListMaterialList;
 import fi.dy.masa.litematica.gui.widgets.WidgetMaterialListEntry;
 import fi.dy.masa.litematica.materials.MaterialListEntry;
@@ -70,7 +71,7 @@ abstract class MaterialListRowMixin {
             return name;
         }
         var font = net.minecraft.client.Minecraft.getInstance().font;
-        return LitematicaPrices.clip(font, name, getColumnPosX(1) - getColumnPosX(0) - 24);
+        return TextFit.plain(font, name, getColumnPosX(1) - getColumnPosX(0) - 24);
     }
 
     @Inject(method = "render", at = @At("TAIL"))
@@ -95,7 +96,7 @@ abstract class MaterialListRowMixin {
         if (row != null) {
             view.prioritize(row);
             Component text = row.label();
-            ctx.text(font, LitematicaPrices.clip(font, text.getString(), w - 4), x + 1, y + 7, row.color(), false);
+            ctx.text(font, TextFit.plain(font, text.getString(), w - 4), x + 1, y + 7, row.color(), false);
         }
     }
 

@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.sign;
 
+import ru.sink_q.ppltrades.TextFit;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -62,7 +63,7 @@ final class SignHintPanel extends AbstractWidget {
     private static final int C_ACCENT = TradeScreenTheme.ACCENT_TEXT;
     private static final int C_ERROR = TradeScreenTheme.ERROR;
     private static final int C_WARN = PanelKit.WARN_TEXT;
-    private static final int C_INFO = 0xFF80C8FF;
+    private static final int C_INFO = TradeScreenTheme.INFO;
 
     /** Подробный вид: FULL → NO_CHART → COMPACT; краткий: MINI → MINI_SHORT (без плашек замечаний). */
     private enum Mode { FULL, NO_CHART, COMPACT, MINI, MINI_SHORT }
@@ -648,7 +649,7 @@ final class SignHintPanel extends AbstractWidget {
         int hw = font.width(hint);
         textAt(r.right() - 5 - hw, r.y() + 4, hint, C_MUTED);
         int labelColor = shown ? (flashOk ? C_ACCENT : C_WARN) : C_TEXT;
-        textAt(r.x() + 5, r.y() + 4, PanelKit.clip(font, fillLabel(), inner - hw - 16), labelColor);
+        textAt(r.x() + 5, r.y() + 4, TextFit.styled(font, fillLabel(), inner - hw - 16), labelColor);
         if (hover) {
             tooltip(shown && !flashOk ? flash : Component.translatable("ppltrades.sign.fill.tip"));
         }
@@ -996,7 +997,7 @@ final class SignHintPanel extends AbstractWidget {
     }
 
     private Component ellipsize(Component c, int width) {
-        return PanelKit.clip(font, c, width);
+        return TextFit.styled(font, c, width);
     }
 
     private static int yOf(double v, double lo, double hi, int py, int ph) {

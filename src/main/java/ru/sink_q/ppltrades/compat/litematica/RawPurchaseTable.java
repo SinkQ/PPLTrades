@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.compat.litematica;
 
+import ru.sink_q.ppltrades.TextFit;
 import fi.dy.masa.malilib.gui.button.ButtonGeneric;
 import fi.dy.masa.malilib.gui.Message.MessageType;
 import fi.dy.masa.malilib.util.input.ScanCodes;
@@ -298,7 +299,7 @@ public final class RawPurchaseTable {
         if (width <= 0) {
             return;
         }
-        String clipped = LitematicaPrices.clip(font, value.getString(), width);
+        String clipped = TextFit.plain(font, value.getString(), width);
         g.text(font, clipped, rightAlign ? x + width - font.width(clipped) : x, y, color, false);
     }
 

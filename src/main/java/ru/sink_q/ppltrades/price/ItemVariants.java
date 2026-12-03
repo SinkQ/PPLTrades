@@ -58,6 +58,32 @@ public final class ItemVariants {
         return variant == null ? path : path + "@" + variant;
     }
 
+    /** Вариант переименованного на наковальне предмета: это отдельный товар продавца, а не ванильный предмет. */
+    public static final String NAMED = "named";
+
+    /**
+     * Вариант для отчёта о бочке: как {@link #variant}, но переименованный предмет («Настольная игра "Кости"»
+     * из костей) получает {@link #NAMED}, чтобы его цена не попала в цену обычного предмета.
+     * Карты и мешки с картами переименовывают всегда — для них имя не в счёт.
+     */
+    public static String reportVariant(ItemStack stack) {
+        String variant = variant(stack);
+        if (variant != null || !stack.has(DataComponents.CUSTOM_NAME) || stack.is(Items.FILLED_MAP)) {
+            return variant;
+        }
+        return NAMED;
+    }
+
+    /** Ключ для отчёта о бочке (с учётом {@link #reportVariant}) или null для предметов модов. */
+    public static String reportKey(ItemStack stack) {
+        String path = TradeCategories.marketItemPath(stack);
+        if (path == null) {
+            return null;
+        }
+        String variant = reportVariant(stack);
+        return variant == null ? path : path + "@" + variant;
+    }
+
     /** Шалкер любого цвета. */
     public static boolean isShulkerBox(ItemStack stack) {
         return !stack.isEmpty()

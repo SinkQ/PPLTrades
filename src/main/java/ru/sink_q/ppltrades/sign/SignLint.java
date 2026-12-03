@@ -24,9 +24,6 @@ public final class SignLint {
     public record Parts(String name, int nickLine, int nameLines) {
     }
 
-    /** Ник или несколько ников через «/», с украшениями по краям: «☀ Silphy08 ☀», «APCHItik/c48wx». */
-    private static final Pattern NICK = Pattern.compile(
-            "[^A-Za-z0-9_]*[A-Za-z0-9_]{3,16}(?:\\s*[/,&]\\s*[A-Za-z0-9_]{3,16})*[^A-Za-z0-9_\\p{L}]*");
     private static final Pattern HAS_LETTER = Pattern.compile("\\p{L}");
 
     /** Запрещено к продаже в ТЗ (правила PepeLand 9.11, вики «Продажа запрещена»). */
@@ -44,7 +41,7 @@ public final class SignLint {
         int nick = -1;
         for (int i = lines.size() - 1; i >= 0; i--) {
             String line = lines.get(i).strip();
-            if (playerName != null && !line.isEmpty() && stripDecor(line).equalsIgnoreCase(playerName)) {
+            if (SignNicks.includes(SignNicks.seller(line), playerName)) {
                 nick = i;
                 break;
             }
@@ -63,7 +60,7 @@ public final class SignLint {
                 if (line.isEmpty()) {
                     continue;
                 }
-                if ((offer != null || nonEmpty >= 2) && NICK.matcher(line).matches()) {
+                if ((offer != null || nonEmpty >= 2) && !SignNicks.parse(line).isEmpty()) {
                     nick = i;
                 }
                 break;
@@ -89,10 +86,6 @@ public final class SignLint {
             nameLines++;
         }
         return new Parts(name.toString().strip(), nick, nameLines);
-    }
-
-    static String stripDecor(String s) {
-        return s.replaceAll("^[^A-Za-z0-9_]+|[^A-Za-z0-9_]+$", "");
     }
 
     /** Всё, что знаем о табличке, для проверок. */

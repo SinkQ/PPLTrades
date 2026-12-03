@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades.shop;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import ru.sink_q.ppltrades.util.Json;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -72,7 +73,7 @@ public final class ShopData {
 
     public static Overview overview(JsonObject root) {
         List<Barrel> barrels = new ArrayList<>();
-        JsonArray list = array(root, "barrels");
+        JsonArray list = Json.array(root, "barrels");
         if (list != null) {
             for (JsonElement element : list) {
                 Barrel barrel = element.isJsonObject() ? barrel(element.getAsJsonObject()) : null;
@@ -82,26 +83,26 @@ public final class ShopData {
             }
         }
         List<Sale> history = new ArrayList<>();
-        JsonArray sales = array(root, "history");
+        JsonArray sales = Json.array(root, "history");
         if (sales != null) {
             for (JsonElement element : sales) {
                 if (element.isJsonObject()) {
                     JsonObject o = element.getAsJsonObject();
-                    history.add(new Sale((long) number(o, "ts", 0), (int) number(o, "barrel", -1),
-                            (int) number(o, "quantity", 0), number(o, "revenue", 0), bool(o, "estimated"),
-                            o.has("buyer") && !o.get("buyer").isJsonNull() ? (int) number(o, "buyer", 0) : null));
+                    history.add(new Sale((long) Json.numberOr(o, "ts", 0), (int) Json.numberOr(o, "barrel", -1),
+                            (int) Json.numberOr(o, "quantity", 0), Json.numberOr(o, "revenue", 0), Json.bool(o, "estimated"),
+                            Json.optInt(o, "buyer")));
                 }
             }
         }
-        Long firstSale = o(root, "firstSale") ? (long) number(root, "firstSale", 0) : null;
-        return new Overview((long) number(root, "generatedAt", System.currentTimeMillis() / 1000L),
-                List.copyOf(barrels), sales(object(root, "totals")), List.copyOf(history), firstSale,
-                (int) number(root, "unread", 0));
+        Long firstSale = Json.optLong(root, "firstSale");
+        return new Overview((long) Json.numberOr(root, "generatedAt", System.currentTimeMillis() / 1000L),
+                List.copyOf(barrels), sales(Json.object(root, "totals")), List.copyOf(history), firstSale,
+                (int) Json.numberOr(root, "unread", 0));
     }
 
     public static List<Event> events(JsonObject root) {
         List<Event> events = new ArrayList<>();
-        JsonArray list = array(root, "events");
+        JsonArray list = Json.array(root, "events");
         if (list != null) {
             for (JsonElement element : list) {
                 Event event = element.isJsonObject() ? event(element.getAsJsonObject()) : null;
@@ -114,13 +115,13 @@ public final class ShopData {
     }
 
     private static Barrel barrel(JsonObject o) {
-        String item = string(o, "item");
-        String dimension = string(o, "dimension");
+        String item = Json.string(o, "item");
+        String dimension = Json.string(o, "dimension");
         if (item == null || dimension == null || !o.has("x") || !o.has("y") || !o.has("z")) {
             return null;
         }
         List<List<String>> signs = new ArrayList<>();
-        JsonArray signArray = array(o, "signs");
+        JsonArray signArray = Json.array(o, "signs");
         if (signArray != null) {
             for (JsonElement sign : signArray) {
                 if (sign.isJsonArray()) {
@@ -133,15 +134,15 @@ public final class ShopData {
             }
         }
         List<Slot> slots = null;
-        JsonArray slotArray = array(o, "slots");
+        JsonArray slotArray = Json.array(o, "slots");
         if (slotArray != null) {
             slots = new ArrayList<>();
             for (JsonElement element : slotArray) {
                 if (element.isJsonObject()) {
                     JsonObject s = element.getAsJsonObject();
-                    String slotItem = string(s, "item");
-                    int index = (int) number(s, "slot", -1);
-                    int count = (int) number(s, "count", 0);
+                    String slotItem = Json.string(s, "item");
+                    int index = (int) Json.numberOr(s, "slot", -1);
+                    int count = (int) Json.numberOr(s, "count", 0);
                     if (slotItem != null && index >= 0 && index < 54 && count > 0) {
                         slots.add(new Slot(index, slotItem, count));
                     }
@@ -149,13 +150,13 @@ public final class ShopData {
             }
             slots = List.copyOf(slots);
         }
-        Integer payment = o.has("payment") && !o.get("payment").isJsonNull() ? (int) number(o, "payment", 0) : null;
-        Double price = o.has("price") && !o.get("price").isJsonNull() ? number(o, "price", 0) : null;
-        return new Barrel(nonNull(string(o, "world")), dimension, (int) number(o, "x", 0), (int) number(o, "y", 0),
-                (int) number(o, "z", 0), item, nonNull(string(o, "variant")), (int) number(o, "count", 0),
-                (int) number(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
-                bool(o, "soldOut"), (long) number(o, "lastSeen", 0), (long) number(o, "since", 0),
-                sales(object(o, "sales")), competition(object(o, "competition")));
+        Integer payment = Json.optInt(o, "payment");
+        Double price = Json.number(o, "price");
+        return new Barrel(Json.stringOrEmpty(o, "world"), dimension, (int) Json.numberOr(o, "x", 0), (int) Json.numberOr(o, "y", 0),
+                (int) Json.numberOr(o, "z", 0), item, Json.stringOrEmpty(o, "variant"), (int) Json.numberOr(o, "count", 0),
+                (int) Json.numberOr(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
+                Json.bool(o, "soldOut"), (long) Json.numberOr(o, "lastSeen", 0), (long) Json.numberOr(o, "since", 0),
+                sales(Json.object(o, "sales")), competition(Json.object(o, "competition")));
     }
 
     private static Competition competition(JsonObject o) {
@@ -163,67 +164,46 @@ public final class ShopData {
             return Competition.NONE;
         }
         Cheapest cheapest = null;
-        JsonObject c = object(o, "cheapest");
-        if (c != null && o(c, "price")) {
-            cheapest = new Cheapest(number(c, "price", 0), (int) number(c, "x", 0), (int) number(c, "y", 0),
-                    (int) number(c, "z", 0), o(c, "count") ? (int) number(c, "count", 0) : null,
-                    o(c, "lastSeen") ? (long) number(c, "lastSeen", 0) : null);
+        JsonObject c = Json.object(o, "cheapest");
+        if (Json.number(c, "price") != null) {
+            cheapest = new Cheapest(Json.numberOr(c, "price", 0), (int) Json.numberOr(c, "x", 0), (int) Json.numberOr(c, "y", 0),
+                    (int) Json.numberOr(c, "z", 0), Json.optInt(c, "count"),
+                    Json.optLong(c, "lastSeen"));
         }
-        return new Competition((int) number(o, "offers", 0), (int) number(o, "cheaper", 0),
-                o(o, "rank") ? (int) number(o, "rank", 0) : null, o(o, "median") ? number(o, "median", 0) : null,
-                cheapest, o(o, "undercutSince") ? (long) number(o, "undercutSince", 0) : null);
-    }
-
-    /** Поле есть и это число. */
-    private static boolean o(JsonObject o, String field) {
-        JsonElement e = o.get(field);
-        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber();
+        return new Competition((int) Json.numberOr(o, "offers", 0), (int) Json.numberOr(o, "cheaper", 0),
+                Json.optInt(o, "rank"), Json.number(o, "median"),
+                cheapest, Json.optLong(o, "undercutSince"));
     }
 
     private static Event event(JsonObject o) {
-        String kind = string(o, "kind");
-        String item = string(o, "item");
+        String kind = Json.string(o, "kind");
+        String item = Json.string(o, "item");
         if (kind == null || item == null || !o.has("id")) {
             return null;
         }
-        Long since = o.has("since") && !o.get("since").isJsonNull() ? (long) number(o, "since", 0) : null;
-        Double revenue = o.has("revenue") && !o.get("revenue").isJsonNull() ? number(o, "revenue", 0) : null;
-        JsonObject c = object(o, "competitor");
-        return new Event((long) number(o, "id", 0), (long) number(o, "ts", 0), since, kind,
-                nonNull(string(o, "world")), nonNull(string(o, "dimension")), (int) number(o, "x", 0),
-                (int) number(o, "y", 0), (int) number(o, "z", 0), item, nonNull(string(o, "variant")),
-                (int) number(o, "quantity", 0), revenue, bool(o, "estimated"),
-                o(o, "price") ? number(o, "price", 0) : null, o(o, "myPrice") ? number(o, "myPrice", 0) : null,
-                c != null && o(c, "x") ? (int) number(c, "x", 0) : null,
-                c != null && o(c, "y") ? (int) number(c, "y", 0) : null,
-                c != null && o(c, "z") ? (int) number(c, "z", 0) : null);
+        Long since = Json.optLong(o, "since");
+        Double revenue = Json.number(o, "revenue");
+        JsonObject c = Json.object(o, "competitor");
+        return new Event((long) Json.numberOr(o, "id", 0), (long) Json.numberOr(o, "ts", 0), since, kind,
+                Json.stringOrEmpty(o, "world"), Json.stringOrEmpty(o, "dimension"), (int) Json.numberOr(o, "x", 0),
+                (int) Json.numberOr(o, "y", 0), (int) Json.numberOr(o, "z", 0), item, Json.stringOrEmpty(o, "variant"),
+                (int) Json.numberOr(o, "quantity", 0), revenue, Json.bool(o, "estimated"),
+                Json.number(o, "price"), Json.number(o, "myPrice"),
+                Json.optInt(c, "x"),
+                Json.optInt(c, "y"),
+                Json.optInt(c, "z"));
     }
 
     private static Sales sales(JsonObject o) {
         if (o == null) {
             return Sales.ZERO;
         }
-        return new Sales(totals(object(o, "day")), totals(object(o, "week")), totals(object(o, "month")));
+        return new Sales(totals(Json.object(o, "day")), totals(Json.object(o, "week")), totals(Json.object(o, "month")));
     }
 
     private static Totals totals(JsonObject o) {
-        return o == null ? Totals.ZERO : new Totals((int) number(o, "quantity", 0), number(o, "revenue", 0),
-                (int) number(o, "sales", 0), (int) number(o, "buyers", 0), (int) number(o, "anonymousSales", 0));
-    }
-
-    private static JsonArray array(JsonObject o, String field) {
-        JsonElement e = o == null ? null : o.get(field);
-        return e != null && e.isJsonArray() ? e.getAsJsonArray() : null;
-    }
-
-    private static JsonObject object(JsonObject o, String field) {
-        JsonElement e = o == null ? null : o.get(field);
-        return e != null && e.isJsonObject() ? e.getAsJsonObject() : null;
-    }
-
-    private static String string(JsonObject o, String field) {
-        JsonElement e = o.get(field);
-        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
+        return o == null ? Totals.ZERO : new Totals((int) Json.numberOr(o, "quantity", 0), Json.numberOr(o, "revenue", 0),
+                (int) Json.numberOr(o, "sales", 0), (int) Json.numberOr(o, "buyers", 0), (int) Json.numberOr(o, "anonymousSales", 0));
     }
 
     /**
@@ -231,32 +211,7 @@ public final class ShopData {
      * или оно некорректно — тогда клиент считает состояние неизвестным.
      */
     public static Integer optionalCount(JsonObject o, String field) {
-        JsonElement e = o == null ? null : o.get(field);
-        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) {
-            return null;
-        }
-        double value = e.getAsDouble();
-        if (!Double.isFinite(value) || value < 0 || value != Math.rint(value)) {
-            return null;
-        }
-        return (int) Math.min(value, Integer.MAX_VALUE);
-    }
-
-    private static double number(JsonObject o, String field, double fallback) {
-        JsonElement e = o.get(field);
-        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) {
-            return fallback;
-        }
-        double value = e.getAsDouble();
-        return Double.isFinite(value) ? value : fallback;
-    }
-
-    private static boolean bool(JsonObject o, String field) {
-        JsonElement e = o.get(field);
-        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean() && e.getAsBoolean();
-    }
-
-    private static String nonNull(String value) {
-        return value == null ? "" : value;
+        Long value = Json.integer(o, field, 0, Long.MAX_VALUE);
+        return value == null ? null : (int) Math.min(value, Integer.MAX_VALUE);
     }
 }

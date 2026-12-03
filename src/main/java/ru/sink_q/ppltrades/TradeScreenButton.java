@@ -43,17 +43,10 @@ public final class TradeScreenButton extends Button {
             return;
         }
         boolean nav = style == ButtonStyle.NAV;
-        String label = elide(font, getMessage(), getWidth() - (nav ? 14 : 10));
+        String label = TextFit.plain(font, getMessage(), getWidth() - (nav ? 14 : 10));
         int labelX = nav ? x + 8 : x + (getWidth() - font.width(label)) / 2;
         g.text(font, label, labelX,
                 y + (getHeight() - font.lineHeight + 1) / 2, colors.text(), false);
     }
 
-    public static String elide(Font font, Component label, int width) {
-        if (font.width(label) <= width) {
-            return label.getString();
-        }
-        int ellipsis = font.width("…");
-        return width < ellipsis ? "" : font.plainSubstrByWidth(label.getString(), width - ellipsis) + "…";
-    }
 }

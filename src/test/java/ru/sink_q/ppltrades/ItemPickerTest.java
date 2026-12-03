@@ -119,10 +119,13 @@ public final class ItemPickerTest {
         check(ItemPickerGallery.png(png(129, 1, 0)) == null, "Wider than a map must be rejected");
         check(!ItemPickerGallery.pngHeaderOk(new byte[10]), "Short data is not a PNG");
 
-        check("Steve_01".equals(ItemPickerGallery.nick("  [Steve_01] ")), "Nick in brackets not found");
-        check(ItemPickerGallery.nick("2 алм") == null && ItemPickerGallery.nick("100 алм") == null && ItemPickerGallery.nick("ab") == null
-                && ItemPickerGallery.nick("Арт за 5") == null && ItemPickerGallery.nick("a".repeat(17)) == null,
+        check("Steve_01".equals(ru.sink_q.ppltrades.sign.SignNicks.seller("  [Steve_01] ")), "Nick in brackets not found");
+        check(ru.sink_q.ppltrades.sign.SignNicks.seller("2 алм") == null && ru.sink_q.ppltrades.sign.SignNicks.seller("100 алм") == null && ru.sink_q.ppltrades.sign.SignNicks.seller("ab") == null
+                && ru.sink_q.ppltrades.sign.SignNicks.seller("Арт за 5") == null && ru.sink_q.ppltrades.sign.SignNicks.seller("a".repeat(17)) == null,
                 "Price or short lines are not nicks");
+        check("snrGID & GIDCORP".equals(ru.sink_q.ppltrades.sign.SignNicks.seller("snrGID & GIDCORP"))
+                && "A_1 & B_2".equals(ru.sink_q.ppltrades.sign.SignNicks.seller("A_1/B_2")) && ru.sink_q.ppltrades.sign.SignNicks.seller("5 / 10") == null,
+                "Co-owned sign must give both nicks");
 
         var json = new com.google.gson.JsonObject();
         JsonArray listings = new JsonArray();

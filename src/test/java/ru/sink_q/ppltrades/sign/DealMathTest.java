@@ -69,7 +69,7 @@ public final class DealMathTest {
         Verdict v = DealMath.evaluate(new Here(15, 1, 3, 100, 64, 0), lots, "me", null);
         equal(1, v.competitors().size(), "only one live competitor");
         equal("Real", v.competitors().getFirst().seller(), "the real one");
-        check(DealMath.sameSeller("Me/Friend", "friend"), "co-owned sign");
+        check(SignNicks.includes("Me/Friend", "friend"), "co-owned sign");
     }
 
     private static void weekMedianFallback() {

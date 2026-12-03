@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.compat.litematica;
 
+import ru.sink_q.ppltrades.TextFit;
 import fi.dy.masa.litematica.gui.GuiMaterialList;
 import fi.dy.masa.litematica.materials.MaterialListBase;
 import fi.dy.masa.litematica.materials.MaterialListEntry;
@@ -151,14 +152,6 @@ public final class LitematicaPrices {
         return text("column").withStyle(ChatFormatting.BOLD);
     }
 
-    public static String clip(Font font, String value, int width) {
-        if (font.width(value) <= width) {
-            return value;
-        }
-        int space = width - font.width("…");
-        return space < 0 ? "" : font.plainSubstrByWidth(value, space) + "…";
-    }
-
     private static Component money(double diamonds) {
         return PriceDisplay.withUnit(diamonds, PpltradesConfig.get().litematicaCurrency);
     }
@@ -210,14 +203,14 @@ public final class LitematicaPrices {
             }
             marked = BarrelHighlight.hasShops();
             markButton = gui.addButton(new ButtonGeneric(12, 45, markWidth, 20,
-                    clip(font, text(marked ? "unmark" : "mark").getString(), markWidth - 8),
+                    TextFit.plain(font, text(marked ? "unmark" : "mark").getString(), markWidth - 8),
                     text("mark_hint").getString()), (button, mouseButton) -> {
                 if (mouseButton == ScanCodes.OFFSET_MOUSE_LEFT) {
                     toggleMarks(gui, mc);
                 }
             });
             gui.addButton(new ButtonGeneric(12 + markWidth + 4, 45, modeWidth, 20,
-                    clip(font, text(byPack ? "mode_packs" : "mode_estimate").getString(), modeWidth - 8),
+                    TextFit.plain(font, text(byPack ? "mode_packs" : "mode_estimate").getString(), modeWidth - 8),
                     text("mode_hint").getString()), (button, mouseButton) -> {
                 if (mouseButton == ScanCodes.OFFSET_MOUSE_LEFT && active()) {
                     var config = PpltradesConfig.get();
@@ -225,7 +218,7 @@ public final class LitematicaPrices {
                     byPack = config.litematicaPurchasePrices;
                     PpltradesConfig.save();
                     update(mc);
-                    button.setDisplayString(clip(font, text(byPack ? "mode_packs" : "mode_estimate").getString(), modeWidth - 8));
+                    button.setDisplayString(TextFit.plain(font, text(byPack ? "mode_packs" : "mode_estimate").getString(), modeWidth - 8));
                 }
             });
         }
@@ -283,7 +276,7 @@ public final class LitematicaPrices {
             boolean shown = BarrelHighlight.hasShops();
             if (marked != shown) {
                 marked = shown;
-                markButton.setDisplayString(clip(Minecraft.getInstance().font,
+                markButton.setDisplayString(TextFit.plain(Minecraft.getInstance().font,
                         text(marked ? "unmark" : "mark").getString(), markWidth - 8));
             }
         }
@@ -438,7 +431,7 @@ public final class LitematicaPrices {
                 return;
             }
             g.fill(12, y, right, y + 12, 0xB0202020);
-            g.text(font, clip(font, footer.getString(), right - 20), 16, y + 2,
+            g.text(font, TextFit.plain(font, footer.getString(), right - 20), 16, y + 2,
                     shortages == 0 ? NORMAL : SHORTAGE, false);
             if (mouseX >= 12 && mouseX < right && mouseY >= y && mouseY < y + 12) {
                 g.setComponentTooltipForNextFrame(font, List.of(footer,
