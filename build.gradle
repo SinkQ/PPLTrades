@@ -117,6 +117,24 @@ tasks.register('testSignSearchMasks', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.SignSearchMaskTest'
 }
 
+tasks.register('testSignSearchCommands', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.SignSearchCommandsTest'
+}
+
+tasks.register('testSignSearchWorld', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.sign.SignSearchWorldTest'
+}
+
+tasks.register('testBarrelHudHighlight', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.BarrelHudHighlightTest'
+}
+
 tasks.register('testConfigScreenValues', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -267,7 +285,8 @@ tasks.register('signSearchCoverage', JavaExec) {
 tasks.named('test') {
     // Проверки запускаются обычными Java main, без зависимости от JUnit.
     failOnNoDiscoveredTests = false
-    dependsOn 'testSignSearchMasks', 'testConfigScreenValues', 'testItemPicker', 'testItemInfo',
+    dependsOn 'testSignSearchMasks', 'testSignSearchCommands', 'testSignSearchWorld', 'testBarrelHudHighlight',
+            'testConfigScreenValues', 'testItemPicker', 'testItemInfo',
             'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
             'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',

@@ -20,7 +20,7 @@ import java.util.Map;
 /**
  * Категории торговой зоны PepeLand.
  * Для каждого предмета (id без namespace "minecraft:") хранится id категории (название берётся из lang-файлов)
- * и маска для поиска по табличкам модом Pochatok (/signsearchmask), сгенерированная так же, как на сайте.
+ * и маска для поиска по табличкам, сгенерированная так же, как на сайте.
  * Данные: https://www.pepeland.net/wiki/worlds/trading
  */
 public final class TradeCategories {

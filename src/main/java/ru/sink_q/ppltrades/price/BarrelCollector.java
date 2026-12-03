@@ -132,12 +132,19 @@ public final class BarrelCollector {
         if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK) {
             return null;
         }
-        BlockPos pos = blockHit.getBlockPos();
-        BlockState state = mc.level.getBlockState(pos);
+        return targetBarrel(mc.level, blockHit.getBlockPos());
+    }
+
+    /** Target barrel when aiming at either the barrel itself or a sign attached to it. */
+    public static BlockPos targetBarrel(Level level, BlockPos pos) {
+        if (level == null) {
+            return null;
+        }
+        BlockState state = level.getBlockState(pos);
         if (state.getBlock() instanceof BarrelBlock) {
             return pos;
         }
-        return BarrelSigns.barrelBehind(mc.level, pos, state);
+        return BarrelSigns.barrelBehind(level, pos, state);
     }
 
     /** Содержимое отчёта без времени наблюдения и превью карты: для сравнения открытия и закрытия. */

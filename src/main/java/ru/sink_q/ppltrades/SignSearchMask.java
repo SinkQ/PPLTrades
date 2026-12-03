@@ -15,7 +15,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-/** Собирает одну маску для Pochatok: каталог, торговые названия и личные алиасы. */
+/** Собирает одну поисковую маску из каталога, торговых названий и личных алиасов. */
 final class SignSearchMask {
     private static final String SEPARATOR = "[\\s\\p{Pd}]+";
     private static final Pattern SEPARATORS = Pattern.compile("(?U)" + SEPARATOR);
@@ -29,7 +29,7 @@ final class SignSearchMask {
     private static final String REDSTONE = "(?:р[еэ]дстоу?н|redstone)";
     private static final String BLOCK = "(?:бл(?:ок(?:а|и|ов)?)?|blocks?)";
     private static final String DECORATED_SEPARATOR = "[\\s\\p{Pd}\\p{So}\\p{Mn}]+";
-    // Pochatok склеивает строки таблички пробелами: «Редстоун», «8 бл – 1 алм».
+    // Строки одной стороны склеиваются пробелами: «Редстоун», «8 бл – 1 алм».
     private static final String PRICE_START = "[\\s\\p{So}\\p{Mn}\\p{Pd}\\p{Pe}`:>»]+\\d+";
     private static final String PIECES = PRICE_START + "\\s*шт" + END_WORD;
     private static final String BLOCK_QUANTITY = PRICE_START + "\\s*" + BLOCK + END_WORD;

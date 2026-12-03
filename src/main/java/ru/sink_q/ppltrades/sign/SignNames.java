@@ -6,11 +6,17 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.language.ClientLanguage;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.locale.Language;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.SignSearch;
@@ -40,6 +46,11 @@ final class SignNames {
     private static Language builtForLanguage;
     private static Language ru;
     private static Language en;
+    private static ItemNameIndex searchIndex;
+    private static HolderLookup.Provider searchRegistries;
+    private static Language searchLanguage;
+    private static Map<String, List<String>> searchAliases = Map.of();
+    private static final List<String> POTION_ITEMS = List.of("potion", "splash_potion", "lingering_potion", "tipped_arrow");
 
     private SignNames() {
     }
@@ -67,8 +78,45 @@ final class SignNames {
     /** Сбросить после смены языка или ресурс-паков. */
     static void invalidate() {
         index = null;
+        searchIndex = null;
+        searchRegistries = null;
         ru = null;
         en = null;
+    }
+
+    /** World search uses the client registries and local names even when price statistics are unavailable. */
+    static ItemNameIndex searchIndex(HolderLookup.Provider registries, Map<String, List<String>> aliases) {
+        Language language = Language.getInstance();
+        if (searchIndex == null || searchRegistries != registries || searchLanguage != language
+                || !searchAliases.equals(aliases)) {
+            Set<String> variants = new LinkedHashSet<>();
+            registries.lookupOrThrow(Registries.POTION).listElementIds().forEach(key -> {
+                for (String item : POTION_ITEMS) {
+                    variants.add(item + "@" + variantId(key.identifier()));
+                }
+            });
+            registries.lookup(Registries.ENCHANTMENT).ifPresent(registry -> registry.listElements().forEach(holder -> {
+                for (int level = 1; level <= holder.value().getMaxLevel(); level++) {
+                    variants.add("enchanted_book@" + variantId(holder.key().identifier()) + "=" + level);
+                }
+            }));
+            searchIndex = build(variants, aliases);
+            searchRegistries = registries;
+            searchLanguage = language;
+            searchAliases = aliases;
+        }
+        return searchIndex;
+    }
+
+    static void addVariant(ItemNameIndex index, String key) {
+        int at = key.indexOf('@');
+        if (at > 0) {
+            variantNames(key.substring(0, at), key.substring(at + 1)).forEach(name -> index.add(key, name));
+        }
+    }
+
+    private static String variantId(Identifier id) {
+        return id.getNamespace().equals("minecraft") ? id.getPath() : id.toString();
     }
 
     private static ItemNameIndex build(Set<String> priceKeys, Map<String, List<String>> aliases) {
@@ -84,14 +132,7 @@ final class SignNames {
                 out.add(path, name);
             }
         }
-        for (String key : priceKeys) {
-            int at = key.indexOf('@');
-            if (at > 0) {
-                for (String name : variantNames(key.substring(0, at), key.substring(at + 1))) {
-                    out.add(key, name);
-                }
-            }
-        }
+        priceKeys.forEach(key -> addVariant(out, key));
         SignSearch.tradeNames().forEach((id, names) -> names.forEach(n -> out.add(id, n)));
         hintAliases().forEach((id, names) -> names.forEach(n -> out.add(id, n)));
         aliases.forEach((id, names) -> {
@@ -107,7 +148,12 @@ final class SignNames {
         if (ru != null && en != null) {
             return;
         }
-        var rm = Minecraft.getInstance().getResourceManager();
+        var client = Minecraft.getInstance();
+        if (client == null) {
+            ru = en = Language.getInstance();
+            return;
+        }
+        var rm = client.getResourceManager();
         try {
             ru = ClientLanguage.loadFrom(rm, List.of("ru_ru"), false);
             en = ClientLanguage.loadFrom(rm, List.of("en_us"), false);
@@ -129,6 +175,41 @@ final class SignNames {
         return names;
     }
 
+    static Set<String> enchantmentNames(String enchantment) {
+        loadLanguages();
+        Set<String> names = new LinkedHashSet<>();
+        String key = enchantmentDescriptionKey(enchantment);
+        for (Language language : new Language[]{ru, en, Language.getInstance()}) {
+            if (language.has(key)) {
+                names.add(language.getOrDefault(key));
+            }
+        }
+        return names;
+    }
+
+    static Set<String> bookOfferNames(String enchantment, int level, boolean implicitLevel) {
+        Set<String> names = new LinkedHashSet<>();
+        String roman = level < ROMAN.length ? ROMAN[level] : Integer.toString(level);
+        for (String name : enchantmentNames(enchantment)) {
+            names.add(name + " " + level);
+            names.add(name + " " + roman);
+            if (implicitLevel) {
+                names.add(name);
+            }
+        }
+        for (String alias : hintAliases().getOrDefault("enchanted_book@" + enchantment + "=" + level, List.of())) {
+            String normalized = ItemNameIndex.normalize(alias);
+            if (implicitLevel || normalized.endsWith(" " + level) || normalized.endsWith(" " + roman)) {
+                names.add(alias);
+            }
+        }
+        return names;
+    }
+
+    private static String enchantmentDescriptionKey(String enchantment) {
+        return "enchantment." + (enchantment.contains(":") ? enchantment.replace(':', '.') : "minecraft." + enchantment);
+    }
+
     /** Названия варианта: «Починка», «Эффективность 5», «Эффективность V», «Зелье скорости». */
     private static List<String> variantNames(String item, String variant) {
         List<String> out = new ArrayList<>();
@@ -143,7 +224,7 @@ final class SignNames {
                 }
                 String ench = part.substring(0, eq);
                 String level = part.substring(eq + 1);
-                String langKey = "enchantment." + (ench.contains(":") ? ench.replace(':', '.') : "minecraft." + ench);
+                String langKey = enchantmentDescriptionKey(ench);
                 String ruName = ru != null && ru.has(langKey) ? ru.getOrDefault(langKey) : null;
                 String enName = en != null && en.has(langKey) ? en.getOrDefault(langKey) : null;
                 if (ruName == null && enName == null) {
@@ -217,6 +298,31 @@ final class SignNames {
         return item == null ? ItemStack.EMPTY : new ItemStack(item);
     }
 
+    static ItemStack variantIcon(String key, HolderLookup.Provider registries) {
+        ItemStack stack = icon(key);
+        int at = key.indexOf('@');
+        if (stack.isEmpty() || at < 0) {
+            return stack;
+        }
+        String variant = key.substring(at + 1);
+        if (stack.is(Items.ENCHANTED_BOOK)) {
+            var enchantments = new ItemEnchantments.Mutable(ItemEnchantments.EMPTY);
+            var registry = registries.lookupOrThrow(Registries.ENCHANTMENT);
+            for (String enchantment : variant.split(",")) {
+                int equals = enchantment.indexOf('=');
+                Identifier id = Identifier.parse(enchantment.substring(0, equals));
+                int level = Integer.parseInt(enchantment.substring(equals + 1));
+                registry.get(ResourceKey.create(Registries.ENCHANTMENT, id))
+                        .ifPresent(holder -> enchantments.set(holder, level));
+            }
+            stack.set(DataComponents.STORED_ENCHANTMENTS, enchantments.toImmutable());
+        } else if (POTION_ITEMS.contains(key.substring(0, at))) {
+            registries.lookupOrThrow(Registries.POTION).get(ResourceKey.create(Registries.POTION, Identifier.parse(variant)))
+                    .ifPresent(holder -> stack.set(DataComponents.POTION_CONTENTS, new PotionContents(holder)));
+        }
+        return stack;
+    }
+
     static int maxStack(String key) {
         Item item = item(key);
         return item == null ? 64 : Math.max(1, item.getDefaultMaxStackSize());
@@ -239,7 +345,7 @@ final class SignNames {
                     continue;
                 }
                 String ench = part.substring(0, eq);
-                String langKey = "enchantment." + (ench.contains(":") ? ench.replace(':', '.') : "minecraft." + ench);
+                String langKey = enchantmentDescriptionKey(ench);
                 String level = part.substring(eq + 1);
                 String name = I18n.get(langKey);
                 String levelKey = "enchantment.level." + level;
@@ -354,7 +460,7 @@ final class SignNames {
                     return null;
                 }
                 String ench = part.substring(0, eq);
-                String langKey = "enchantment." + (ench.contains(":") ? ench.replace(':', '.') : "minecraft." + ench);
+                String langKey = enchantmentDescriptionKey(ench);
                 if (!ru.has(langKey)) {
                     return null;
                 }

@@ -41,6 +41,11 @@ public final class TradeScreenTheme {
     public record ButtonColors(int fill, int border, int text) {
     }
 
+    @FunctionalInterface
+    public interface RectangleFill {
+        void fill(int left, int top, int right, int bottom, int color);
+    }
+
     private TradeScreenTheme() {
     }
 
@@ -115,7 +120,7 @@ public final class TradeScreenTheme {
         } else {
             surface(g, x, y, w, h, colors.fill(), keyboardFocus ? FOCUS : colors.border());
             if (keyboardFocus) {
-                roundedOutline(g, x - 2, y - 2, w + 4, h + 4, FOCUS);
+                roundedOutline(g::fill, x - 2, y - 2, w + 4, h + 4, FOCUS);
             }
         }
     }
@@ -177,8 +182,8 @@ public final class TradeScreenTheme {
     }
 
     public static void toggle(GuiGraphicsExtractor g, int x, int y, boolean selected, boolean active) {
-        roundedFill(g, x, y, 16, 8, active && selected ? ACCENT : 0xFF62626C);
-        roundedFill(g, x + (selected ? 10 : 2), y + 2, 4, 4, active && selected ? ACCENT_INK : TEXT);
+        roundedFill(g::fill, x, y, 16, 8, active && selected ? ACCENT : 0xFF62626C);
+        roundedFill(g::fill, x + (selected ? 10 : 2), y + 2, 4, 4, active && selected ? ACCENT_INK : TEXT);
     }
 
     public static void field(GuiGraphicsExtractor g, int x, int y, int w, int h, boolean focused, boolean hovered) {
@@ -192,13 +197,24 @@ public final class TradeScreenTheme {
     }
 
     public static void surface(GuiGraphicsExtractor g, int x, int y, int w, int h, int fill, int border) {
+        if (w < 5 || h < 5) {
+            roundedFill(g::fill, x, y, w, h, fill);
+            if ((border >>> 24) != 0) {
+                g.outline(x, y, w, h, border);
+            }
+            return;
+        }
+        surface(g::fill, x, y, w, h, fill, border);
+    }
+
+    public static void surface(RectangleFill g, int x, int y, int w, int h, int fill, int border) {
         roundedFill(g, x, y, w, h, fill);
         if ((border >>> 24) != 0) {
             roundedOutline(g, x, y, w, h, border);
         }
     }
 
-    private static void roundedFill(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
+    private static void roundedFill(RectangleFill g, int x, int y, int w, int h, int color) {
         if ((color >>> 24) == 0) {
             return;
         }
@@ -214,11 +230,7 @@ public final class TradeScreenTheme {
         g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
     }
 
-    private static void roundedOutline(GuiGraphicsExtractor g, int x, int y, int w, int h, int color) {
-        if (w < 5 || h < 5) {
-            g.outline(x, y, w, h, color);
-            return;
-        }
+    private static void roundedOutline(RectangleFill g, int x, int y, int w, int h, int color) {
         g.fill(x + 2, y, x + w - 2, y + 1, color);
         g.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
         g.fill(x, y + 2, x + 1, y + h - 2, color);

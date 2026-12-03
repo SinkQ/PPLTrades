@@ -49,8 +49,8 @@ public final class SignScanner {
     private static final int MAX_RADIUS_CHUNKS = 16;
     private static final long RESCAN_MS = 30_000L;
     private static final long RESEND_MS = 6 * 60 * 60 * 1000L;
-    private static final long SEND_SPACING_MS = 5_000L;
-    private static final long MIN_BACKOFF_MS = 30_000L;
+    private static final long SEND_SPACING_MS = 60_000L;
+    private static final long MIN_BACKOFF_MS = SEND_SPACING_MS;
     private static final long MAX_BACKOFF_MS = 30 * 60 * 1000L;
     private static final int MAX_BATCH = 50;
     /** Сервер принимает тело до 64 КБ. */
@@ -136,7 +136,6 @@ public final class SignScanner {
         reset();
         unsupported = false;
         backoff = MIN_BACKOFF_MS;
-        nextSendAt = 0;
     }
 
     /** Чанки в радиусе прорисовки, от ближних к дальним. */

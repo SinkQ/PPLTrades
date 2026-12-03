@@ -27,11 +27,14 @@
   "cooked_beef": ["стейк", "стейки", "жареная говядина"],
   "terracotta": ["терракота", "терра"],
   "shulker_box": ["шалкер", "шалкеры", "шалкер бокс"],
-  "enchanted_book@mending=1": ["починка", "книга починка", "мендинг"],
-  "enchanted_book@unbreaking=3": ["прочность 3", "прочность iii", "анбрейкинг"],
-  "enchanted_book@efficiency=5": ["эффективность 5", "эффективность v", "эфф 5"],
+  "enchanted_book@mending=1": ["починка", "книга починка", "мендинг", "починкае"],
+  "enchanted_book@unbreaking=3": ["прочность 3", "прочность iii", "анбрейкинг", "проч 3", "проч iii"],
+  "enchanted_book@efficiency=5": ["эффективность 5", "эффективность v", "эфф 5", "эфф v", "еффективность 5", "еффективность v"],
   "enchanted_book@fortune=3": ["удача 3", "удача iii", "фортуна"],
   "enchanted_book@silk_touch=1": ["шелковое касание", "шёлковое касание", "шелк", "шёлк"],
-  "enchanted_book@swift_sneak=3": ["быстрые шаги 3", "проворство 3"],
-  "enchanted_book@wind_burst=1": ["порыв ветра"]
+  "enchanted_book@swift_sneak=3": ["быстрые шаги 3", "быстрые шаги iii", "проворство 3"],
+  "enchanted_book@sharpness=5": ["острот 5", "острот v"],
+  "enchanted_book@wind_burst=1": ["порыв ветра", "порыв 1", "порыв i"],
+  "enchanted_book@wind_burst=2": ["порыв 2", "порыв ii"],
+  "enchanted_book@wind_burst=3": ["порыв 3", "порыв iii"]
 }

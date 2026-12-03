@@ -23,6 +23,7 @@ public final class PrivateJsonFilesTest {
             privateBoundedFiles(directory);
             configFiles(directory);
             configChanges(directory);
+            panelStyles(directory);
             proxySettings();
             linkedFiles(directory);
         } finally {
@@ -33,6 +34,19 @@ public final class PrivateJsonFilesTest {
             }
         }
         System.out.println("PrivateJsonFilesTest: OK");
+    }
+
+    private static void panelStyles(Path directory) throws Exception {
+        Path path = directory.resolve("panel-styles.json");
+        Files.writeString(path, "{\"panelStyle\":\"DETAILED\"}");
+        var old = PpltradesConfig.readForLoad(path).config();
+        check(old.panelStyle == PpltradesConfig.PanelStyle.DETAILED && old.dealPanelStyle == old.panelStyle,
+                "The old shared panel style should apply to both panels");
+        PpltradesConfig.writeChanges(path, old, c -> c.panelStyle = PpltradesConfig.PanelStyle.MINIMAL);
+        var reopened = PpltradesConfig.readForLoad(path).config();
+        check(reopened.panelStyle == PpltradesConfig.PanelStyle.MINIMAL
+                        && reopened.dealPanelStyle == PpltradesConfig.PanelStyle.DETAILED,
+                "Changing the sign hint style also changed the deal panel style");
     }
 
     private static void configChanges(Path directory) throws Exception {

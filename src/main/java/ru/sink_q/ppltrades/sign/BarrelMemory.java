@@ -1,110 +1,137 @@
 package ru.sink_q.ppltrades.sign;
 
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.util.Util;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.Container;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
-import net.minecraft.world.level.Level;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import ru.sink_q.ppltrades.price.BarrelCollector;
-import ru.sink_q.ppltrades.price.ItemVariants;
 
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.lang.ref.WeakReference;
 import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
-/**
- * Что лежало в бочке, когда игрок её закрыл. Табличку обычно вешают после того, как заполнили бочку,
- * поэтому подсказка заранее знает товар, его количество и размер «слота».
- */
-final class BarrelMemory {
+/** Local history only. An observation can identify a product or lot size, but does not indicate current stock. */
+public final class BarrelMemory {
     private static final int MAX_ENTRIES = 256;
+    private static final long OPEN_TIMEOUT_MS = 5_000;
+    private static final LinkedHashMap<BlockPos, Observation> SEEN = new LinkedHashMap<>(16, 0.75f, true);
+    private static ClientLevel level;
+    private static OpenBarrel open;
+    private static Interaction interaction;
 
-    /** @param key ключ цены преобладающего товара, @param slotSize одинаковое число предметов в ячейках или null */
-    record Seen(String key, int count, Integer slotSize) {
+    record Seen(String key, int count, Integer slotSize) {}
+    private record Observation(WeakReference<BarrelBlockEntity> barrel, BarrelContents contents) {}
+    private record Interaction(BarrelBlockEntity barrel, long time) {}
+
+    private static final class OpenBarrel {
+        final ChestMenu menu;
+        final BarrelBlockEntity barrel;
+        boolean synchronizedContents;
+        int lastState;
+
+        OpenBarrel(ChestMenu menu, BarrelBlockEntity barrel) {
+            this.menu = menu;
+            this.barrel = barrel;
+        }
     }
 
-    private static final Map<BlockPos, Seen> SEEN = new LinkedHashMap<>(16, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<BlockPos, Seen> eldest) {
-            return size() > MAX_ENTRIES;
-        }
-    };
-    private static Level level;
+    private BarrelMemory() {}
 
-    private BarrelMemory() {
-    }
-
-    static void onScreenOpened(Minecraft mc, Screen screen) {
-        if (!(screen instanceof ContainerScreen container) || mc.level == null) {
-            return;
-        }
-        BlockPos barrel = BarrelCollector.findTargetBarrel(mc);
-        if (barrel == null) {
-            return;
-        }
-        Level opened = mc.level;
-        ScreenEvents.remove(screen).register(closed -> {
-            if (mc.level != opened) {
+    public static void register() {
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            if (world instanceof ClientLevel current) {
+                BlockPos pos = BarrelCollector.targetBarrel(current, hit.getBlockPos());
+                interaction = pos != null && current.getBlockEntity(pos) instanceof BarrelBlockEntity barrel
+                        ? new Interaction(barrel, Util.getMillis()) : null;
+            }
+            return InteractionResult.PASS;
+        });
+        ScreenEvents.AFTER_INIT.register((mc, screen, width, height) -> {
+            if (!(screen instanceof ContainerScreen container) || mc.level == null) {
                 return;
             }
-            if (level != opened) {
-                SEEN.clear();
-                level = opened;
+            if (open != null && open.menu == container.getMenu()) {
+                return;
             }
-            Seen seen = read(container.getMenu().getContainer());
-            if (seen == null) {
-                SEEN.remove(barrel);
-            } else {
-                SEEN.put(barrel.immutable(), seen);
+            var clicked = interaction;
+            interaction = null;
+            if (container.getMenu().getType() == MenuType.GENERIC_9x3 && clicked != null
+                    && Util.getMillis() - clicked.time() <= OPEN_TIMEOUT_MS && !clicked.barrel().isRemoved()) {
+                OpenBarrel watching = new OpenBarrel(container.getMenu(), clicked.barrel());
+                open = watching;
+                ScreenEvents.remove(screen).register(closed -> {
+                    if (open == watching) {
+                        save(mc);
+                        open = null;
+                    }
+                });
             }
         });
-    }
-
-    static Seen get(Level current, BlockPos barrel) {
-        return current == level && barrel != null ? SEEN.get(barrel) : null;
-    }
-
-    private static Seen read(Container container) {
-        Map<String, Integer> counts = new HashMap<>();
-        Map<String, List<Integer>> slots = new HashMap<>();
-        for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack slotStack = container.getItem(i);
-            if (slotStack.isEmpty()) {
-                continue;
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            if (open != null && open.synchronizedContents && mc.player != null
+                    && mc.player.containerMenu == open.menu && open.lastState != open.menu.getStateId()) {
+                save(mc);
             }
-            // Как в BarrelCollector: товар в шалкерах — это их содержимое
-            for (ItemStack stack : ItemVariants.sellableStacks(slotStack)) {
-                if (stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
-                    continue;
-                }
-                String key = ItemVariants.priceKey(stack);
-                if (key == null) {
-                    continue;
-                }
-                counts.merge(key, stack.getCount(), Integer::sum);
-                slots.computeIfAbsent(key, k -> new ArrayList<>()).add(stack.getCount());
-            }
-        }
-        return counts.entrySet().stream().max(Map.Entry.comparingByValue())
-                .map(e -> new Seen(e.getKey(), e.getValue(), uniformSlot(slots.get(e.getKey()))))
-                .orElse(null);
+        });
+        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((mc, next) -> reset(next));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, mc) -> reset(null));
     }
 
-    /** Как в BarrelCollector: самое частое количество в ячейке, если им заполнено 2/3 ячеек и оно наибольшее. */
-    static Integer uniformSlot(List<Integer> counts) {
-        if (counts == null || counts.size() < 2) {
-            return null;
+    /** Called after vanilla has applied a full container-content packet, including state ID zero. */
+    public static void onContentsReceived(Minecraft mc, int menuId) {
+        if (open != null && open.menu.containerId == menuId && mc.player != null
+                && mc.player.containerMenu == open.menu) {
+            open.synchronizedContents = true;
+            save(mc);
         }
-        Map<Integer, Integer> freq = new HashMap<>();
-        counts.forEach(c -> freq.merge(c, 1, Integer::sum));
-        var mode = freq.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow();
-        int max = counts.stream().max(Integer::compare).orElseThrow();
-        return mode.getKey() == max && mode.getValue() * 3 >= counts.size() * 2 ? mode.getKey() : null;
+    }
+
+    private static void save(Minecraft mc) {
+        if (!open.synchronizedContents || mc.level == null || mc.level != level || open.barrel.isRemoved()) {
+            return;
+        }
+        open.lastState = open.menu.getStateId();
+        SEEN.put(open.barrel.getBlockPos().immutable(),
+                new Observation(new WeakReference<>(open.barrel), BarrelContents.read(open.menu.getContainer())));
+        if (SEEN.size() > MAX_ENTRIES) {
+            SEEN.pollFirstEntry();
+        }
+        SignSearchWorld.barrelObserved(mc.level, open.barrel.getBlockPos());
+    }
+
+    private static void reset(ClientLevel next) {
+        open = null;
+        interaction = null;
+        SEEN.clear();
+        level = next;
+    }
+
+    static BarrelContents contents(ClientLevel current, BlockPos pos) {
+        if (current != level || pos == null) {
+            return BarrelContents.UNOBSERVED;
+        }
+        Observation observation = SEEN.get(pos);
+        if (observation == null) {
+            return BarrelContents.UNOBSERVED;
+        }
+        if (observation.barrel().get() != current.getBlockEntity(pos)) {
+            SEEN.remove(pos);
+            return BarrelContents.UNOBSERVED;
+        }
+        return observation.contents();
+    }
+
+    static Seen get(ClientLevel current, BlockPos pos) {
+        var product = contents(current, pos).dominant();
+        return product == null ? null : new Seen(product.getKey(), product.getValue().count(), product.getValue().slotSize());
     }
 }
