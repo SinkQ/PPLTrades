@@ -123,6 +123,9 @@ public final class ItemPickerTest {
         check(ItemPickerGallery.nick("2 алм") == null && ItemPickerGallery.nick("100 алм") == null && ItemPickerGallery.nick("ab") == null
                 && ItemPickerGallery.nick("Арт за 5") == null && ItemPickerGallery.nick("a".repeat(17)) == null,
                 "Price or short lines are not nicks");
+        check("snrGID & GIDCORP".equals(ItemPickerGallery.nick("snrGID & GIDCORP"))
+                && "A_1 & B_2".equals(ItemPickerGallery.nick("A_1/B_2")) && ItemPickerGallery.nick("5 / 10") == null,
+                "Co-owned sign must give both nicks");
 
         var json = new com.google.gson.JsonObject();
         JsonArray listings = new JsonArray();

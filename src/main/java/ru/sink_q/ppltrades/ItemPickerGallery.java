@@ -35,7 +35,6 @@ final class ItemPickerGallery {
     private static final int MAX_CURSOR = 256;
     private static final int MAX_TEXT = 64;
     private static final Pattern BASE64_PNG = Pattern.compile("iVBORw0KGgo[A-Za-z0-9+/]*={0,2}");
-    private static final Pattern NICK = Pattern.compile("[^A-Za-z0-9_]*([A-Za-z0-9_]{3,16})[^A-Za-z0-9_]*");
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
 
     /** Один лот: картинка карты (base64 PNG), подпись и цена за штуку в алмазах. */
@@ -151,10 +150,8 @@ final class ItemPickerGallery {
         if (line == null || line.length() > MAX_TEXT) {
             return null;
         }
-        var matcher = NICK.matcher(line.strip());
-        // «100 алм» — цена, а не ник: ник без единой буквы или «_» не принимаем.
-        return matcher.matches() && matcher.group(1).chars().anyMatch(c -> !Character.isDigit(c))
-                ? matcher.group(1) : null;
+        // «100 алм» — цена, а не ник; «snrGID & GIDCORP» — два владельца одной бочки.
+        return ru.sink_q.ppltrades.sign.SignNicks.seller(line);
     }
 
     /**

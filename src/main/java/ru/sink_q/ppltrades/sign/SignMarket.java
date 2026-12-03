@@ -13,7 +13,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 /**
  * Лоты конкурентов ({@code /v1/listings}) и недельный график ({@code /v1/history}) для подсказки на табличке.
@@ -25,7 +24,6 @@ final class SignMarket {
     private static final int MAX_ENTRIES = 64;
     private static final int MAX_LISTINGS = 2000;
     private static final int MAX_POINTS = 200;
-    private static final Pattern NICK = Pattern.compile("[^A-Za-z0-9_]*([A-Za-z0-9_]{3,16})[^A-Za-z0-9_]*");
 
     record Listing(double unitPrice, int count, long lastSeen, String seller, String world, String dimension,
                    int x, int y, int z, int packSize) {
@@ -162,7 +160,7 @@ final class SignMarket {
         return object.get(field) instanceof JsonPrimitive p && p.isString() ? p.getAsString() : "";
     }
 
-    /** Продавец — последняя строка таблички, похожая на ник. */
+    /** Продавец — последняя строка таблички, похожая на ник (или несколько ников через «&»). */
     private static String seller(JsonObject l) {
         if (!(l.get("signs") instanceof JsonArray signs) || signs.isEmpty()) {
             return null;
@@ -173,9 +171,9 @@ final class SignMarket {
         }
         for (int i = Math.min(lines.size(), 4) - 1; i >= 0; i--) {
             if (lines.get(i) instanceof JsonPrimitive s && s.isString()) {
-                var m = NICK.matcher(s.getAsString().strip());
-                if (m.matches()) {
-                    return m.group(1);
+                String nicks = SignNicks.seller(s.getAsString());
+                if (nicks != null) {
+                    return nicks;
                 }
             }
         }

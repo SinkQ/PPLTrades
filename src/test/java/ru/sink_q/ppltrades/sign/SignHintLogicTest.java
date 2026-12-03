@@ -14,10 +14,27 @@ import java.util.Map;
 public final class SignHintLogicTest {
     public static void main(String[] args) {
         parser();
+        coOwners();
         names();
         advisor();
         lint();
         System.out.println("SignHintLogicTest: OK");
+    }
+
+    private static void coOwners() {
+        equal(List.of("snrGID", "GIDCORP"), SignNicks.parse("snrGID & GIDCORP"), "two owners joined by &");
+        equal(List.of("Silphy08"), SignNicks.parse("☀ Silphy08 ☀"), "decorated single nick");
+        equal(List.of("APCHItik", "c48wx"), SignNicks.parse("APCHItik/c48wx"), "two owners joined by slash");
+        check(SignNicks.parse("100 алм").isEmpty() && SignNicks.parse("64шт - 1АЛМ").isEmpty()
+                && SignNicks.parse("5 / 10").isEmpty() && SignNicks.parse("Золотая морковь").isEmpty(),
+                "price and name lines are not owners");
+        var lines = List.of("ЗОЛОТАЯ МОРКОВЬ", "64шт - 1АЛМ", "snrGID & GIDCORP");
+        var offer = SignOfferParser.parse(lines);
+        check(offer != null && offer.line() == 1 && offer.quantity() == 64 && offer.price() == 1,
+                "price line of the co-owned sign is parsed");
+        equal(2, SignLint.parts(lines, offer, null).nickLine(), "owner line of the co-owned sign");
+        check(DealMath.sameSeller("snrGID & GIDCORP", "gidcorp") && DealMath.sameSeller("snrGID & GIDCORP", "snrGID"),
+                "either co-owner counts as the seller");
     }
 
     // --- строка цены ------------------------------------------------------------------------------

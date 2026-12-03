@@ -53,7 +53,6 @@ public final class ItemInfoScreen extends Screen {
     private static final int MAX_CHART_LINE_STEPS = 4096;
     private static final double MAX_PRICE = 900_000.0;
     private static final int INVALID_COORDINATE = Integer.MIN_VALUE;
-    private static final Pattern NICK = Pattern.compile("[A-Za-z0-9_]{3,16}");
     private static final Pattern SIGN_CONTROL = Pattern.compile("[§\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
 
     private static final Component PRICES = text("prices");
@@ -437,8 +436,10 @@ public final class ItemInfoScreen extends Screen {
                     // продавец — последняя строка, похожая на ник; в тексте таблички её не повторяем
                     String seller = "";
                     for (int j = lines.size() - 1; j >= 0; j--) {
-                        if (NICK.matcher(lines.get(j)).matches()) {
-                            seller = lines.remove(j);
+                        String nicks = ru.sink_q.ppltrades.sign.SignNicks.seller(lines.get(j));
+                        if (nicks != null) {
+                            lines.remove(j);
+                            seller = nicks;
                             break;
                         }
                     }

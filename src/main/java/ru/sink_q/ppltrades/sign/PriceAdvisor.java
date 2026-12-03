@@ -86,7 +86,7 @@ public final class PriceAdvisor {
                     || !(lot.unitPrice() > 0) || !Double.isFinite(lot.unitPrice())) {
                 continue;
             }
-            if (playerName != null && lot.seller() != null && lot.seller().equalsIgnoreCase(playerName)) {
+            if (playerName != null && DealMath.sameSeller(lot.seller(), playerName)) {
                 continue;
             }
             out.add(lot);
@@ -108,7 +108,7 @@ public final class PriceAdvisor {
         java.util.Map<Integer, Integer> freq = new java.util.HashMap<>();
         for (Lot lot : lots) {
             if (lot.packSize() <= 0 || !inStock(lot) || lot.ageSeconds() > ACTIVE_SECONDS || lot.sameBarrel()
-                    || (playerName != null && playerName.equalsIgnoreCase(lot.seller()))
+                    || (playerName != null && DealMath.sameSeller(lot.seller(), playerName))
                     || lot.unitPrice() < lo || lot.unitPrice() > hi) {
                 continue;
             }
