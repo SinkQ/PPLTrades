@@ -190,6 +190,18 @@ tasks.register('testShopNotifier', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.shop.ShopNotifierTest'
 }
 
+tasks.register('testShopPollPolicy', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.shop.ShopPollPolicyTest'
+}
+
+tasks.register('testFlushBackoff', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.price.FlushBackoffTest'
+}
+
 tasks.register('testShopLayout', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -253,7 +265,8 @@ tasks.named('test') {
             'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
             'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',
-            'testSignHintLogic', 'testShopStats', 'testShopNotifier', 'testShopLayout', 'testDealMath'
+            'testSignHintLogic', 'testShopStats', 'testShopNotifier', 'testShopLayout', 'testDealMath',
+            'testShopPollPolicy', 'testFlushBackoff'
 }
 
 jar {

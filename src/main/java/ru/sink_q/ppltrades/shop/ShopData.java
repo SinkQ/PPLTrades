@@ -226,6 +226,22 @@ public final class ShopData {
         return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
     }
 
+    /**
+     * Необязательный счётчик ({@code tracked}/{@code unread} в ответах новых серверов): null, если поля нет
+     * или оно некорректно — тогда клиент считает состояние неизвестным.
+     */
+    public static Integer optionalCount(JsonObject o, String field) {
+        JsonElement e = o == null ? null : o.get(field);
+        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) {
+            return null;
+        }
+        double value = e.getAsDouble();
+        if (!Double.isFinite(value) || value < 0 || value != Math.rint(value)) {
+            return null;
+        }
+        return (int) Math.min(value, Integer.MAX_VALUE);
+    }
+
     private static double number(JsonObject o, String field, double fallback) {
         JsonElement e = o.get(field);
         if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) {

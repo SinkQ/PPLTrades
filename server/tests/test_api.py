@@ -77,6 +77,14 @@ def report(x: int = 10, sign: list[str] | None = None, item: str = "redstone") -
     }
 
 
+def report_counts(response: dict) -> dict:
+    """The fields every mod version reads; the optional seller state ("shop") is checked separately."""
+    response = dict(response)
+    shop = response.pop("shop", None)
+    assert shop is None or set(shop) == {"tracked", "unread"}
+    return response
+
+
 def body(*reports: dict, server: str = "mc.pepeland.net") -> dict:
     return {"modVersion": "1", "server": server, "reports": list(reports)}
 
@@ -221,7 +229,7 @@ def test_full_flow(client: TestClient, joined: dict[str, str]) -> None:
         report(x=3, item="minecraft:redstone", sign=["Редстоун", "", "8 бл - 1 алм", "pw"]),
     ))
     assert r.status_code == 200, r.text
-    assert r.json() == {"accepted": 3, "duplicates": 0, "unparsed": 1, "ignored": 0}
+    assert report_counts(r.json()) == {"accepted": 3, "duplicates": 0, "unparsed": 1, "ignored": 0}
 
     prices = client.get("/v1/prices").json()
     assert prices["unit"] == "diamond_per_item"
@@ -300,9 +308,9 @@ def test_body_too_large(client: TestClient) -> None:
 
 def test_duplicates(client: TestClient) -> None:
     r = client.post("/v1/reports", headers=token(), json=body(report(), report()))
-    assert r.json() == {"accepted": 1, "duplicates": 1, "unparsed": 0, "ignored": 0}
+    assert report_counts(r.json()) == {"accepted": 1, "duplicates": 1, "unparsed": 0, "ignored": 0}
     r = client.post("/v1/reports", headers=token(), json=body(report()))
-    assert r.json() == {"accepted": 0, "duplicates": 1, "unparsed": 0, "ignored": 0}
+    assert report_counts(r.json()) == {"accepted": 0, "duplicates": 1, "unparsed": 0, "ignored": 0}
     # different sign text is not a duplicate
     r = client.post("/v1/reports", headers=token(), json=body(report(sign=["1 шт - 1 алм"])))
     assert r.json()["accepted"] == 1
@@ -348,7 +356,7 @@ def test_preview_only_refresh_does_not_break_duplicate_dedup(client: TestClient)
         json=body({**map_report, "mapPreview": map_preview()}),
     )
     assert refreshed.status_code == 200
-    assert refreshed.json() == {"accepted": 0, "duplicates": 1, "unparsed": 0, "ignored": 0}
+    assert report_counts(refreshed.json()) == {"accepted": 0, "duplicates": 1, "unparsed": 0, "ignored": 0}
     listings = client.get(
         "/v1/listings", params={"key": "filled_map", "includeMapPreviews": "true"},
     ).json()["listings"]
@@ -766,7 +774,7 @@ def test_mismatched_shop_signs_do_not_price_filler(client: TestClient) -> None:
         rep["candidates"] = [{"item": item, "count": 1, "maxStack": 64}]
         reports.append(rep)
     response = client.post("/v1/reports", headers=token(), json=body(*reports))
-    assert response.json() == {"accepted": 4, "duplicates": 0, "unparsed": 4, "ignored": 0}
+    assert report_counts(response.json()) == {"accepted": 4, "duplicates": 0, "unparsed": 4, "ignored": 0}
     assert not client.get("/v1/prices").json()["items"]
     for item, _ in cases:
         assert client.get("/v1/listings", params={"key": item}).json()["listings"] == []
@@ -802,7 +810,7 @@ def test_trading_world_filter(settings: Settings, joined: dict[str, str]) -> Non
             {**report(x=1), "world": trade},
             {**report(x=1, sign=["Редстоун", "1 ст - 1 алм", "", "x"]), "world": other},  # same coords, other world
             report(x=2)))  # old mod without world id: kept as legacy
-        assert r.json() == {"accepted": 2, "duplicates": 0, "unparsed": 0, "ignored": 1}
+        assert report_counts(r.json()) == {"accepted": 2, "duplicates": 0, "unparsed": 0, "ignored": 1}
         assert c.get("/v1/prices").json()["items"]["redstone"]["hour"]["n"] == 2
         assert len(c.get("/v1/listings", params={"key": "redstone"}).json()["listings"]) == 2
         worlds = c.get("/v1/admin/worlds", headers={"X-Admin-Token": ADMIN}).json()["worlds"]

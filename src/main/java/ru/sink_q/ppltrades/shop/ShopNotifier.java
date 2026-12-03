@@ -17,20 +17,18 @@ import java.util.UUID;
  * Уведомления продавцу. Сервер хранит покупки и «товар закончился», пока мод их не подтвердит, поэтому:
  * <ul>
  *     <li>первый опрос после входа на сервер показывает в чате всё, что случилось, пока игрока не было;</li>
- *     <li>дальше раз в полминуты новые события приходят всплывающим уведомлением и строкой в чате.</li>
+ *     <li>дальше новые события приходят всплывающим уведомлением и строкой в чате. Как часто спрашивать
+ *     сервер, решает {@link ShopPollPolicy}: без бочек периодический опрос выключен.</li>
  * </ul>
  */
 public final class ShopNotifier {
-    private static final int FIRST_POLL_TICKS = 10 * 20;
-    private static final int POLL_TICKS = 30 * 20;
-    private static final int BACKOFF_TICKS = 5 * 60 * 20;
     /** Сколько пропущенных событий показать в чате при входе; остальные — в «Мои бочки». */
     private static final int MAX_MISSED_LINES = 8;
     private static final SystemToast.SystemToastId SALE_TOAST = new SystemToast.SystemToastId(6000L);
     private static final SystemToast.SystemToastId SOLD_OUT_TOAST = new SystemToast.SystemToastId(10000L);
     private static final SystemToast.SystemToastId UNDERCUT_TOAST = new SystemToast.SystemToastId(10000L);
 
-    private static int ticksUntilPoll = FIRST_POLL_TICKS;
+    private static final ShopPollPolicy POLICY = new ShopPollPolicy(now());
     private static boolean firstPoll = true;
     private static boolean polling;
     /** Меняется при входе и выходе: ответ из старого подключения не должен отображаться или подтверждаться. */
@@ -39,27 +37,48 @@ public final class ShopNotifier {
     private ShopNotifier() {
     }
 
+    private static long now() {
+        return System.nanoTime() / 1_000_000L;
+    }
+
     public static void onJoin() {
         session++;
         firstPoll = true;
         polling = false;
-        ticksUntilPoll = FIRST_POLL_TICKS;
+        POLICY.reset(now());
     }
 
     public static void onDisconnect() {
         session++;
         polling = false;
-        ticksUntilPoll = FIRST_POLL_TICKS;
+        POLICY.reset(now());
+    }
+
+    /** Ответ на отчёты из бочек ({@code POST /v1/reports}) принёс состояние бочек игрока. Игровой поток. */
+    public static void onReportState(int tracked, int unread) {
+        if (Minecraft.getInstance().player != null) {
+            POLICY.onReportState(now(), tracked, unread);
+        }
+    }
+
+    /** Игрок открыл бочку со своим ником на табличке. Игровой поток. */
+    public static void onOwnBarrel() {
+        POLICY.onOwnBarrel(now());
+    }
+
+    /** «Мои бочки» загрузили список. Игровой поток. */
+    public static void onShopLoaded(int barrels, int unread) {
+        POLICY.onShopLoaded(now(), barrels, unread);
     }
 
     /** Каждый тик, пока игрок на PepeLand и адрес сервиса задан. */
     public static void tick(Minecraft mc) {
         Object connection = mc.getConnection();
         if (!PpltradesConfig.get().shopNotifications || mc.player == null || connection == null
-                || polling || --ticksUntilPoll > 0) {
+                || polling || !POLICY.due(now())) {
             return;
         }
-        ticksUntilPoll = POLL_TICKS;
+        POLICY.onCheckStarted(now());
         polling = true;
         int current = session;
         UUID account = mc.getUser().getProfileId();
@@ -73,14 +92,18 @@ public final class ShopNotifier {
             }
             if (status != 200 || json == null) {
                 // 401: офлайн-аккаунт или Mojang недоступен; 404: старый сервер без панели продавца.
-                ticksUntilPoll = BACKOFF_TICKS;
+                POLICY.onCheckFailed(now());
                 return;
             }
             List<ShopData.Event> events = ShopData.events(json).stream()
                     .sorted(Comparator.comparingLong(ShopData.Event::id)).toList();
+            // Старые серверы этих полей не присылают: тогда умеренный адаптивный опрос.
+            Integer tracked = ShopData.optionalCount(json, "tracked");
+            Integer unread = ShopData.optionalCount(json, "unread");
             boolean missed = firstPoll;
             if (events.isEmpty()) {
                 firstPoll = false;
+                POLICY.onCheckResult(now(), 0, 0, tracked, unread);
                 return;
             }
             boolean undercutAlerts = PpltradesConfig.get().shopUndercutAlerts;
@@ -91,6 +114,7 @@ public final class ShopNotifier {
                 upTo = showLiveEvents(mc, events, undercutAlerts);
             }
             firstPoll = false;
+            POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
 
             if (upTo != null && isCurrent(mc, current, connection, account)) {
                 JsonObject ack = new JsonObject();
@@ -217,6 +241,38 @@ public final class ShopNotifier {
             }
         }
         return upTo;
+    }
+
+    /** Сколько событий из ответа закрывает подтверждение до {@code upTo}. */
+    static int ackedCount(List<ShopData.Event> events, Long upTo) {
+        if (upTo == null) {
+            return 0;
+        }
+        return (int) events.stream().filter(e -> e.id() <= upTo).count();
+    }
+
+    /** Ник игрока стоит на табличке отдельным словом (без учёта регистра), как считает сервер. */
+    public static boolean signsMention(List<List<String>> signs, String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        String needle = name.toLowerCase(java.util.Locale.ROOT);
+        for (List<String> sign : signs) {
+            for (String line : sign) {
+                String hay = line == null ? "" : line.toLowerCase(java.util.Locale.ROOT);
+                for (int i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) {
+                    int end = i + needle.length();
+                    if ((i == 0 || !isNameChar(hay.charAt(i - 1))) && (end == hay.length() || !isNameChar(hay.charAt(end)))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isNameChar(char c) {
+        return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
     }
 
     private static boolean isKnownEvent(ShopData.Event event) {

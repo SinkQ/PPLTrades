@@ -66,6 +66,7 @@ public final class PriceApi {
     private static final ConcurrentLinkedQueue<JsonObject> QUEUE = new ConcurrentLinkedQueue<>();
     private static final AtomicBoolean FLUSHING = new AtomicBoolean();
     private static final AtomicBoolean FETCHING = new AtomicBoolean();
+    private static final FlushBackoff FLUSH_BACKOFF = new FlushBackoff();
 
     private static volatile Map<String, Map<PriceStats.Window, PriceStats.Trend>> prices = Map.of();
 
@@ -149,9 +150,10 @@ public final class PriceApi {
         return QUEUE.size() >= MAX_BATCH;
     }
 
-    /** Отправить накопленные наблюдения (асинхронно). */
+    /** Отправить накопленные наблюдения (асинхронно). После 429/5xx/сбоя связи — не раньше конца паузы. */
     public static void flush(String serverAddress) {
-        if (QUEUE.isEmpty() || !FLUSHING.compareAndSet(false, true)) {
+        if (QUEUE.isEmpty() || !FLUSH_BACKOFF.ready(System.currentTimeMillis())
+                || !FLUSHING.compareAndSet(false, true)) {
             return;
         }
         EXECUTOR.execute(() -> {
@@ -172,6 +174,7 @@ public final class PriceApi {
                             }
                         } catch (Exception e) {
                             requeue(batch);
+                            FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), null);
                             throw e;
                         }
                     }
@@ -187,6 +190,11 @@ public final class PriceApi {
     /** Пока список не получен (или если он пуст), никакие миры не разрешены. */
     private static volatile Set<String> tradingWorlds;
     private static final AtomicBoolean CONFIG_FETCHING = new AtomicBoolean();
+
+    /** Настройки сбора уже получены (список миров известен). */
+    public static boolean hasConfig() {
+        return tradingWorlds != null;
+    }
 
     /** Можно ли собирать бочки в этом мире. */
     public static boolean isTradingWorld(String worldId) {
@@ -365,21 +373,26 @@ public final class PriceApi {
             forgetToken(); // следующее подключение может выбрать другое зеркало, но получит новый токен
             throw e;
         }
-        if (response.statusCode() >= 500) {
+        if (response.statusCode() >= 500 || response.statusCode() == 429) {
             requeue(batch);
+            // Без паузы полная пачка в очереди отправлялась бы снова каждый тик.
+            Long retryAfter = FlushBackoff.parseRetryAfter(
+                    response.headers().firstValue("Retry-After").orElse(null), System.currentTimeMillis());
+            long delay = FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), retryAfter);
+            Ppltrades.LOGGER.warn("Сервер цен ответил HTTP {} на отчёт, повтор через {} с",
+                    response.statusCode(), delay / 1000);
             return false;
         }
         switch (response.statusCode()) {
             case 200 -> {
+                FLUSH_BACKOFF.onSuccess();
+                deliverShopState(response.body());
                 return true;
             }
             case 401 -> {
                 forgetToken(); // токен истёк или ключ сервера сменился, получим новый в следующий раз
                 requeue(batch);
-                return false;
-            }
-            case 429 -> {
-                requeue(batch);
+                FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), null);
                 return false;
             }
             default -> {
@@ -388,6 +401,25 @@ public final class PriceApi {
                 return true;
             }
         }
+    }
+
+    /** Новые серверы добавляют к ответу на отчёты {@code shop: {tracked, unread}} — сколько бочек и событий у игрока. */
+    private static void deliverShopState(String body) {
+        int[] state = shopState(parseObject(body));
+        if (state != null) {
+            Minecraft.getInstance().execute(() -> ru.sink_q.ppltrades.shop.ShopNotifier.onReportState(state[0], state[1]));
+        }
+    }
+
+    /** {@code {tracked, unread}} из ответа на отчёты или null (старый сервер, некорректное поле). */
+    static int[] shopState(JsonObject response) {
+        JsonElement shop = response == null ? null : response.get("shop");
+        if (shop == null || !shop.isJsonObject()) {
+            return null;
+        }
+        Integer tracked = ru.sink_q.ppltrades.shop.ShopData.optionalCount(shop.getAsJsonObject(), "tracked");
+        Integer unread = ru.sink_q.ppltrades.shop.ShopData.optionalCount(shop.getAsJsonObject(), "unread");
+        return tracked == null || unread == null ? null : new int[]{tracked, unread};
     }
 
     /**

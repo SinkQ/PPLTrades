@@ -190,6 +190,34 @@ def test_close_reports_do_not_add_price_observations(client: TestClient) -> None
     assert result["accepted"] == 0 and result["duplicates"] == 0
 
 
+def test_events_response_carries_optional_seller_state(client: TestClient) -> None:
+    empty = client.get("/v1/shop/events", headers=token(SELLER, "Seller_1"), params={"unread": True}).json()
+    # Old mods read only "events"; the new optional fields tell newer mods whether to keep polling.
+    assert empty == {"events": [], "tracked": 0, "unread": 0}
+    send(client, SELLER, "Seller_1", barrel(10, payment=0))
+    send(client, BUYER, "Buyer", barrel(7, payment=27, phase="close"))
+    data = client.get("/v1/shop/events", headers=token(SELLER, "Seller_1"), params={"unread": True}).json()
+    assert [e["kind"] for e in data["events"]] == ["sale"]
+    assert (data["tracked"], data["unread"]) == (1, 1)
+    client.post("/v1/shop/events/ack", headers=token(SELLER, "Seller_1"), json={"upTo": data["events"][0]["id"]})
+    data = client.get("/v1/shop/events", headers=token(SELLER, "Seller_1")).json()
+    assert len(data["events"]) == 1 and (data["tracked"], data["unread"]) == (1, 0)
+
+
+def test_reports_response_carries_reporter_shop_state(client: TestClient) -> None:
+    buyer = send(client, BUYER, "Buyer", barrel(10))
+    assert {k: buyer[k] for k in ("accepted", "duplicates", "unparsed", "ignored")} == {
+        "accepted": 1, "duplicates": 0, "unparsed": 0, "ignored": 0}
+    assert buyer["shop"] == {"tracked": 0, "unread": 0}
+    # The owner's own report claims the barrel: the response already counts it.
+    assert send(client, SELLER, "Seller_1", barrel(10, payment=0, x=11))["shop"] == {"tracked": 1, "unread": 0}
+    send(client, BUYER, "Buyer", barrel(10, payment=0, x=11), barrel(8, payment=18, phase="close", x=11))
+    # Another report by the seller (even of someone else's barrel) tells them about the unread sale.
+    other = send(client, SELLER, "Seller_1", barrel(5, x=40, sign=["Незерит", "1 шт - 9 алм", "", "Other"]))
+    assert other["shop"] == {"tracked": 1, "unread": 1}
+    assert set(other) == {"accepted", "duplicates", "unparsed", "ignored", "shop"}
+
+
 def test_shop_requires_token(client: TestClient) -> None:
     assert client.get("/v1/shop").status_code == 401
     assert client.get("/v1/shop/events").status_code == 401

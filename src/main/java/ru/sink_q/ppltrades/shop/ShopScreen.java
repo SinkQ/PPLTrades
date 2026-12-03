@@ -133,11 +133,15 @@ public final class ShopScreen extends Screen {
     private void load() {
         status = data == null ? Status.LOADING : status;
         PriceApi.shopRequest("/v1/shop", null, (code, json) -> {
+            ShopData.Overview loaded = code == 200 && json != null ? ShopData.overview(json) : null;
+            if (loaded != null) {
+                ShopNotifier.onShopLoaded(loaded.barrels().size(), loaded.unread());
+            }
             if (minecraft == null || minecraft.gui.screen() != this) {
                 return;
             }
-            if (code == 200 && json != null) {
-                data = ShopData.overview(json);
+            if (loaded != null) {
+                data = loaded;
                 summary = ShopStats.summarize(data, data.generatedAt(), ZoneId.systemDefault());
                 selected = data.barrels().isEmpty() ? 0 : Math.clamp(selected, 0, data.barrels().size() - 1);
                 status = Status.READY;

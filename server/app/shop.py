@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS shop_events (
 );
 CREATE INDEX IF NOT EXISTS idx_shop_events_owner_id ON shop_events(owner_uuid, id);
 CREATE INDEX IF NOT EXISTS idx_shop_events_owner_ts ON shop_events(owner_uuid, ts);
+-- Unread events are few (acked within seconds by the mod); this keeps the per-report unread count tiny.
+CREATE INDEX IF NOT EXISTS idx_shop_events_owner_unread ON shop_events(owner_uuid) WHERE delivered=0;
 CREATE TABLE IF NOT EXISTS shop_undercuts (
     world TEXT NOT NULL,
     dimension TEXT NOT NULL,
@@ -650,6 +652,17 @@ class ShopStore:
             **({"price": row["price"], "myPrice": row["my_price"],
                 "competitor": {"x": row["cx"], "y": row["cy"], "z": row["cz"]}} if row["kind"] == "undercut" else {}),
         } for row in rows]
+
+    def state(self, uuid: str) -> dict:
+        """How many barrels are tracked for this owner and how many events are unread.
+
+        The mod polls for purchases only while there is something to report; both are indexed COUNTs."""
+        with self.db._lock:
+            tracked = self.db._conn.execute(
+                "SELECT COUNT(*) FROM shop_barrels WHERE owner_uuid=?", (uuid,)).fetchone()[0]
+            unread = self.db._conn.execute(
+                "SELECT COUNT(*) FROM shop_events WHERE owner_uuid=? AND delivered=0", (uuid,)).fetchone()[0]
+        return {"tracked": tracked, "unread": unread}
 
     def ack(self, uuid: str, up_to: int) -> int:
         return self.db._tx(lambda conn: conn.execute(

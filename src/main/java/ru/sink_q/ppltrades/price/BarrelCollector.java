@@ -102,7 +102,32 @@ public final class BarrelCollector {
         if (report != null) {
             PriceApi.enqueue(report);
             watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report));
+            if (ru.sink_q.ppltrades.shop.ShopNotifier.signsMention(signLines(report), mc.getUser().getName())) {
+                // Своя бочка: сервер начнёт её отслеживать — пора снова проверять покупки.
+                ru.sink_q.ppltrades.shop.ShopNotifier.onOwnBarrel();
+            }
         }
+    }
+
+    private static List<List<String>> signLines(JsonObject report) {
+        List<List<String>> result = new java.util.ArrayList<>();
+        com.google.gson.JsonElement signs = report.get("signs");
+        if (signs == null || !signs.isJsonArray()) {
+            return result;
+        }
+        for (com.google.gson.JsonElement sign : signs.getAsJsonArray()) {
+            if (!sign.isJsonArray()) {
+                continue;
+            }
+            List<String> lines = new java.util.ArrayList<>();
+            for (com.google.gson.JsonElement line : sign.getAsJsonArray()) {
+                if (line.isJsonPrimitive()) {
+                    lines.add(line.getAsString());
+                }
+            }
+            result.add(lines);
+        }
+        return result;
     }
 
     /**

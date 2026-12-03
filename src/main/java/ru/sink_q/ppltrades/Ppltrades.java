@@ -27,7 +27,11 @@ public class Ppltrades implements ClientModInitializer {
     public static final KeyMapping.Category KEY_CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
 
-    private static final int PRICES_REFRESH_TICKS = 5 * 60 * 20;
+    private static final int PRICES_REFRESH_TICKS = 10 * 60 * 20;
+    /** Список торговых миров и номер свежей версии меняются редко. */
+    private static final int CONFIG_REFRESH_TICKS = 30 * 60 * 20;
+    /** Пока настройки не получены (сервер ответил ошибкой), бочки не читаются: спрашиваем чаще. */
+    private static final int CONFIG_MISSING_RETRY_TICKS = 5 * 60 * 20;
     private static final int REPORTS_FLUSH_TICKS = 15 * 20;
 
     private static int ticks;
@@ -111,8 +115,12 @@ public class Ppltrades implements ClientModInitializer {
         }
         ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc);
         ticks++;
-        if (ticks % PRICES_REFRESH_TICKS == 0 || PriceApi.retryDue()) {
+        boolean retry = PriceApi.retryDue(); // после сбоя связи — и цены, и настройки
+        if (retry || ticks % PRICES_REFRESH_TICKS == 0) {
             refreshVisiblePrices();
+        }
+        if (retry || ticks % CONFIG_REFRESH_TICKS == 0
+                || (!PriceApi.hasConfig() && ticks % CONFIG_MISSING_RETRY_TICKS == 0)) {
             PriceApi.refreshConfig();
         }
         String world = PepeLand.worldId();

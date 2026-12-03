@@ -298,16 +298,18 @@ final class DealPanel extends AbstractWidget {
                 }
             }
         }
-        SignMarket.Data entry = SignMarket.get(key);
-        loading = entry.listings == null && !entry.listingsFailed;
-        history = entry.history == null ? List.of() : entry.history;
-
         int pack = offer == null ? -1 : offer.packSize(maxStack, slotSize);
         if (offer == null || pack <= 0) {
+            // Без цены на табличке сравнивать нечего: лоты и историю рынка не загружаем.
+            loading = false;
+            history = List.of();
             status = Status.NO_PRICE;
             verdict = null;
             return;
         }
+        SignMarket.Data entry = SignMarket.get(key);
+        loading = entry.listings == null && !entry.listingsFailed;
+        history = entry.history == null ? List.of() : entry.history;
         // Дешёвое (дешевле алмаза за штуку) показываем за стак: «1 алм/ст» читается лучше, чем «0.016 алм/шт».
         perStack = maxStack > 1 && offer.priceDiamonds() / pack < 1;
         DealMath.Here here = new DealMath.Here(offer.priceDiamonds() / pack, pack, stock,

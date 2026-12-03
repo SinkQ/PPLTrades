@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -1024,7 +1025,15 @@ def create_app(
             })
         accepted, duplicates, unparsed = shop_store.ingest(rows, settings.duplicate_window_seconds) \
             if rows else (0, 0, 0)
-        return {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed, "ignored": ignored}
+        result: dict[str, Any] = {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed,
+                                  "ignored": ignored}
+        # Optional (mod 1.0.7+): the reporter's own seller state, so the mod polls /v1/shop/events only
+        # when it has barrels or unread events. Older mods ignore the extra field.
+        try:
+            result["shop"] = shop_store.state(ident.uuid)
+        except sqlite3.Error:
+            log.warning("shop state lookup failed", exc_info=True)
+        return result
 
     def price_snapshot() -> dict:
         """Shared canonical statistics/cache; internal consumers spend no public quota."""
@@ -1066,7 +1075,11 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
         unread: bool = False,
     ) -> dict:
-        return {"events": shop_store.events(ident.uuid, after=after, limit=limit, unread_only=unread)}
+        result: dict[str, Any] = {
+            "events": shop_store.events(ident.uuid, after=after, limit=limit, unread_only=unread)}
+        # Optional (mod 1.0.7+): "tracked" barrels and "unread" events let the mod stop polling idle accounts.
+        result.update(shop_store.state(ident.uuid))
+        return result
 
     @app.post("/v1/shop/events/ack")
     def shop_ack(body: ShopAckIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
