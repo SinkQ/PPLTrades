@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
@@ -17,6 +18,10 @@ public final class PriceDisplay {
     private static final BigDecimal BLOCK = BigDecimal.valueOf(DIAMONDS_PER_BLOCK);
 
     private PriceDisplay() {}
+
+    public static int quantity(PriceUnit unit, int maxStack, double diamondsPerPiece) {
+        return unit == PriceUnit.AUTO && maxStack > 1 && diamondsPerPiece < 1 ? maxStack : unit.size(maxStack);
+    }
 
     static MutableComponent currencyLabel(PriceCurrency currency) {
         return Component.translatable("ppltrades.price.currency." + currency.name().toLowerCase(Locale.ROOT));
@@ -36,7 +41,7 @@ public final class PriceDisplay {
                 : Component.translatable("ppltrades.tooltip.price.header.stack", quantity, currencyLabel(currency));
     }
 
-    static MutableComponent format(double diamonds, PriceCurrency currency) {
+    public static MutableComponent format(double diamonds, PriceCurrency currency) {
         if (!Double.isFinite(diamonds) || diamonds < 0) {
             return Component.literal("?");
         }

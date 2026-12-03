@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.sign;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -79,13 +80,14 @@ public final class SignOfferParser {
     private static final Pattern BARE_QTY = Pattern.compile(NUM + "\\s*[-‐‑‒–—―=:]+\\s*" + NUM + "\\s*" + CUR, FLAGS);
     /** «1 алм». */
     private static final Pattern PRICE_ONLY = Pattern.compile(NUM + "\\s*" + CUR, FLAGS);
+    private static final List<Pattern> FORMS = List.of(QTY_FIRST, PRICE_FIRST, BARE_QTY, NO_CURRENCY, PRICE_ONLY);
 
     private SignOfferParser() {
     }
 
     /** Первая строка с полной записью цены; если таких нет — с неполной. null, если цены нет. */
     public static Offer parse(List<String> lines) {
-        for (Pattern pattern : List.of(QTY_FIRST, PRICE_FIRST, BARE_QTY, NO_CURRENCY, PRICE_ONLY)) {
+        for (Pattern pattern : FORMS) {
             for (int i = 0; i < lines.size(); i++) {
                 String line = lines.get(i);
                 if (line == null || line.isBlank()) {
@@ -115,6 +117,49 @@ public final class SignOfferParser {
             }
             return Matcher.quoteReplacement(sb.toString());
         });
+    }
+
+    private record Span(int start, int end) {
+        boolean overlaps(int left, int right) {
+            return left < end && right > start;
+        }
+    }
+
+    /** Independent expressions on one side, with the most specific syntax taking precedence on each span. */
+    static List<Offer> searchOffers(List<String> lines) {
+        List<Offer> offers = new ArrayList<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (line == null || line.isBlank()) {
+                continue;
+            }
+            String normalized = fixMixedScript(line);
+            List<Span> spans = new ArrayList<>();
+            for (Pattern pattern : FORMS) {
+                Matcher matcher = pattern.matcher(normalized);
+                while (matcher.find()) {
+                    int start = matcher.start();
+                    int end = matcher.end();
+                    if (spans.stream().anyMatch(span -> span.overlaps(start, end))) {
+                        continue;
+                    }
+                    spans.add(new Span(start, end));
+                    Offer offer = toOffer(pattern, i, matcher);
+                    if (offer == null) {
+                        return List.of(); // A malformed lot must not turn into a price-only offer.
+                    }
+                    offers.add(offer);
+                }
+            }
+        }
+        return offers;
+    }
+
+    /** In «Острот 5 - 10 алм», a recognized book title can own the number before the dash. */
+    static Offer priceAfterBareQuantity(String line, Offer offer) {
+        Matcher matcher = BARE_QTY.matcher(fixMixedScript(line)).region(offer.start(), offer.end());
+        return matcher.matches() ? new Offer(offer.line(), matcher.start(2), offer.end(), 1, Unit.PIECE,
+                offer.price(), offer.currency(), Form.NO_QUANTITY) : null;
     }
 
     private static Offer match(Pattern pattern, int lineIndex, String line) {
@@ -159,7 +204,18 @@ public final class SignOfferParser {
     }
 
     private static double number(String s) {
-        return Double.parseDouble(s.replace(',', '.'));
+        return Double.parseDouble(asciiDigits(s).replace(',', '.'));
+    }
+
+    static String asciiDigits(String text) {
+        StringBuilder normalized = new StringBuilder(text.length());
+        for (int offset = 0; offset < text.length();) {
+            int character = text.codePointAt(offset);
+            int digit = Character.digit(character, 10);
+            normalized.appendCodePoint(digit < 0 ? character : '0' + digit);
+            offset += Character.charCount(character);
+        }
+        return normalized.toString();
     }
 
     static Unit unit(String word) {

@@ -125,11 +125,7 @@ public final class TooltipHandler {
             return;
         }
 
-        int unit = switch (config.priceUnit) {
-            case PIECE, STACK, SHULKER -> config.priceUnit.size(maxStack);
-            // дешёвые стакающиеся предметы удобнее показывать за стак
-            case AUTO -> maxStack > 1 && referenceMedian(rows) < 1 ? maxStack : 1;
-        };
+        int unit = PriceDisplay.quantity(config.priceUnit, maxStack, referenceMedian(rows));
 
         List<Stat> stats = new ArrayList<>();
         for (Stat s : Stat.values()) {

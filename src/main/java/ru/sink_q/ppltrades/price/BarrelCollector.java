@@ -159,11 +159,14 @@ public final class BarrelCollector {
         if (!(hit instanceof BlockHitResult blockHit) || hit.getType() != HitResult.Type.BLOCK) {
             return null;
         }
-        BlockPos pos = blockHit.getBlockPos();
-        BlockState state = mc.level.getBlockState(pos);
+        return targetBarrel(mc.level, blockHit.getBlockPos());
+    }
+
+    public static BlockPos targetBarrel(Level level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
         if (state.getBlock() instanceof WallSignBlock) {
             pos = pos.relative(state.getValue(WallSignBlock.FACING).getOpposite());
-            state = mc.level.getBlockState(pos);
+            state = level.getBlockState(pos);
         }
         return state.getBlock() instanceof BarrelBlock ? pos : null;
     }

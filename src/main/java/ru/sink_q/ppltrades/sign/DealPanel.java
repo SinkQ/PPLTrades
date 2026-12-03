@@ -14,7 +14,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.item.ItemStack;
@@ -26,14 +25,13 @@ import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import ru.sink_q.ppltrades.BarrelHighlight;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.PriceDisplay;
 import ru.sink_q.ppltrades.TradeScreenTheme;
-import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
 
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,8 +57,6 @@ final class DealPanel extends AbstractWidget {
     private static final int HIST_H = 26;
     private static final int SPARK_H = 24;
     private static final int CHEST_WIDTH = 176;
-    /** С какой уверенностью название с таблички считается распознанным (как в подсказке к табличке). */
-    private static final double MIN_NAME_CONFIDENCE = 0.55;
 
     // цвета — из общей темы окон мода (настройки, окно предмета, «Мои бочки»)
     private static final int C_TEXT = TradeScreenTheme.TEXT;
@@ -209,29 +205,7 @@ final class DealPanel extends AbstractWidget {
         String player = mc.getUser().getName();
 
         // содержимое бочки по ключам цены (без алмазов — это оплата)
-        Container container = menu.getContainer();
-        Map<String, Integer> counts = new LinkedHashMap<>();
-        Map<String, ItemStack> samples = new HashMap<>();
-        Map<String, List<Integer>> slots = new HashMap<>();
-        for (int i = 0; i < container.getContainerSize(); i++) {
-            ItemStack slotStack = container.getItem(i);
-            if (slotStack.isEmpty()) {
-                continue;
-            }
-            // товар в шалкерах — их содержимое («1 шб» = 27 стаков)
-            for (ItemStack stack : ItemVariants.sellableStacks(slotStack)) {
-                if (stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK)) {
-                    continue;
-                }
-                String k = ItemVariants.priceKey(stack);
-                if (k == null) {
-                    continue;
-                }
-                counts.merge(k, stack.getCount(), Integer::sum);
-                samples.putIfAbsent(k, stack);
-                slots.computeIfAbsent(k, x -> new ArrayList<>()).add(stack.getCount());
-            }
-        }
+        BarrelContents contents = BarrelContents.read(menu.getContainer());
 
         // табличка: первая с распознанной ценой
         List<List<String>> signs = readSigns(mc.level, barrelPos);
@@ -259,17 +233,7 @@ final class DealPanel extends AbstractWidget {
         // Товар — тот, что написан на табличке. Содержимое бочки бывает декорацией (золотое яблоко
         // «нет в наличии», заполнитель для красоты), поэтому на него смотрим, только если название
         // не распознано, и при равных шансах предпочитаем то, что действительно лежит в бочке.
-        String chosen = null;
-        if (!parts.name().isEmpty()) {
-            List<ItemNameIndex.Match> found = SignNames.index().search(parts.name(), false,
-                    k -> SignNames.popularity(k) + (counts.containsKey(k) ? 0.25 : 0), 6);
-            if (!found.isEmpty() && found.getFirst().score() >= MIN_NAME_CONFIDENCE) {
-                chosen = found.getFirst().key();
-            }
-        }
-        if (chosen == null && !counts.isEmpty()) {
-            chosen = counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
-        }
+        String chosen = SignProduct.dealKey(parts.name(), SignNames.index(), contents, SignNames::popularity);
         if (chosen == null) {
             status = Status.NO_ITEM;
             key = null;
@@ -277,14 +241,15 @@ final class DealPanel extends AbstractWidget {
             return;
         }
         key = chosen;
-        ItemStack sample = samples.get(key);
-        icon = sample != null ? sample.copyWithCount(1) : SignNames.icon(key);
-        maxStack = sample != null ? sample.getMaxStackSize() : SignNames.maxStack(key);
-        Integer slotSize = BarrelMemory.uniformSlot(slots.get(key));
+        SignProduct product = SignProduct.of(key, contents, null);
+        icon = product.icon();
+        maxStack = product.maxStack();
+        Integer slotSize = product.slotSize();
         perStack = false; // уточняется ниже, когда известна цена
-        int stock = counts.getOrDefault(key, 0);
-        kinds = counts.size();
-        decor = stock == 0 && !counts.isEmpty();
+        var observed = contents.products().get(key);
+        int stock = observed == null ? 0 : observed.count();
+        kinds = contents.products().size();
+        decor = stock == 0 && kinds > 0;
 
         weekMedian = null;
         trend = null;
@@ -311,7 +276,7 @@ final class DealPanel extends AbstractWidget {
         loading = entry.listings == null && !entry.listingsFailed;
         history = entry.history == null ? List.of() : entry.history;
         // Дешёвое (дешевле алмаза за штуку) показываем за стак: «1 алм/ст» читается лучше, чем «0.016 алм/шт».
-        perStack = maxStack > 1 && offer.priceDiamonds() / pack < 1;
+        perStack = PriceDisplay.quantity(PriceUnit.AUTO, maxStack, offer.priceDiamonds() / pack) > 1;
         DealMath.Here here = new DealMath.Here(offer.priceDiamonds() / pack, pack, stock,
                 barrelPos.getX(), barrelPos.getY(), barrelPos.getZ());
         verdict = DealMath.evaluate(here, SignMarket.dealLots(entry), player, weekMedian);
