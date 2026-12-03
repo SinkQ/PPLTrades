@@ -863,7 +863,10 @@ public final class ItemInfoScreen extends Screen {
                 for (int col = 0; col < info.size(); col++) {
                     Rect bounds = lots.columns().get(col);
                     String visible = TradeScreenButton.elide(font, info.get(col), bounds.width() - 4);
-                    int color = col == 0 ? (stockUnknown ? SIGN_ONLY_PRICE : ACCENT_TEXT) : col == 4 || col == 5 ? MUTED : TEXT;
+                    int color = col == 0 ? ACCENT_TEXT : col == 4 || col == 5 ? MUTED : TEXT;
+                    if (col == 0 && stockUnknown) {
+                        color = SIGN_ONLY_PRICE; // остаток неизвестен — цена только с таблички
+                    }
                     g.text(font, visible, bounds.x() + 2, y + lotLine(col), color, false);
                 }
                 if (i == hover) {
