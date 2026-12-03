@@ -103,6 +103,7 @@ final class ConfigDraft {
                     LitematicaHighlightMode.values(), c -> c.litematicaHighlightMode, (c, v) -> c.litematicaHighlightMode = v),
             SEND_REPORTS,
             REPORT_BUYOUT,
+            toggle(Tab.COLLECTION, "", "scan_signs", c -> c.scanSigns, (c, v) -> c.scanSigns = v),
             toggle(Tab.COLLECTION, "", "shop_notifications", c -> c.shopNotifications, (c, v) -> c.shopNotifications = v),
             toggle(Tab.COLLECTION, "", "shop_undercut_alerts", c -> c.shopUndercutAlerts, (c, v) -> c.shopUndercutAlerts = v),
             MAP_PREVIEWS,

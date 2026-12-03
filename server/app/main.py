@@ -44,6 +44,7 @@ from .config import Settings
 from .db import Database
 from .market import key_analysis, market_stats
 from .matching import EMPTY_ITEM, resolve_offer
+from .sign_scan import MAX_SCANS_PER_REQUEST, SCANS_PER_HOUR_PER_ACCOUNT, SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
 from .ratelimit import RateLimiter
 from .shop import ShopStore
@@ -195,6 +196,46 @@ class ReportsIn(BaseModel):
     modVersion: str = Field(max_length=32)
     server: str = Field(max_length=255)
     reports: list[ReportIn] = Field(min_length=1, max_length=50)
+
+
+class SignScanIn(BaseModel):
+    """One barrel seen only from outside: its signs and the product the mod recognized by name."""
+
+    x: int = Field(ge=-30_000_000, le=30_000_000)
+    y: int = Field(ge=-2048, le=2048)
+    z: int = Field(ge=-30_000_000, le=30_000_000)
+    item: str
+    variant: str = Field(default="", max_length=160)
+    maxStack: int = Field(ge=1, le=99)
+    signs: list[list[str]] = Field(min_length=1, max_length=4)
+
+    @field_validator("item")
+    @classmethod
+    def _item(cls, v: str) -> str:
+        v = v.removeprefix("minecraft:")
+        if not ITEM_RE.match(v) or v == EMPTY_ITEM:
+            raise ValueError("invalid item")
+        return v
+
+    @field_validator("variant")
+    @classmethod
+    def _variant(cls, v: str) -> str:
+        if v and not VARIANT_RE.match(v):
+            raise ValueError("invalid variant")
+        return v
+
+    @field_validator("signs")
+    @classmethod
+    def _signs(cls, v: list[list[str]]) -> list[list[str]]:
+        return ReportIn._signs(v)
+
+
+class SignScansIn(BaseModel):
+    modVersion: str = Field(max_length=32)
+    server: str = Field(max_length=255)
+    world: str = Field(default="", pattern=r"^[0-9a-f]{0,16}$")
+    dimension: str = Field(max_length=64, pattern=r"^[a-z0-9_.-]+:[a-z0-9_./-]+$")
+    scans: list[SignScanIn] = Field(min_length=1, max_length=MAX_SCANS_PER_REQUEST)
 
 
 class ShopAckIn(BaseModel):
@@ -710,6 +751,7 @@ def create_app(
     portfolio_store = PortfolioStore(db)
     shop_store = ShopStore(db, event_retention_days=settings.shop_event_retention_days,
                            max_events_per_owner=settings.shop_max_events_per_owner)
+    sign_scans = SignScanStore(db)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
     vault_store = VaultStore(db) if local_site else None
     spot_store = SpotStore(db) if vault_store is not None else None
@@ -726,6 +768,7 @@ def create_app(
         if settings.retention_days > 0:
             cutoff = int(time.time()) - settings.retention_days * 86400
             deleted = db.purge_older_than(cutoff)
+            sign_scans.purge_older_than(cutoff)
         shop_store.purge()
         if deleted:
             cache.invalidate()
@@ -760,6 +803,7 @@ def create_app(
     app.state.avatars = avatars
     app.state.site_logins = site_logins
     app.state.shop = shop_store
+    app.state.sign_scans = sign_scans
     app.state.vault = vault_store
     app.state.spot = spot_store
 
@@ -1034,6 +1078,40 @@ def create_app(
         except sqlite3.Error:
             log.warning("shop state lookup failed", exc_info=True)
         return result
+
+    @app.post("/v1/sign-scans")
+    def post_sign_scans(
+        body: SignScansIn,
+        request: Request,
+        ident: Annotated[Identity, Depends(require_identity)],
+    ) -> dict:
+        """Signs read around the player in the trading zone (mod 1.0.7+). Stock is unknown: shown only in
+        /v1/listings as signListings, never in statistics or the seller dashboard."""
+        if settings.allowed_server_substring not in body.server.lower():
+            raise HTTPException(400, "server not allowed")
+        n = len(body.scans)
+        if not limiter.hit_all(
+            [("signscan-acc", ident.uuid, SCANS_PER_HOUR_PER_ACCOUNT, 3600),
+             ("signscan-ip", client_ip(request), SCANS_PER_HOUR_PER_IP, 3600)],
+            cost=n,
+        ):
+            raise HTTPException(429, "rate limit exceeded")
+        if settings.trading_worlds and body.world not in settings.trading_worlds:
+            return {"accepted": 0, "changed": 0, "ignored": n}
+        now = int(time.time())
+        rows = []
+        for scan in body.scans:
+            price = resolve_scan(scan.item, scan.variant, scan.maxStack, scan.signs)
+            if price is None:
+                continue
+            rows.append({
+                "world": body.world, "dimension": body.dimension, "x": scan.x, "y": scan.y, "z": scan.z,
+                "item": scan.item, "variant": scan.variant, "max_stack": scan.maxStack,
+                "signs_json": json.dumps(scan.signs, ensure_ascii=False), "price_per_item": price,
+                "ts": now, "uuid": ident.uuid,
+            })
+        changed = sign_scans.upsert(rows) if rows else 0
+        return {"accepted": len(rows), "changed": changed, "ignored": n - len(rows)}
 
     def price_snapshot() -> dict:
         """Shared canonical statistics/cache; internal consumers spend no public quota."""
@@ -1411,6 +1489,12 @@ def create_app(
             "listings": rows,
             "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
         }
+        if cursor is None and not include_map_previews:
+            # Barrels known only by their sign (price, unknown stock). A separate field, omitted when empty:
+            # older mods require a count for every entry of "listings".
+            sign_only = sign_scans.listings(item, variant, now - WINDOWS["week"])
+            if sign_only:
+                result["signListings"] = sign_only
         # inline PNG previews dominate the size of such pages: count them in the cache budget
         preview_bytes = sum(len(row.get("mapPreview", "")) for row in rows)
         public_cache.set(cache_key, result, KeyedCache.DEFAULT_SIZE + preview_bytes)
@@ -1603,6 +1687,7 @@ def create_app(
     @app.delete("/v1/admin/reports", dependencies=admin)
     def delete_reports(uuid: str) -> dict:
         deleted = db.delete_reports_of(normalize_uuid(uuid))
+        sign_scans.delete_of(normalize_uuid(uuid))
         cache.invalidate()
         public_cache.clear()
         return {"deleted": deleted}

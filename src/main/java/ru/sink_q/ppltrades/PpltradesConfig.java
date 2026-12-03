@@ -53,6 +53,8 @@ public final class PpltradesConfig {
     public volatile boolean collectPrices = true;
     /** Если товар выкупили, пока бочка была открыта, при закрытии сообщить, что она распродана. */
     public boolean reportSoldOutOnClose = true;
+    /** В торговом мире читать таблички всех бочек вокруг и отправлять их цены (без остатка). */
+    public boolean scanSigns = true;
     /** Upload locked map images with filled-map shop reports. */
     @SerializedName("uploadPublicMapPreviews") // The release default did not record explicit consent.
     public boolean uploadMapPreviews = false;

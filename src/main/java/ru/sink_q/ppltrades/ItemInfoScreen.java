@@ -449,6 +449,8 @@ public final class ItemInfoScreen extends Screen {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
             }
+            out.addAll(signOnlyListings(json, now));
+            out.sort(java.util.Comparator.comparingDouble(Listing::price));
             listings = List.copyOf(out);
         });
     }
@@ -854,17 +856,18 @@ public final class ItemInfoScreen extends Screen {
                     }
                 }
                 g.fill(clip.x(), y + lots.rowHeight() - 1, clip.right(), y + lots.rowHeight(), ROW_BORDER);
-                List<Component> info = List.of(priceText(listing.price()), Component.literal(Integer.toString(listing.count())),
+                boolean stockUnknown = listing.count() <= 0;
+                List<Component> info = List.of(priceText(listing.price()), Component.literal(stockUnknown ? "?" : Integer.toString(listing.count())),
                         Component.literal(listing.coords()), Component.literal(listing.seller()),
                         Component.literal(listing.sign()), ago(now - listing.lastSeen()));
                 for (int col = 0; col < info.size(); col++) {
                     Rect bounds = lots.columns().get(col);
                     String visible = TradeScreenButton.elide(font, info.get(col), bounds.width() - 4);
-                    int color = col == 0 ? ACCENT_TEXT : col == 4 || col == 5 ? MUTED : TEXT;
+                    int color = col == 0 ? (stockUnknown ? SIGN_ONLY_PRICE : ACCENT_TEXT) : col == 4 || col == 5 ? MUTED : TEXT;
                     g.text(font, visible, bounds.x() + 2, y + lotLine(col), color, false);
                 }
                 if (i == hover) {
-                    hoverTip = listingTip(info, local, selected);
+                    hoverTip = listingTip(info, local, selected, stockUnknown);
                 }
             }
         } finally {
@@ -872,13 +875,16 @@ public final class ItemInfoScreen extends Screen {
         }
     }
 
-    private List<Component> listingTip(List<Component> info, boolean local, boolean selected) {
+    private List<Component> listingTip(List<Component> info, boolean local, boolean selected, boolean stockUnknown) {
         List<Component> lines = new ArrayList<>();
         lines.add(PriceDisplay.header(unit(), stack.getMaxStackSize(), view.currency).append("  ").append(info.getFirst()));
         for (int i = 1; i < info.size(); i++) {
             if (!info.get(i).getString().isEmpty()) {
                 lines.add(LOT_LABELS.get(i).copy().append(" · ").append(info.get(i)));
             }
+        }
+        if (stockUnknown) {
+            lines.add(text("lot_sign_only.tip").withStyle(ChatFormatting.YELLOW));
         }
         lines.add(text(!local ? "lot_copy.tip" : selected ? "lot_clear.tip" : "lot_highlight.tip"));
         return lines;
@@ -894,6 +900,7 @@ public final class ItemInfoScreen extends Screen {
             return cachedAnchors;
         }
         List<PriceAdvisor.Lot> lots = listings == null ? List.of() : listings.stream()
+                .filter(listing -> listing.count() > 0) // без остатка (только табличка) — не опора для цены
                 .map(listing -> new PriceAdvisor.Lot(listing.price(), listing.count(), Math.max(0, now - listing.lastSeen()),
                         listing.seller().isEmpty() ? null : listing.seller(), false, listing.packSize())).toList();
         var week = stats == null ? null : stats.get(PriceStats.Window.WEEK);
@@ -1135,6 +1142,19 @@ public final class ItemInfoScreen extends Screen {
     private boolean inListingWorld(Listing listing) {
         return minecraft.level != null && PepeLand.isConnected() && listing.world().equals(PepeLand.worldId())
                 && listing.dimension().equals(minecraft.level.dimension().identifier().toString());
+    }
+
+    /** Цена лота, у которого известна только табличка (остаток в бочке — «?»). */
+    private static final int SIGN_ONLY_PRICE = 0xFFFFD27F;
+
+    /** Бочки, которые с модом не открывали, — известна только табличка; count = 0 значит «остаток неизвестен». */
+    private static List<Listing> signOnlyListings(JsonObject json, long now) {
+        List<Listing> out = new ArrayList<>();
+        for (var e : ru.sink_q.ppltrades.price.SignListings.parse(json, now)) {
+            out.add(new Listing(new BlockPos(e.x(), e.y(), e.z()), e.world(), e.dimension(), e.price(), 0,
+                    e.sign(), e.seller(), e.lastSeen(), e.packSize()));
+        }
+        return out;
     }
 
     private boolean overSlider(double x, double y) {
