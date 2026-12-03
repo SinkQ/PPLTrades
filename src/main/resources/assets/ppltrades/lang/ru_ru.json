@@ -592,6 +592,7 @@
   "ppltrades.shop.highlight": "Подсветить",
   "ppltrades.shop.highlight.tooltip": "Подсветить бочку в мире (если вы в торговом мире).",
   "ppltrades.shop.highlight.failed": "Подсветка доступна в мире, где находится бочка.",
+  "ppltrades.shop.highlight.missing": "По этим координатам нет бочки с вашим ником на табличке.",
   "ppltrades.barrel.highlighted": "Бочка %s отмечена.",
   "ppltrades.barrel.highlighted_many": "Отмечено лотов для закупки: %s.",
   "ppltrades.shop.untrack": "Не отслеживать",

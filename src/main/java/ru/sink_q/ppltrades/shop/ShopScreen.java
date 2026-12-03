@@ -19,6 +19,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.Ppltrades;
+import ru.sink_q.ppltrades.SignSearch;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeScreenButton;
 import ru.sink_q.ppltrades.price.PriceApi;
@@ -266,11 +267,12 @@ public final class ShopScreen extends Screen {
     }
 
     private void highlight(ShopData.Barrel b) {
-        if (BarrelHighlight.inCurrentWorld(b.world(), b.dimension())
-                && BarrelHighlight.showOwnBarrel(new BlockPos(b.x(), b.y(), b.z()))) {
-            minecraft.gui.setScreen(null);
-        } else {
+        if (!BarrelHighlight.inCurrentWorld(b.world(), b.dimension())) {
             notice = Component.translatable("ppltrades.shop.highlight.failed");
+        } else if (BarrelHighlight.showOwnBarrel(new BlockPos(b.x(), b.y(), b.z()))) {
+            SignSearch.returnToWorld(this);
+        } else {
+            notice = Component.translatable("ppltrades.shop.highlight.missing");
         }
     }
 

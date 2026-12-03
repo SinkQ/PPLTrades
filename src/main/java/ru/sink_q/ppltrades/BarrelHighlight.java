@@ -33,6 +33,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4fc;
+import ru.sink_q.ppltrades.shop.ShopNotifier;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.function.Predicate;
 
 /**
  * Tracks explicitly selected barrels and draws depth-tested barrels for all search actions.
@@ -78,7 +80,7 @@ public final class BarrelHighlight {
     private static Selection selection;
     private static volatile ShopSet activeShops = new ShopSet(List.of(), 0);
 
-    private record Selection(ClientLevel level, BlockPos barrel, long untilMs, int color, int edgeColor) {}
+    private record Selection(ClientLevel level, BlockPos barrel, long untilMs, int color, int edgeColor, String owner) {}
 
     private record ShopSet(List<ShopTarget> targets, long untilMs) {
     }
@@ -107,7 +109,12 @@ public final class BarrelHighlight {
     }
 
     public static boolean showOwnBarrel(BlockPos pos) {
-        return show(pos, locationMessage(pos), OWN_BARREL_COLOR, OWN_BARREL_EDGE);
+        Minecraft mc = Minecraft.getInstance();
+        String owner = mc.getUser().getName();
+        if (mc.level == null || !canMarkOwnBarrel(mc.level, pos, owner)) {
+            return false;
+        }
+        return show(pos, locationMessage(pos), OWN_BARREL_COLOR, OWN_BARREL_EDGE, owner);
     }
 
     private static Component locationMessage(BlockPos pos) {
@@ -116,15 +123,16 @@ public final class BarrelHighlight {
     }
 
     static boolean show(BlockPos pos, Component message) {
-        return show(pos, message, STANDARD_COLOR, TradeScreenTheme.ACCENT_TEXT);
+        return show(pos, message, STANDARD_COLOR, TradeScreenTheme.ACCENT_TEXT, null);
     }
 
-    private static boolean show(BlockPos pos, Component message, int color, int edgeColor) {
+    private static boolean show(BlockPos pos, Component message, int color, int edgeColor, String owner) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) {
             return false;
         }
-        selection = new Selection(mc.level, pos.immutable(), System.currentTimeMillis() + DURATION_MS, color, edgeColor);
+        selection = new Selection(mc.level, pos.immutable(), System.currentTimeMillis() + DURATION_MS,
+                color, edgeColor, owner);
         SignSearch.notifyHighlight(mc, message);
         return true;
     }
@@ -249,7 +257,8 @@ public final class BarrelHighlight {
     public static Map<BlockPos, Tint> visible(ClientLevel level, Vec3 camera, PpltradesConfig config) {
         Map<BlockPos, Tint> tints = new LinkedHashMap<>();
         long now = System.currentTimeMillis();
-        if (selectedIn(level, now) && isLoadedBarrel(level, selection.barrel())) {
+        if (selectedIn(level, now) && isLoadedBarrel(level, selection.barrel())
+                && (selection.owner() == null || hasOwnedSign(level, selection.barrel(), selection.owner()))) {
             BlockPos barrel = selection.barrel();
             tints.put(barrel, new Tint(barrel, selection.color(), selection.edgeColor()));
         }
@@ -352,6 +361,34 @@ public final class BarrelHighlight {
     }
 
     private static boolean hasMatchingSign(Level level, BlockPos barrel, List<String> advertisedSign) {
+        return hasAttachedSign(level, barrel, sign -> matchesSign(sign, advertisedSign));
+    }
+
+    private static boolean canMarkOwnBarrel(Level level, BlockPos barrel, String owner) {
+        if (!level.hasChunkAt(barrel)) {
+            return true;
+        }
+        if (!isLoadedBarrel(level, barrel)) {
+            return false;
+        }
+        for (Direction direction : Direction.Plane.HORIZONTAL) {
+            if (!level.hasChunkAt(barrel.relative(direction))) {
+                return true;
+            }
+        }
+        return hasOwnedSign(level, barrel, owner);
+    }
+
+    private static boolean hasOwnedSign(Level level, BlockPos barrel, String owner) {
+        return hasAttachedSign(level, barrel, sign -> ShopNotifier.signsMention(
+                List.of(signLines(sign, SignTextSlot.FRONT), signLines(sign, SignTextSlot.BACK)), owner));
+    }
+
+    private static List<String> signLines(SignBlockEntity sign, SignTextSlot side) {
+        return sign.getText(side).getMessages(false).stream().map(Component::getString).toList();
+    }
+
+    private static boolean hasAttachedSign(Level level, BlockPos barrel, Predicate<SignBlockEntity> matches) {
         for (Direction direction : Direction.Plane.HORIZONTAL) {
             BlockPos signPos = barrel.relative(direction);
             if (!level.hasChunkAt(signPos)) {
@@ -366,7 +403,7 @@ public final class BarrelHighlight {
             if (!(blockEntity instanceof SignBlockEntity sign)) {
                 continue;
             }
-            if (matchesSign(sign, advertisedSign)) {
+            if (!sign.isRemoved() && matches.test(sign)) {
                 return true;
             }
         }

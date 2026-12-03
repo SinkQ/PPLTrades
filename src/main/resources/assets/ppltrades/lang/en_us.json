@@ -592,6 +592,7 @@
   "ppltrades.shop.highlight": "Highlight",
   "ppltrades.shop.highlight.tooltip": "Highlight the barrel in the world (when you are in the trading world).",
   "ppltrades.shop.highlight.failed": "You can highlight this barrel in its world.",
+  "ppltrades.shop.highlight.missing": "No barrel with your name on its sign at these coordinates.",
   "ppltrades.barrel.highlighted": "Barrel %s marked.",
   "ppltrades.barrel.highlighted_many": "Marked %s purchase listings.",
   "ppltrades.shop.untrack": "Stop tracking",

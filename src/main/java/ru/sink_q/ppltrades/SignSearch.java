@@ -149,7 +149,7 @@ public final class SignSearch {
         return true;
     }
 
-    static void returnToWorld(Screen origin) {
+    public static void returnToWorld(Screen origin) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.gui.screen() == origin) {
             if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) {
