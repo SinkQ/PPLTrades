@@ -84,7 +84,9 @@ public final class PpltradesConfigScreen extends Screen {
             int left = (width - panelWidth) / 2;
             int right = left + panelWidth;
             int top = (height - panelHeight) / 2;
-            boolean narrow = panelWidth < 590 || panelHeight < 205;
+            int tabCount = Tab.values().length;
+            int sidebarHeight = HEADER_HEIGHT + 2 * SIDEBAR_TOP + tabCount * BUTTON_HEIGHT + (tabCount - 1) * GAP + 1;
+            boolean narrow = panelWidth < 590 || panelHeight < sidebarHeight;
             int sidebarButtonWidth = narrow ? 0 : TradeScreenTheme.sidebarButtonWidth(tabLabelWidth, panelWidth);
             // A preview should never squeeze the actual settings into a sliver.
             int settingsWidth = panelWidth - sidebarButtonWidth - 2 * SIDEBAR_INSET - 2

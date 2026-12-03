@@ -1,0 +1,591 @@
+package ru.sink_q.ppltrades.sign;
+
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import net.minecraft.SharedConstants;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.network.chat.contents.TranslatableContents;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.WallSignBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+import ru.sink_q.ppltrades.BarrelHudHighlight;
+import ru.sink_q.ppltrades.GuiMeshAssertions;
+import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.price.ItemVariants;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public final class SignSearchWorldTest {
+    private static final List<String> BLANK = List.of("", "", "", "");
+    private static BlockState oak;
+    private static BlockState barrelState;
+    private static final ChunkPos CENTER = new ChunkPos(0, 0);
+    private static final BlockPos CAMERA_BLOCK = new BlockPos(0, 60, 0);
+    private static final BarrelContents EMPTY = BarrelContents.UNOBSERVED;
+    private static HolderLookup.Provider registries;
+    private static ItemNameIndex names;
+
+    public static void main(String[] args) {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        registerBeforeItemComponents();
+        oak = Blocks.OAK_WALL_SIGN.defaultBlockState();
+        barrelState = Blocks.BARREL.defaultBlockState();
+        bind(Items.STONE, 64);
+        bind(Items.COBBLESTONE, 64);
+        bind(Items.SNOWBALL, 16);
+        bind(Items.IRON_SWORD, 1);
+        bind(Items.GOLDEN_APPLE, 64);
+        bind(Items.DIAMOND, 64);
+        bind(Items.DIAMOND_BLOCK, 64);
+        bind(Items.POTION, 1);
+        bind(Items.ENCHANTED_BOOK, 1);
+        registries = VanillaRegistries.createWorldLookup();
+        blocks();
+        matching();
+        pricesWithoutService();
+        lifecycleAndRender();
+        stockAndRanking();
+        scannerBudget();
+        changingFastutilChunk();
+    }
+
+    private static void registerBeforeItemComponents() {
+        var diamond = Items.DIAMOND.builtInRegistryHolder();
+        expect(!diamond.areComponentsBound(), "startup fixture must leave item components unbound");
+        SignSearchWorld.register();
+        expect(SignSearchRenderer.OUTLINE_PIPELINE != null, "renderer can initialize before item components load");
+        expect(!diamond.areComponentsBound(), "search registration must work before item components load");
+    }
+
+    private static void bind(Item item, int maxStack) {
+        item.builtInRegistryHolder().bindComponents(DataComponentMap.builder()
+                .set(DataComponents.MAX_STACK_SIZE, maxStack).build());
+    }
+
+    private static void blocks() {
+        BlockPos sign = new BlockPos(4, 70, 5);
+        for (Direction direction : Direction.Plane.HORIZONTAL) {
+            BlockState state = oak.setValue(WallSignBlock.FACING, direction);
+            BlockPos barrel = sign.relative(direction.getOpposite());
+            equal(barrel, SignSearchWorld.attachedBarrel(sign, state, p -> p.equals(barrel) ? barrelState : null),
+                    "attachment " + direction);
+            equal(null, SignSearchWorld.attachedBarrel(sign, state,
+                    p -> p.equals(sign.relative(direction)) ? barrelState : Blocks.STONE.defaultBlockState()),
+                    "barrel beside a sign on an unrelated wall");
+            equal(null, SignSearchWorld.attachedBarrel(sign, state, p -> null), "unloaded support");
+        }
+        for (var block : List.of(Blocks.OAK_SIGN, Blocks.BIRCH_WALL_SIGN, Blocks.OAK_WALL_HANGING_SIGN)) {
+            equal(null, SignSearchWorld.attachedBarrel(sign, block.defaultBlockState(), p -> barrelState),
+                    "exact sign type " + block);
+        }
+        equal(null, SignSearchWorld.attachedBarrel(sign, oak, p -> Blocks.CHEST.defaultBlockState()),
+                "exact support type");
+    }
+
+    private static void matching() {
+        equal(null, SignSearchSession.text(" \u2003 "), "empty Unicode query");
+        var text = SignSearchSession.text("лишнее\u2003БЕРЁЗА [x+]");
+        expect(text.test("Дикая бере\u0308за") && text.test("литерал [x+]") && !text.test("xxx x+"),
+                "free text is literal, Unicode-normalized and matches any word");
+        var mask = SignSearchSession.mask("(?iuU)(?<!\\p{L})редстоун\\s+блок(?!\\p{L})");
+        BlockPos barrel = new BlockPos(0, 4, 0);
+        var board = oak.getShape(EmptyBlockGetter.INSTANCE, barrel).bounds();
+        var back = List.of("РЕДСТОУН", "БЛОК", "1 ст - 3 алм", "");
+        equal(back, SignSearchSession.matchingSide(mask, new SignSearchSession.Candidate(barrel, board, BLANK, back, EMPTY)),
+                "empty front, wrapped match on the back");
+        equal(null, SignSearchSession.matchingSide(mask, new SignSearchSession.Candidate(barrel,
+                board, List.of("редстоун"), List.of("блок"), EMPTY)), "do not concatenate the two sides");
+        equal(null, SignSearchSession.matchingSide(SignSearchSession.mask(".*"),
+                new SignSearchSession.Candidate(barrel, board, BLANK, BLANK, EMPTY)), "blank sides must not match");
+    }
+
+    private static void pricesWithoutService() {
+        PpltradesConfig config = PpltradesConfig.get();
+        config.apiUrl = "";
+        config.collectPrices = false;
+        config.signHints = false;
+        config.signSearchAliases = Map.of("minecraft:stone", List.of("серый товар"));
+        names = SignNames.searchIndex(registries, config.signSearchAliases);
+        expect(names.size() > 0, "offline item-name index");
+
+        price("Stone", "1 ст - 3 алм", EMPTY, PriceUnit.AUTO, "3", 64);
+        price("серый товар", "3 diamonds / stack", EMPTY, PriceUnit.AUTO, "3", 64);
+        price("Snowball", "стак - 2 алмаза", EMPTY, PriceUnit.AUTO, "2", 16);
+        price("Iron Sword", "1 стак - 3 алм", EMPTY, PriceUnit.STACK, "3", 1);
+        for (PriceUnit mode : PriceUnit.values()) {
+            price("Iron Sword", "2 шт - 1 алм", EMPTY, mode, "0,5", 1);
+        }
+        price("Stone", "32 шт - 40 алм", EMPTY, PriceUnit.AUTO, "1,25", 1);
+        price("Stone", "32 шт - 40 алм", EMPTY, PriceUnit.STACK, "80", 64);
+        price("Stone", "40 алм - 32 шт", EMPTY, PriceUnit.PIECE, "1,25", 1);
+        price("Stone", "64 - 80 алм", EMPTY, PriceUnit.PIECE, "1,25", 1);
+        price("Stone", "64 шт - 63 алм", EMPTY, PriceUnit.AUTO, "63", 64);
+        price("Stone", "64 шт - 64 алм", EMPTY, PriceUnit.AUTO, "1", 1);
+        price("Stone", "64 шт - 80 алм", EMPTY, PriceUnit.AUTO, "1,25", 1);
+        price("Stone", "1 шт - 1 аб", EMPTY, PriceUnit.AUTO, "9", 1);
+        price("Stone", "3 алм", EMPTY, PriceUnit.PIECE, "3", 1);
+
+        var observed = BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 32),
+                new ItemStack(Items.STONE, 32), new ItemStack(Items.STONE, 10),
+                new ItemStack(Items.GOLDEN_APPLE, 64), new ItemStack(Items.GOLDEN_APPLE, 64),
+                new ItemStack(Items.DIAMOND, 64), new ItemStack(Items.DIAMOND_BLOCK, 64)));
+        equal(32, observed.products().get("stone").slotSize(), "slot learned for the named item only");
+        equal(74, observed.products().get("stone").count(), "observed number of stones");
+        expect(!observed.products().containsKey("diamond") && !observed.products().containsKey("diamond_block"),
+                "payment cannot be used as evidence for the product");
+        var offer = price("Stone", "слот - 40 алм", observed, PriceUnit.PIECE, "1,25", 1);
+        expect(offer.product().icon().is(Items.STONE), "dominant golden apple decoration replaced the named product");
+        var fullSlot = BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 64),
+                new ItemStack(Items.STONE, 64)));
+        price("Stone", "80 алм / сл", fullSlot, PriceUnit.PIECE, "1,25", 1);
+        for (String invalid : List.of("слот - 40 алм", "1 шт - 3", "0 шт - 3 алм", "0,5 шт - 1 алм",
+                "1 шт - 1,25 алм", "1 шт - 0 алм", "1 шт - 100001 алм")) {
+            equal(null, resolve(List.of("Stone", invalid), EMPTY), invalid);
+        }
+        equal(null, resolve(List.of("Stone", "1 ст - 3 алм", "1 ст - 4 алм"), EMPTY), "prices conflict by line");
+        equal(null, resolve(List.of("Stone", "1 ст - 3 алм / 1 ст - 4 алм"), EMPTY), "prices conflict on one line");
+        equal(null, resolve(List.of("Unrecognizable wares", "1 шт - 3 алм"), observed), "unconfirmed item");
+        equal(null, resolve(List.of("1 шт - 3 алм"), observed), "no name and multiple local products");
+        equal("stone", resolve(List.of("1 шт - 3 алм"), fullSlot).product().key(), "single local product");
+        equal("ppltrades.sign_search.unknown_price",
+                ((TranslatableContents) SignSearchOffer.label(null, PriceUnit.AUTO, '.').accessibleText().getContents()).getKey(),
+                "unrecognized price status");
+
+        var variant = price("Potion of Swiftness 2", "1 шт - 3 алм", EMPTY, PriceUnit.AUTO, "3", 1);
+        equal("potion@strong_swiftness", ItemVariants.priceKey(variant.product().icon()), "the label icon keeps the potion variant");
+        var normalPotion = SignNames.variantIcon("potion@swiftness", registries);
+        var observedPotions = BarrelContents.read(new SimpleContainer(variant.product().icon(), normalPotion));
+        equal(2, observedPotions.products().size(), "same base item is kept in separate observed variants");
+        if (registries.lookup(Registries.ENCHANTMENT).isPresent()) {
+            var book = price("Mending", "3 алм", EMPTY, PriceUnit.AUTO, "3", 1);
+            equal("enchanted_book@mending=1", ItemVariants.priceKey(book.product().icon()), "unobserved enchantment icon");
+        }
+        var line = SignSearchRenderer.PriceLine.measure(16, 25);
+        expect(line.diamondIcon() < line.price() && line.price() < line.quantity() && line.quantity() < line.itemIcon(),
+                "label order: diamond icon, price, dash and quantity, product icon");
+        var readable = (TranslatableContents) SignSearchOffer.label(offer, PriceUnit.PIECE, ',').accessibleText().getContents();
+        equal(List.of("1,25", 1, SignNames.displayName("stone")), List.of(readable.getArgs()),
+                "the text label names the item and places price before quantity");
+        config.collectPrices = true;
+        expect(names == SignNames.searchIndex(registries, config.signSearchAliases), "the local index ignores price collection");
+        price("Stone", "1 ст - 3 алм", EMPTY, PriceUnit.AUTO, "3", 64);
+    }
+
+    private static SignSearchOffer price(String item, String inscription, BarrelContents contents,
+                                        PriceUnit unit, String diamonds, int quantity) {
+        var offer = resolve(List.of(item, inscription, "", ""), contents);
+        expect(offer != null, "could not read " + item + " / " + inscription + " / "
+                + names.search(item, false, null, 6));
+        var label = SignSearchOffer.label(offer, unit, ',');
+        equal(quantity, label.quantity(), item + " / " + inscription + " quantity");
+        equal(diamonds, label.diamonds(), item + " / " + inscription + " price");
+        expect(label.item() == offer.product().icon(), "the label must keep the resolved icon");
+        return offer;
+    }
+
+    private static SignSearchOffer resolve(List<String> lines, BarrelContents contents) {
+        return inspect(lines, contents).offer();
+    }
+
+    private static SignSearchOffer.Listing inspect(List<String> lines, BarrelContents contents) {
+        return SignSearchOffer.inspect(lines, contents, name -> SignProduct.search(name, names, contents, registries));
+    }
+
+    private static void lifecycleAndRender() {
+        Fixture f = new Fixture();
+        expect(f.session.start(f.world, SignSearchSession.text("stone")), "start succeeds with zero results");
+        f.tick(PriceUnit.AUTO);
+        equal(List.of(), f.session.snapshot(f.world), "empty result");
+        BlockPos sign = new BlockPos(0, 60, 10);
+        BlockPos barrel = sign.north();
+        BlockPos neighboringSign = barrel.east();
+        f.supports.put(barrel, barrelState);
+        f.sign(sign, Direction.SOUTH, List.of("Iron Sword", "1 шт - 2 алм", "OtherSeller"),
+                List.of("Stone", "1 ст - 3 алм", "☀ MarketUser7 / SecondSeller ☀"));
+        f.sign(neighboringSign, Direction.EAST, List.of("Cobblestone", "1 ст - 8 алм"), BLANK);
+        f.session.chunkChanged(f.world, CENTER, false);
+        f.tick(PriceUnit.AUTO);
+        equal("3", f.label(sign).diamonds(), "only the matching back supplies the price");
+        equal("MarketUser7", f.marker(sign).seller(), "the first valid seller comes from the matching side");
+        equal("8", f.label(neighboringSign).diamonds(), "another sign on the same barrel has its own price");
+        equal(null, f.marker(neighboringSign).seller(), "a sign without a seller keeps a price-only panel");
+        f.tick(PriceUnit.PIECE);
+        equal(1, f.label(sign).quantity(), "changing priceUnit updates an active search");
+        equal("0,047", f.label(sign).diamonds(), "reformatted immediately");
+        f.tick(PriceUnit.STACK);
+        equal("3", f.label(sign).diamonds(), "STACK restores a whole stack while the session is active");
+
+        f.sign(sign, Direction.SOUTH, BLANK, List.of("Stone", "1 ст - 4 алм"));
+        f.cycle();
+        equal("4", f.label(sign).diamonds(), "changed sign text");
+        Vec3 camera = new Vec3(0.5, 60.5, 0);
+        var projection = new Matrix4f().perspective((float) Math.toRadians(70), 1.5f, 0.05f, 100, true).rotateY((float) Math.PI);
+        var frame = new SignSearchGeometry.Frame(camera, projection, 320, 240);
+        var barrels = new BarrelHudHighlight.Frame(camera, projection, 320, 240);
+        var marker = f.marker(sign);
+        var visibleBarrel = SignSearchRenderer.project(frame, barrels, marker, f, false, false, true);
+        expect(visibleBarrel != null && visibleBarrel.barrel() != null && visibleBarrel.panel() == null,
+                "looking from behind the barrel hides its sign panel but retains the barrel highlight");
+        var before = f.session.snapshot(f.world);
+        f.supports.put(new BlockPos(0, 60, 4), Blocks.OBSIDIAN.defaultBlockState());
+        f.cycle();
+        equal(before, f.session.snapshot(f.world), "a wall only affects rendering, not the search snapshot");
+        var cell = SignSearchRenderer.project(frame, barrels, marker, f, false, true, true);
+        equal("4", cell.marker().label().diamonds(), "price behind the wall");
+        expect(cell.panel() != null && cell.barrel() != null && cell.corners().isEmpty(),
+                "the new mode draws a panel and a barrel highlight through the wall when enabled");
+        equal(null, SignSearchRenderer.project(frame, barrels, marker, f, false, false, true),
+                "one wall hides both the panel and the barrel highlight when through-block rendering is off");
+        var classic = SignSearchRenderer.project(frame, barrels, marker, f, true, true, true);
+        expect(classic.corners().size() == 8 && classic.anchor() != null && classic.panel() == null
+                && classic.barrel() == null, "classic mode draws corners and a price anchor over the sign");
+        equal(null, SignSearchRenderer.project(frame, barrels, marker, f, true, false, true),
+                "one wall hides the classic corners and price when through-block rendering is off");
+        var noBarrelGlow = SignSearchRenderer.project(frame, barrels, marker, f, false, true, false);
+        expect(noBarrelGlow.panel() != null && noBarrelGlow.barrel() == null,
+                "switching off highlights leaves the modern panel");
+        var noSignCorners = SignSearchRenderer.project(frame, barrels, marker, f, true, true, false);
+        expect(noSignCorners.anchor() != null && noSignCorners.corners().isEmpty(),
+                "switching off highlights leaves the classic price");
+
+        f.supports.put(new BlockPos(0, 60, 14), Blocks.OBSIDIAN.defaultBlockState());
+        var sideCamera = new Vec3(-0.1, 60.5, 17);
+        var frontProjection = new Matrix4f().perspective((float) Math.toRadians(70), 1.5f, 0.05f, 100, true);
+        var sideFrame = new SignSearchGeometry.Frame(sideCamera, frontProjection, 320, 240);
+        var sideBarrels = new BarrelHudHighlight.Frame(sideCamera, frontProjection, 320, 240);
+        var partiallyVisible = SignSearchRenderer.project(sideFrame, sideBarrels, marker, f, false, false, true);
+        expect(partiallyVisible != null && partiallyVisible.panel() != null && partiallyVisible.barrel() != null,
+                "a wall across the center does not hide a partially visible sign or barrel");
+        var partialClassic = SignSearchRenderer.project(sideFrame, sideBarrels, marker, f, true, false, true);
+        expect(partialClassic != null && partialClassic.anchor() != null && partialClassic.corners().size() == 4,
+                "classic mode retains the price and the two exposed corners of a partially covered sign");
+        var viewport = new ScreenRectangle(0, 0, 320, 240);
+        GuiMeshAssertions.frontFacingQuads(new SignSearchRenderer.Outline(classic.corners(), 0xFF91F4DB, true,
+                viewport, viewport), 16);
+        GuiMeshAssertions.frontFacingQuads(new SignSearchRenderer.Outline(classic.corners(), 0x4C8D9A9F, false,
+                viewport, viewport), 8);
+        GuiMeshAssertions.frontFacingQuads(cell.barrel(), cell.barrel().polygon().size() * 2 - 2);
+        var board = cell.marker().board();
+        equal(1.0, board.bounds().getXsize(), "width of the actual sign board");
+        equal(0.5, board.bounds().getYsize(), "height of the actual sign board");
+        equal(board.bounds().maxZ, board.surface(0, 0).z, "panel on the outward board face");
+        expect(SignSearchRenderer.OUTLINE_PIPELINE.getDepthStencilState() == null, "GUI pipeline has no depth state");
+        geometry(camera, projection, cell);
+
+        f.supports.put(barrel, Blocks.STONE.defaultBlockState());
+        f.cycle();
+        equal(List.of(), f.session.snapshot(f.world), "both signs removed after barrel replacement");
+        f.supports.put(barrel, barrelState);
+        f.sign(sign, Direction.SOUTH, BLANK, List.of("Stone", "slot - 3 diamonds"));
+        f.cycle();
+        expect(!f.label(sign).priced(), "unknown price retains its marker");
+        f.sign(sign, Direction.SOUTH, BLANK, List.of("Wool", "1 ст - 3 алм"));
+        f.cycle();
+        equal(1, f.session.snapshot(f.world).size(), "text no longer matches");
+        f.chunks.remove(CENTER);
+        f.session.chunkChanged(f.world, CENTER, true);
+        equal(List.of(), f.session.snapshot(f.world), "chunk unload removes the marker immediately");
+
+        BlockPos across = new BlockPos(15, 60, 10);
+        BlockPos support = across.east();
+        f.supports.put(support, barrelState);
+        f.sign(across, Direction.WEST, List.of("Stone", "1 ст - 2 алм"), BLANK);
+        f.session.chunkChanged(f.world, CENTER, false);
+        f.tick(PriceUnit.AUTO);
+        equal("2", f.label(across).diamonds(), "sign supported across a chunk boundary");
+        f.supports.remove(support);
+        f.session.chunkChanged(f.world, ChunkPos.containing(support), true);
+        equal(List.of(), f.session.snapshot(f.world), "support chunk unload removes neighbor");
+
+        expect(f.session.start(f.world, SignSearchSession.mask("stone")), "item mask starts the local search");
+        equal(List.of(), f.session.snapshot(f.world), "replacement session clears the previous result");
+        f.supports.put(support, barrelState);
+        f.sign(across, Direction.WEST, List.of("stone", "1 ст - 2 алм"), BLANK);
+        f.tick(PriceUnit.AUTO);
+        equal("2", f.label(across).diamonds(), "item search is independent of the command handler");
+        f.session.clear();
+        equal(List.of(), f.session.snapshot(f.world), "explicit clear");
+        f.session.start(f.world, SignSearchSession.text("stone"));
+        f.tick(PriceUnit.AUTO);
+        f.session.changeWorld(new Object());
+        expect(!f.session.active(f.world) && f.session.snapshot(f.world).isEmpty(), "client level change");
+        f.session.start(f.world, SignSearchSession.text("stone"));
+        f.tick(PriceUnit.AUTO);
+        f.session.changeWorld(null);
+        expect(!f.session.active(f.world) && f.session.snapshot(f.world).isEmpty(), "disconnect");
+    }
+
+    private static void geometry(Vec3 camera, Matrix4f projection, SignSearchGeometry.Projected example) {
+        var label = example.marker().label();
+        var frame = new SignSearchGeometry.Frame(camera, projection, 320, 240);
+        var barrels = new BarrelHudHighlight.Frame(camera, projection, 320, 240);
+        var left = marker(new BlockPos(-1, 60, 10), label, SignSearchSession.Style.STANDARD);
+        var right = marker(new BlockPos(1, 60, 10), label, SignSearchSession.Style.STANDARD);
+        equal(List.of(left), frame.visible(List.of(right, left), 1, marker -> frame.classic(marker, true, corner -> true)).stream()
+                        .map(SignSearchGeometry.Projected::marker).toList(),
+                "stable tie at limit");
+        var rear = marker(new BlockPos(0, 60, -8), label, SignSearchSession.Style.STANDARD);
+        var outsideScreen = marker(new BlockPos(20, 60, 8), label, SignSearchSession.Style.STANDARD);
+        var outsideRange = marker(new BlockPos(0, 60, 70), label, SignSearchSession.Style.STANDARD);
+        equal(List.of(), frame.visible(List.of(rear, outsideScreen, outsideRange), 48,
+                        marker -> frame.classic(marker, true, corner -> true)),
+                "behind camera, outside frame and out of range");
+
+        var close = marker(new BlockPos(0, 60, 9), label, SignSearchSession.Style.STANDARD);
+        var farther = marker(new BlockPos(0, 60, 10), label, SignSearchSession.Style.CHEAPEST);
+        equal(farther, frame.visible(List.of(close, farther), 1, marker -> frame.classic(marker, true, corner -> true))
+                        .getFirst().marker(),
+                "cheapest visible result retains its highlight when the budget is used");
+        var overlap = frame.visible(List.of(farther, close), 48,
+                marker -> SignSearchRenderer.project(frame, barrels, marker, EmptyBlockGetter.INSTANCE, false, true, true));
+        equal(List.of(close, farther), overlap.stream().map(SignSearchGeometry.Projected::marker).toList(),
+                "nearest first, both geometries retained");
+        expect(overlap.getFirst().panel().bounds().width() > overlap.getLast().panel().bounds().width(),
+                "distant panels shrink with world perspective");
+
+        var bobbed = new Matrix4f().translation(0.025f, -0.02f, 0).mul(projection);
+        var movedFrame = new SignSearchGeometry.Frame(camera.add(0.15, 0, 0), bobbed, 320, 240);
+        checkPanel(movedFrame, close.board());
+        var oblique = new SignSearchGeometry.Frame(camera.add(3, 0.6, 0),
+                new Matrix4f(projection).rotateY(0.18f), 320, 240);
+        checkPanel(oblique, close.board());
+        var fromOtherSide = new SignSearchGeometry.Frame(camera.add(0, 0, 18),
+                new Matrix4f().perspective((float) Math.toRadians(70), 1.5f, 0.05f, 100, true), 320, 240);
+        checkPanel(fromOtherSide, close.board());
+        expect(fromOtherSide.panel(close.board()).reverse() != frame.panel(close.board()).reverse(),
+                "the opposite face reads normally on the same fixed surface");
+        var empty = SignSearchRenderer.project(frame, barrels, marker(close.pos(), label, SignSearchSession.Style.EMPTY),
+                EmptyBlockGetter.INSTANCE, false, true, true);
+        expect(empty != null && empty.panel() == null && empty.barrel() != null,
+                "an empty barrel keeps a muted barrel highlight in the new mode");
+    }
+
+    private static void checkPanel(SignSearchGeometry.Frame frame, SignSearchGeometry.Board board) {
+        var panel = frame.panel(board);
+        expect(panel != null, "the panel is visible");
+        var themeSurface = panel.surface(0xFF303035);
+        equal(panel.point(7, 4), themeSurface.getFirst().topLeft(), "the panel uses the theme's two-pixel top corner");
+        var viewport = new ScreenRectangle(0, 0, 320, 240);
+        GuiMeshAssertions.frontFacingQuads(new SignSearchRenderer.PanelFill(themeSurface, panel.bounds(), viewport), 13);
+        var price = panel.rowPose(62, 16, 15);
+        var seller = panel.rowPose(125, 9, 33);
+        expect(price.determinant() > 0 && seller.determinant() > 0, "rows share the panel's readable orientation");
+        var priceLeft = price.transformPosition(new org.joml.Vector2f(0, 8));
+        var expectedLeft = panel.point(17, 15);
+        expect(Math.abs(priceLeft.x - expectedLeft.x()) < 0.001f && Math.abs(priceLeft.y - expectedLeft.y()) < 0.001f,
+                "price is attached to the top row even when the camera moves");
+        var sellerRight = seller.transformPosition(new org.joml.Vector2f(125, 4.5f));
+        var expectedRight = panel.point(87, 33);
+        expect(Math.abs(sellerRight.x - expectedRight.x()) < 0.001f && Math.abs(sellerRight.y - expectedRight.y()) < 0.001f,
+                "a long seller row stays inside the lower band");
+    }
+
+    private static SignSearchSession.Marker marker(BlockPos pos, SignSearchOffer.Label label, SignSearchSession.Style style) {
+        var state = oak.setValue(WallSignBlock.FACING, Direction.SOUTH);
+        var bounds = state.getShape(EmptyBlockGetter.INSTANCE, pos).bounds().move(pos);
+        return new SignSearchSession.Marker(pos, pos.north(), SignSearchGeometry.board(bounds, pos, pos.north()),
+                label, style, null);
+    }
+
+    private static void stockAndRanking() {
+        var fixture = new Fixture();
+        var first = new BlockPos(0, 60, 5);
+        var second = new BlockPos(0, 60, 9);
+        var distant = new BlockPos(0, 60, 66);
+        fixture.supports.put(first.north(), barrelState);
+        fixture.supports.put(second.north(), barrelState);
+        fixture.supports.put(distant.north(), barrelState);
+        fixture.sign(first, Direction.SOUTH, List.of("Stone", "1 шт - 2 алм"), BLANK);
+        fixture.sign(second, Direction.SOUTH, List.of("Stone", "1 ст - 8 алм"), BLANK);
+        fixture.sign(distant, Direction.SOUTH, List.of("Stone", "1 ст - 9 алм"), BLANK);
+        var target = new ItemStack(Items.STONE, 32);
+        fixture.session.start(fixture.world, SignSearchSession.mask("Stone"), target);
+        target.setCount(0);
+        expect(fixture.session.itemSummary(fixture.world).item().is(Items.STONE), "summary retains the searched item");
+        lotCounts(fixture, 0, 0);
+        equal(null, fixture.session.itemSummary(new Object()), "another world cannot see search counts");
+        fixture.tick(PriceUnit.STACK);
+        lotCounts(fixture, 2, 0);
+        equal(SignSearchSession.Style.STANDARD, fixture.marker(first).style(), "unchecked stock stays visible");
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "compare payment per item, not per lot");
+        fixture.tick(PriceUnit.PIECE);
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "priceUnit does not affect the winner");
+
+        fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(
+                new ItemStack(Items.DIAMOND, 12), new ItemStack(Items.GOLDEN_APPLE))));
+        fixture.session.chunkChanged(fixture.world, CENTER, false);
+        fixture.tick(PriceUnit.AUTO);
+        equal(SignSearchSession.Style.EMPTY, fixture.marker(second).style(), "payment and decor do not count as stock");
+        lotCounts(fixture, 1, 1);
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(first).style(), "confirmed missing stock leaves the ranking");
+        fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 32))));
+        fixture.session.chunkChanged(fixture.world, CENTER, false);
+        fixture.tick(PriceUnit.AUTO);
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "stock observed again restores the result");
+        lotCounts(fixture, 2, 0);
+
+        fixture.sign(second, Direction.SOUTH, List.of("Stone", "слот - 8 алм"), BLANK);
+        fixture.session.chunkChanged(fixture.world, CENTER, false);
+        fixture.tick(PriceUnit.AUTO);
+        expect(!fixture.label(second).priced(), "unknown price selects the cross, outside the ranking");
+        lotCounts(fixture, 2, 0);
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(first).style(), "unknown prices are excluded");
+        fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(27)));
+        fixture.session.chunkChanged(fixture.world, CENTER, false);
+        fixture.tick(PriceUnit.AUTO);
+        equal(SignSearchSession.Style.EMPTY, fixture.marker(second).style(), "the observed empty barrel also suppresses the cross");
+        fixture.cycle();
+        fixture.marker(distant);
+        lotCounts(fixture, 1, 1);
+        fixture.chunks.remove(CENTER);
+        fixture.session.chunkChanged(fixture.world, CENTER, true);
+        lotCounts(fixture, 0, 0);
+        fixture.session.start(fixture.world, SignSearchSession.text("stone"));
+        equal(null, fixture.session.itemSummary(fixture.world), "text search has no selected item");
+        fixture.session.start(fixture.world, SignSearchSession.mask("Stone"), new ItemStack(Items.STONE));
+        fixture.session.clear();
+        equal(null, fixture.session.itemSummary(fixture.world), "clearing the search removes the summary");
+    }
+
+    private static void lotCounts(Fixture fixture, int found, int empty) {
+        var summary = fixture.session.itemSummary(fixture.world);
+        equal(found, summary.found(), "lots with stock or without a stock observation");
+        equal(empty, summary.empty(), "lots observed without the product");
+    }
+
+    private static void scannerBudget() {
+        var session = new SignSearchSession();
+        var world = new Object();
+        session.start(world, SignSearchSession.text("stone"));
+        List<BlockPos> positions = new ArrayList<>();
+        for (int i = 0; i < 80; i++) {
+            positions.add(new BlockPos(0, i, 0));
+        }
+        int[] reads = {0};
+        var view = new SignSearchSession.ChunkView(positions, positions, p -> { reads[0]++; return null; });
+        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, '.');
+        equal(SignSearchSession.ENTITIES_PER_TICK, reads[0], "first tick is bounded");
+        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, '.');
+        equal(80, reads[0], "next tick resumes where it stopped");
+    }
+
+    private static void changingFastutilChunk() {
+        var fixture = new Fixture();
+        var signs = new Object2ObjectOpenHashMap<BlockPos, FakeSign>();
+        fixture.chunks.put(CENTER, signs);
+        for (int i = 0; i < 80; i++) {
+            BlockPos sign = new BlockPos(0, i, 6);
+            fixture.supports.put(sign.north(), barrelState);
+            fixture.sign(sign, Direction.SOUTH, List.of("Stone", "1 ст - 3 алм"), BLANK);
+        }
+        fixture.session.start(fixture.world, SignSearchSession.text("stone"));
+        fixture.tick(PriceUnit.AUTO);
+        equal(List.of(), fixture.session.snapshot(fixture.world), "dense chunk scan is still in progress");
+
+        // A block update mutates the same fastutil map while the chunk stays loaded.
+        signs.clear();
+        BlockPos newSign = new BlockPos(1, 60, 6);
+        fixture.supports.put(newSign.north(), barrelState);
+        fixture.sign(newSign, Direction.SOUTH, List.of("Stone", "1 ст - 4 алм"), BLANK);
+        fixture.tick(PriceUnit.AUTO);
+        equal(List.of(), fixture.session.snapshot(fixture.world), "removed signs from a previous batch cannot reappear");
+        fixture.cycle();
+        var markers = fixture.session.snapshot(fixture.world);
+        equal(List.of(newSign), markers.stream().map(SignSearchSession.Marker::pos).toList(),
+                "rescan discovers a sign added after the original snapshot");
+        equal("4", fixture.label(newSign).diamonds(), "new sign is read from the live chunk");
+    }
+
+    private record FakeSign(BlockState state, List<String> front, List<String> back) {}
+
+    private static final class Fixture implements BlockGetter {
+        final Object world = new Object();
+        final SignSearchSession session = new SignSearchSession();
+        final Map<BlockPos, BlockState> supports = new HashMap<>();
+        final Map<BlockPos, BarrelContents> observations = new HashMap<>();
+        final Map<ChunkPos, Map<BlockPos, FakeSign>> chunks = new HashMap<>();
+
+        @Override public BlockState getBlockState(BlockPos pos) {
+            return supports.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+        }
+
+        @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+        @Override public FluidState getFluidState(BlockPos pos) { return getBlockState(pos).getFluidState(); }
+        @Override public int getHeight() { return 384; }
+        @Override public int getMinY() { return -64; }
+
+        void sign(BlockPos pos, Direction facing, List<String> front, List<String> back) {
+            chunks.computeIfAbsent(ChunkPos.containing(pos), ignored -> new HashMap<>())
+                    .put(pos, new FakeSign(oak.setValue(WallSignBlock.FACING, facing), front, back));
+        }
+
+        void tick(PriceUnit unit) {
+            session.tick(world, CAMERA_BLOCK, this::view, SignSearchWorldTest::inspect, names, unit, ',');
+        }
+
+        void cycle() {
+            for (int i = 0; i < 32; i++) {
+                tick(PriceUnit.AUTO);
+            }
+        }
+
+        SignSearchOffer.Label label(BlockPos pos) {
+            return marker(pos).label();
+        }
+
+        SignSearchSession.Marker marker(BlockPos pos) {
+            return session.snapshot(world).stream().filter(marker -> marker.pos().equals(pos))
+                    .findFirst().orElseThrow(() -> new AssertionError("Missing marker " + pos));
+        }
+
+        private SignSearchSession.ChunkView view(ChunkPos pos) {
+            var chunk = chunks.get(pos);
+            return chunk == null ? null : new SignSearchSession.ChunkView(chunk, chunk.keySet(), p -> {
+                var sign = chunk.get(p);
+                if (sign == null) {
+                    return null;
+                }
+                BlockPos barrel = SignSearchWorld.attachedBarrel(p, sign.state(), supports::get);
+                var board = sign.state().getShape(EmptyBlockGetter.INSTANCE, p).bounds().move(p);
+                return barrel == null ? null : new SignSearchSession.Candidate(barrel, board,
+                        sign.front(), sign.back(), observations.getOrDefault(barrel, EMPTY));
+            });
+        }
+    }
+
+    private static void equal(Object expected, Object actual, String scenario) {
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError(scenario + ": expected " + expected + ", got " + actual);
+        }
+    }
+
+    private static void expect(boolean condition, String scenario) {
+        if (!condition) {
+            throw new AssertionError(scenario);
+        }
+    }
+}

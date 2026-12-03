@@ -31,9 +31,6 @@ public final class SignHints {
 
     public static void register() {
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
-            if (active(client)) {
-                BarrelMemory.onScreenOpened(client, screen);
-            }
             if (screen instanceof AbstractSignEditScreen signScreen) {
                 attach(client, signScreen);
             }

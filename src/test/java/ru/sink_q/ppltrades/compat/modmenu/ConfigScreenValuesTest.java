@@ -67,7 +67,7 @@ public final class ConfigScreenValuesTest {
         config.apiUrl = "https://previous.example.org";
         config.signSearchAliases = aliases;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 35 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 40 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
@@ -111,11 +111,29 @@ public final class ConfigScreenValuesTest {
         }
         verifyPreview(draft, config);
         verifyLegacyNetworkValues();
+        verifyBarrelTabs();
         verifyViewport();
         verifyHeaderLayout();
         verifySettingAlignment();
         verifyInputGeometry();
         verifyDropdownWidth();
+    }
+
+    private static void verifyBarrelTabs() {
+        var expected = Map.of(
+                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "aliases"),
+                Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
+                        "shop_notifications", "shop_undercut_alerts"),
+                Tab.DEALS, List.of("deal_hints", "deal_panel_style"));
+        expected.forEach((tab, keys) -> {
+            var actual = SETTINGS.stream().filter(setting -> setting.tab() == tab).map(Setting::key).toList();
+            if (!actual.equals(keys)) {
+                throw new AssertionError("Unexpected settings on " + tab + " tab: " + actual);
+            }
+        });
+        if (!PpltradesConfigScreen.Layout.forScreen(854, 240, 110, false).narrow()) {
+            throw new AssertionError("A short, wide window must use the tab dropdown to fit all categories");
+        }
     }
 
     private static void verifyLegacyNetworkValues() {

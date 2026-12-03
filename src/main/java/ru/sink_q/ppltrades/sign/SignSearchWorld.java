@@ -1,0 +1,189 @@
+package ru.sink_q.ppltrades.sign;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.state.GameRenderState;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.WallSignBlock;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignTextSlot;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import org.joml.Matrix4fc;
+import ru.sink_q.ppltrades.BarrelHighlight;
+import ru.sink_q.ppltrades.Ppltrades;
+import ru.sink_q.ppltrades.PpltradesConfig;
+
+import java.text.DecimalFormatSymbols;
+import java.util.List;
+import java.util.Locale;
+import java.util.function.Function;
+
+public final class SignSearchWorld {
+    private static final SignSearchSession SESSION = new SignSearchSession();
+    private static KeyMapping modeKey;
+    private static KeyMapping throughBlocksKey;
+    private static KeyMapping highlightsKey;
+    private static boolean mainPlusDown;
+
+    private SignSearchWorld() {}
+
+    public static void register() {
+        BarrelMemory.register();
+        ClientTickEvents.END_CLIENT_TICK.register(SignSearchWorld::tick);
+        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((mc, level) -> SESSION.changeWorld(level));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, mc) -> clear());
+        ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> SESSION.chunkChanged(level, chunk.getPos(), false));
+        ClientChunkEvents.CHUNK_UNLOAD.register((level, chunk) -> SESSION.chunkChanged(level, chunk.getPos(), true));
+    }
+
+    public static void registerControls() {
+        modeKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_mode",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_LBRACKET, Ppltrades.KEY_CATEGORY));
+        throughBlocksKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_through_blocks",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_RBRACKET, Ppltrades.KEY_CATEGORY));
+        highlightsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_highlights",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_ADD, Ppltrades.KEY_CATEGORY));
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            boolean changeMode = togglePressed(modeKey) && SESSION.active(mc.level);
+            boolean changeVisibility = togglePressed(throughBlocksKey);
+            boolean mainPlus = highlightsKey.isDefault() && InputConstants.isKeyDown(InputConstants.KEY_EQUALS)
+                    && (InputConstants.isKeyDown(InputConstants.KEY_LSHIFT) || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT));
+            boolean changeHighlights = togglePressed(highlightsKey) || mainPlus && !mainPlusDown;
+            mainPlusDown = mainPlus;
+            if ((SESSION.active(mc.level) || BarrelHighlight.hasSelection(mc.level))
+                    && mc.gui.screen() == null && mc.gui.overlay() == null
+                    && (changeMode || changeVisibility || changeHighlights)) {
+                var config = PpltradesConfig.get();
+                config.signSearchClassicMode ^= changeMode;
+                config.signSearchThroughBlocks ^= changeVisibility;
+                config.signSearchHighlights ^= changeHighlights;
+                PpltradesConfig.save();
+            }
+        });
+    }
+
+    private static boolean togglePressed(KeyMapping key) {
+        boolean toggle = false;
+        while (key.consumeClick()) {
+            toggle = !toggle;
+        }
+        return toggle;
+    }
+
+    public static boolean startMask(Minecraft mc, String mask, ItemStack item) {
+        return SESSION.start(mc.level, SignSearchSession.mask(mask), item);
+    }
+
+    public static boolean startText(Minecraft mc, String text) {
+        return SESSION.start(mc.level, SignSearchSession.text(text));
+    }
+
+    public static void clear() {
+        SESSION.clear();
+    }
+
+    static List<SignSearchSession.Marker> snapshot(ClientLevel level) {
+        return SESSION.snapshot(level);
+    }
+
+    public static void drawWorldHighlights(Minecraft client, GameRenderState state, GpuBufferSlice worldProjection) {
+        if (shouldDraw(client, state)) {
+            SignSearchRenderer.drawWorldHighlights(client, state, worldProjection, PpltradesConfig.get());
+        }
+    }
+
+    public static void drawOverlay(Minecraft client, GameRenderState state, Matrix4fc projection) {
+        if (!shouldDraw(client, state)) {
+            return;
+        }
+        var graphics = new GuiGraphicsExtractor(client, state.guiRenderState, 0, 0);
+        var config = PpltradesConfig.get();
+        SignSearchRenderer.draw(client, graphics, state, projection, config);
+        if (SESSION.showing(client.level)) {
+            graphics.nextStratum();
+            SignSearchHud.draw(graphics, client.font, SESSION.itemSummary(client.level), modeKey, throughBlocksKey,
+                    highlightsKey, config.signSearchThroughBlocks, config.signSearchHighlights);
+        }
+    }
+
+    private static boolean shouldDraw(Minecraft client, GameRenderState state) {
+        return client.level != null && (SESSION.showing(client.level) || BarrelHighlight.hasSelection(client.level))
+                && !state.guiRenderState.isHudHidden
+                && client.gui.screen() == null && client.gui.overlay() == null;
+    }
+
+    static void barrelObserved(ClientLevel level, BlockPos pos) {
+        SESSION.chunkChanged(level, ChunkPos.containing(pos), false);
+    }
+
+    private static void tick(Minecraft mc) {
+        var level = mc.level;
+        if (mc.player == null) {
+            clear();
+            return;
+        }
+        if (!SESSION.active(level)) {
+            return;
+        }
+        var registries = level.registryAccess();
+        var config = PpltradesConfig.get();
+        ItemNameIndex names = SignNames.searchIndex(registries, config.signSearchAliases);
+        char decimal = DecimalFormatSymbols.getInstance(Locale.forLanguageTag(
+                mc.getLanguageManager().getSelected().replace('_', '-'))).getDecimalSeparator();
+        boolean filtered = mc.isTextFilteringEnabled();
+        SESSION.tick(level, mc.gameRenderer.mainCamera().blockPosition(),
+                pos -> loadedChunk(level, pos, filtered), (side, contents) -> SignSearchOffer.inspect(side, contents,
+                        name -> SignProduct.search(name, names, contents, registries)),
+                names, config.priceUnit, decimal);
+    }
+
+    private static SignSearchSession.ChunkView loadedChunk(ClientLevel level, ChunkPos pos, boolean filtered) {
+        LevelChunk chunk = level.getChunkSource().getChunk(pos.x(), pos.z(), ChunkStatus.FULL, false);
+        if (chunk == null) {
+            return null;
+        }
+        var entities = chunk.getBlockEntities();
+        return new SignSearchSession.ChunkView(chunk, entities.keySet(), signPos -> {
+            if (!(entities.get(signPos) instanceof SignBlockEntity sign) || sign.isRemoved()) {
+                return null;
+            }
+            BlockState state = chunk.getBlockState(signPos);
+            BlockPos barrel = attachedBarrel(signPos, state,
+                    support -> level.hasChunkAt(support) ? level.getBlockState(support) : null);
+            if (barrel == null) {
+                return null;
+            }
+            var board = state.getShape(level, signPos).bounds().move(signPos);
+            return new SignSearchSession.Candidate(barrel, board, lines(sign, SignTextSlot.FRONT, filtered),
+                    lines(sign, SignTextSlot.BACK, filtered), BarrelMemory.contents(level, barrel));
+        });
+    }
+
+    static BlockPos attachedBarrel(BlockPos signPos, BlockState sign, Function<BlockPos, BlockState> loadedSupport) {
+        if (!sign.is(Blocks.OAK_WALL_SIGN)) {
+            return null;
+        }
+        BlockPos support = signPos.relative(sign.getValue(WallSignBlock.FACING).getOpposite());
+        BlockState state = loadedSupport.apply(support);
+        return state != null && state.is(Blocks.BARREL) ? support : null;
+    }
+
+    private static List<String> lines(SignBlockEntity sign, SignTextSlot slot, boolean filtered) {
+        return sign.getText(slot).getMessages(filtered).stream().map(Component::getString).toList();
+    }
+}

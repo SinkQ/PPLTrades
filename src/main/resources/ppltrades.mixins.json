@@ -7,7 +7,9 @@
     "AbstractContainerScreenAccessor",
     "AbstractSignEditScreenAccessor",
     "BiomeManagerAccessor",
-    "CreativeModeInventoryScreenAccessor"
+    "ClientPacketListenerMixin",
+    "CreativeModeInventoryScreenAccessor",
+    "GameRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

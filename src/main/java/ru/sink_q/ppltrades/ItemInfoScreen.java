@@ -203,11 +203,8 @@ public final class ItemInfoScreen extends Screen {
         priceTable = null;
 
         addButton(Component.translatable("gui.back"), null, ButtonStyle.CLOSE, this::onClose).place(layout.close(), true);
-        addButton(text("search"), text("search.tooltip"), ButtonStyle.PRIMARY, () -> {
-            if (SignSearch.search(stack) && minecraft.gui.screen() == this) {
-                onClose();
-            }
-        }).place(layout.search(), true);
+        addButton(text("search"), text("search.tooltip"), ButtonStyle.PRIMARY,
+                () -> SignSearch.search(stack, () -> SignSearch.returnToWorld(this))).place(layout.search(), true);
         siteButton = addButton(text("site"), text("site.tooltip"), ButtonStyle.STANDARD, () -> {
             URI uri = itemUrl();
             if (uri != null) {
@@ -1122,9 +1119,9 @@ public final class ItemInfoScreen extends Screen {
             BarrelHighlight.clear();
             message = text("highlight_cleared");
         } else {
-            BarrelHighlight.show(listing.pos());
             minecraft.keyboardHandler.setClipboard(listing.coords());
-            message = text("highlighted", listing.coords());
+            BarrelHighlight.show(listing.pos(), text("highlighted", listing.coords()));
+            return true;
         }
         if (minecraft.player != null) {
             minecraft.player.sendOverlayMessage(message);
@@ -1133,8 +1130,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private boolean inListingWorld(Listing listing) {
-        return minecraft.level != null && PepeLand.isConnected() && listing.world().equals(PepeLand.worldId())
-                && listing.dimension().equals(minecraft.level.dimension().identifier().toString());
+        return BarrelHighlight.inCurrentWorld(listing.world(), listing.dimension());
     }
 
     private boolean overSlider(double x, double y) {

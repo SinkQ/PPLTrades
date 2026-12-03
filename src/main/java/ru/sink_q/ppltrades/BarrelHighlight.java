@@ -1,13 +1,18 @@
 package ru.sink_q.ppltrades;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.ProjectionType;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.pipeline.CompareOp;
+import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
-import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.RenderPipelines;
@@ -19,7 +24,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.BarrelBlock;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
@@ -27,15 +32,18 @@ import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4fc;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
 /**
- * Highlights the most recently selected barrel and matching shop signs for a purchase plan.
+ * Tracks explicitly selected barrels and draws depth-tested barrels for all search actions.
  *
  * The box rendering is based on Pochatok's SignBoxRenderer (MIT License,
  * Copyright (c) 2024 TheEvilM, https://modrinth.com/mod/pochatok).
@@ -43,27 +51,32 @@ import java.util.OptionalDouble;
 public final class BarrelHighlight {
     private static final long DURATION_MS = 5 * 60_000;
     private static final long SHOP_DURATION_MS = 10 * 60_000;
-    private static final int COLOR = 0x602DD4BF;
+    public static final int STANDARD_COLOR = 0x702DD4BF;
     private static final int SHOP_COLOR = 0x80FFF8DF;
     private static final double SHOP_RANGE_SQUARED = 64.0 * 64.0;
     private static final int MAX_SHOP_DRAWS = 32;
     private static final int MAX_SHOP_TARGETS = 4096;
     private static final int BOX_VERTEX_COUNT = 6 * 4 * 3;
     private static final int VERTEX_BYTES = 16;
+    private static final boolean IRIS_LOADED = FabricLoader.getInstance().isModLoaded("iris");
 
-    private static final RenderPipeline PIPELINE = RenderPipelines.register(
-            RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-                    .withLocation(Identifier.parse(Ppltrades.MOD_ID + ":pipeline/barrel_highlight"))
-                    .withCull(false)
-                    .withDepthStencilState(Optional.empty())
-                    .build());
-    private static final RenderType BOX = RenderType.create(Ppltrades.MOD_ID + ":barrel_highlight",
-            RenderSetup.builder(PIPELINE).createRenderSetup());
+    private static final class WorldPass {
+        private static final RenderPipeline PIPELINE = RenderPipelines.register(
+                RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+                        .withLocation(Identifier.fromNamespaceAndPath(Ppltrades.MOD_ID, "pipeline/search_barrel"))
+                        .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, false))
+                        .withCull(true)
+                        .build());
+        private static final RenderType BOX = RenderType.create(Ppltrades.MOD_ID + ":search_barrel",
+                RenderSetup.builder(PIPELINE).createRenderSetup());
+    }
 
-    private static BlockPos target;
-    private static ClientLevel level;
-    private static long untilMs;
+    public record Tint(BlockPos barrel, int color, int edgeColor) {}
+
+    private static Selection selection;
     private static volatile ShopSet activeShops = new ShopSet(List.of(), 0);
+
+    private record Selection(ClientLevel level, BlockPos barrel, long untilMs, int color, int edgeColor) {}
 
     private record ShopSet(List<ShopTarget> targets, long untilMs) {
     }
@@ -79,16 +92,41 @@ public final class BarrelHighlight {
     }
 
     public static void register() {
-        LevelRenderEvents.END_MAIN.register(context -> render(context.poseStack()));
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> clearShops());
+        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((mc, level) -> selection = null);
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            selection = null;
+            clearShops();
+        });
     }
 
     /** Highlights one barrel in the current client level. */
-    public static void show(BlockPos pos) {
+    public static boolean show(BlockPos pos) {
+        return show(pos, locationMessage(pos));
+    }
+
+    private static Component locationMessage(BlockPos pos) {
+        return Component.translatable("ppltrades.barrel.highlighted",
+                pos.getX() + " " + pos.getY() + " " + pos.getZ());
+    }
+
+    static boolean show(BlockPos pos, Component message) {
+        return show(pos, message, STANDARD_COLOR, TradeScreenTheme.ACCENT_TEXT);
+    }
+
+    private static boolean show(BlockPos pos, Component message, int color, int edgeColor) {
         Minecraft mc = Minecraft.getInstance();
-        target = pos.immutable();
-        level = mc.level;
-        untilMs = System.currentTimeMillis() + DURATION_MS;
+        if (mc.level == null || mc.player == null) {
+            return false;
+        }
+        selection = new Selection(mc.level, pos.immutable(), System.currentTimeMillis() + DURATION_MS, color, edgeColor);
+        SignSearch.notifyHighlight(mc, message);
+        return true;
+    }
+
+    public static boolean inCurrentWorld(String world, String dimension) {
+        ClientLevel level = Minecraft.getInstance().level;
+        return level != null && PepeLand.isConnected() && world != null && world.equals(PepeLand.worldId())
+                && level.dimension().identifier().toString().equals(dimension);
     }
 
     /**
@@ -114,6 +152,10 @@ public final class BarrelHighlight {
         List<ShopTarget> immutable = List.copyOf(accepted);
         long expiry = immutable.isEmpty() ? 0 : System.currentTimeMillis() + SHOP_DURATION_MS;
         activeShops = new ShopSet(immutable, expiry);
+        if (!immutable.isEmpty()) {
+            int count = immutable.size();
+            SignSearch.notifyHighlight(Minecraft.getInstance(), Component.translatable("ppltrades.barrel.highlighted_many", count));
+        }
         return immutable.size();
     }
 
@@ -151,11 +193,22 @@ public final class BarrelHighlight {
     }
 
     public static boolean isShown(BlockPos pos) {
-        return target != null && target.equals(pos) && System.currentTimeMillis() <= untilMs;
+        Selection current = selection;
+        return current != null && current.barrel().equals(pos)
+                && selectedIn(Minecraft.getInstance().level, System.currentTimeMillis());
     }
 
     public static void clear() {
-        target = null;
+        selection = null;
+    }
+
+    public static boolean hasSelection(ClientLevel level) {
+        return selectedIn(level, System.currentTimeMillis()) || hasShops();
+    }
+
+    private static boolean selectedIn(ClientLevel level, long now) {
+        Selection current = selection;
+        return current != null && current.level() == level && now <= current.untilMs();
     }
 
     /** Removes the applicable highlight after a barrel is opened. */
@@ -163,8 +216,8 @@ public final class BarrelHighlight {
         if (pos == null) {
             return;
         }
-        if (pos.equals(target)) {
-            target = null;
+        if (isShown(pos)) {
+            clear();
         }
 
         ShopSet current = activeShops;
@@ -187,68 +240,81 @@ public final class BarrelHighlight {
         }
     }
 
-    private static void render(PoseStack poseStack) {
-        Minecraft mc = Minecraft.getInstance();
+    public static Map<BlockPos, Tint> visible(ClientLevel level, Vec3 camera, PpltradesConfig config) {
+        Map<BlockPos, Tint> tints = new LinkedHashMap<>();
         long now = System.currentTimeMillis();
-        boolean showSingle = target != null;
-        if (showSingle && (mc.level == null || mc.level != level || now > untilMs)) {
-            target = null;
-            showSingle = false;
+        if (selectedIn(level, now) && isLoadedBarrel(level, selection.barrel())) {
+            BlockPos barrel = selection.barrel();
+            tints.put(barrel, new Tint(barrel, selection.color(), selection.edgeColor()));
         }
 
-        if (mc.level == null) {
-            return;
+        ShopSet shops = activeShops;
+        if (shops.targets().isEmpty() || now > shops.untilMs() || !PepeLand.isConnected()) {
+            return tints;
         }
-        ShopSet currentShops = activeShops;
-        List<ShopTarget> shops = currentShops.targets();
-        boolean showShops = !shops.isEmpty() && now <= currentShops.untilMs() && PepeLand.isConnected();
-        if (!showShops && !shops.isEmpty() && now > currentShops.untilMs()
-                && activeShops == currentShops) {
-            clearShops();
-        }
-        if (!showSingle && !showShops) {
-            return;
-        }
-
-        Vec3 cameraPosition = mc.gameRenderer.mainCamera().position();
-        List<AABB> matchingSigns = showShops ? matchingSigns(mc.level, shops, cameraPosition) : List.of();
-        if (!showSingle && matchingSigns.isEmpty()) {
-            return;
-        }
-        int bufferSize = 4096 + matchingSigns.size() * BOX_VERTEX_COUNT * VERTEX_BYTES;
-        try (StagedVertexBuffer buffer = new StagedVertexBuffer(() -> Ppltrades.MOD_ID, bufferSize)) {
-            StagedVertexBuffer.Draw draw = buffer.appendDraw(BOX.format(), BOX.primitiveTopology(),
-                    BOX.sortOnUpload() ? RenderSystem.getProjectionType().vertexSorting() : null);
-            VertexConsumer consumer = buffer.getVertexBuilder(draw);
-            Vec3 renderOffset = cameraPosition.reverse();
-
-            if (showSingle) {
-                drawBox(new AABB(target).inflate(0.02).move(renderOffset), COLOR, poseStack, consumer);
-            }
-            if (!matchingSigns.isEmpty()) {
-                int color = shopColor(now);
-                for (AABB sign : matchingSigns) {
-                    drawBox(sign.inflate(0.03).move(renderOffset), color, poseStack, consumer);
+        String world = PepeLand.worldId();
+        String dimension = level.dimension().identifier().toString();
+        int color = shopColor(now, config.litematicaHighlightMode);
+        for (ShopTarget shop : shops.targets()) {
+            BlockPos barrel = shop.barrel();
+            if (shop.world().equals(world) && shop.dimension().equals(dimension)
+                    && !tints.containsKey(barrel)
+                    && Vec3.atCenterOf(barrel).distanceToSqr(camera) <= SHOP_RANGE_SQUARED
+                    && isLoadedBarrel(level, barrel) && hasMatchingSign(level, barrel, shop.sign())) {
+                tints.put(barrel, new Tint(barrel, color, color | 0xFF000000));
+                if (tints.size() >= MAX_SHOP_DRAWS) {
+                    break;
                 }
             }
+        }
+        return tints;
+    }
 
+    public static boolean canDrawWithWorldDepth() {
+        return !IRIS_LOADED;
+    }
+
+    public static void drawWithWorldDepth(Minecraft mc, Vec3 camera, Matrix4fc view, GpuBufferSlice projection,
+                                          Collection<Tint> tints) {
+        if (tints.isEmpty()) {
+            return;
+        }
+        var oldProjection = RenderSystem.getProjectionMatrixBuffer();
+        var oldProjectionType = RenderSystem.getProjectionType();
+        var modelView = RenderSystem.getModelViewStack();
+        modelView.pushMatrix().identity();
+        RenderSystem.setProjectionMatrix(projection, ProjectionType.PERSPECTIVE);
+        try (StagedVertexBuffer buffer = new StagedVertexBuffer(() -> Ppltrades.MOD_ID + ":search_barrel",
+                tints.size() * BOX_VERTEX_COUNT * VERTEX_BYTES)) {
+            RenderType box = WorldPass.BOX;
+            var draw = buffer.appendDraw(box.format(), box.primitiveTopology(), null);
+            var vertices = buffer.getVertexBuilder(draw);
+            PoseStack pose = new PoseStack();
+            pose.mulPose(view);
+            Vec3 offset = camera.reverse();
+            for (var tint : tints) {
+                drawBox(new AABB(tint.barrel()).inflate(0.001).move(offset), tint.color(), pose, vertices);
+            }
             buffer.upload();
-            StagedVertexBuffer.ExecuteInfo info = buffer.getExecuteInfo(draw);
+            var info = buffer.getExecuteInfo(draw);
             if (info != null) {
                 RenderTarget main = mc.gameRenderer.mainRenderTarget();
                 try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
-                        () -> Ppltrades.MOD_ID + ":barrel_highlight", main.getColorTextureView(), Optional.empty(),
+                        () -> Ppltrades.MOD_ID + ":search_barrel", main.getColorTextureView(), Optional.empty(),
                         main.getDepthTextureView(), OptionalDouble.empty())) {
                     RenderSystem.bindDefaultUniforms(pass);
-                    BOX.prepare().drawFromBuffer(info, pass);
+                    box.prepare().drawFromBuffer(info, pass);
                 }
             }
             buffer.endDraw();
+        } finally {
+            RenderSystem.setProjectionMatrix(oldProjection, oldProjectionType);
+            modelView.popMatrix();
         }
     }
 
-    private static int shopColor(long now) {
-        if (PpltradesConfig.get().litematicaHighlightMode != PpltradesConfig.LitematicaHighlightMode.RAINBOW) {
+    private static int shopColor(long now, PpltradesConfig.LitematicaHighlightMode mode) {
+        if (mode != PpltradesConfig.LitematicaHighlightMode.RAINBOW) {
             return SHOP_COLOR;
         }
         double hue = (now % 6000L) / 6000.0;
@@ -275,43 +341,11 @@ public final class BarrelHighlight {
         return 0x80000000 | r << 16 | g << 8 | b;
     }
 
-    private static List<AABB> matchingSigns(Level level, List<ShopTarget> shops, Vec3 cameraPosition) {
-        String world = PepeLand.worldId();
-        if (world == null) {
-            return List.of();
-        }
-        String dimension = level.dimension().identifier().toString();
-        List<AABB> signs = new ArrayList<>(Math.min(MAX_SHOP_DRAWS, shops.size()));
-        for (ShopTarget shop : shops) {
-            if (!shop.world().equals(world) || !shop.dimension().equals(dimension)) {
-                continue;
-            }
-            BlockPos barrel = shop.barrel();
-            double dx = barrel.getX() + 0.5 - cameraPosition.x;
-            double dy = barrel.getY() + 0.5 - cameraPosition.y;
-            double dz = barrel.getZ() + 0.5 - cameraPosition.z;
-            if (dx * dx + dy * dy + dz * dz > SHOP_RANGE_SQUARED) {
-                continue;
-            }
-            AABB sign = findMatchingSign(level, barrel, shop.sign());
-            if (sign != null) {
-                signs.add(sign);
-                if (signs.size() >= MAX_SHOP_DRAWS) {
-                    break;
-                }
-            }
-        }
-        return signs;
+    private static boolean isLoadedBarrel(Level level, BlockPos barrel) {
+        return level.hasChunkAt(barrel) && level.getBlockState(barrel).is(Blocks.BARREL);
     }
 
-    private static AABB findMatchingSign(Level level, BlockPos barrel, List<String> advertisedSign) {
-        if (!level.hasChunkAt(barrel)) {
-            return null;
-        }
-        if (!(level.getBlockState(barrel).getBlock() instanceof BarrelBlock)) {
-            return null;
-        }
-
+    private static boolean hasMatchingSign(Level level, BlockPos barrel, List<String> advertisedSign) {
         for (Direction direction : Direction.Plane.HORIZONTAL) {
             BlockPos signPos = barrel.relative(direction);
             if (!level.hasChunkAt(signPos)) {
@@ -327,11 +361,10 @@ public final class BarrelHighlight {
                 continue;
             }
             if (matchesSign(sign, advertisedSign)) {
-                var shape = state.getShape(level, signPos);
-                return shape.isEmpty() ? new AABB(signPos) : shape.bounds().move(signPos);
+                return true;
             }
         }
-        return null;
+        return false;
     }
 
     private static boolean matchesSign(SignBlockEntity sign, List<String> advertisedSign) {

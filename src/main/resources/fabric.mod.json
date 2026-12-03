@@ -3,7 +3,7 @@
   "id": "ppltrades",
   "version": "${version}",
   "name": "PPLTrades",
-  "description": "Unofficial PepeLand trading helper (not affiliated with PepeLand): trading zone categories and crowd-sourced shop prices in item tooltips, an item info window (I key) and sign search with Pochatok (N key). Sends barrel prices you open in the trading zone to the stats server; can be turned off in the settings.",
+  "description": "Unofficial PepeLand trading helper (not affiliated with PepeLand): crowd-sourced prices, item info (I), and barrel sign search with in-world prices (N or /signsearch). Sending observed barrel prices can be disabled in settings.",
   "authors": ["Sink_Q"],
   "contact": {
     "homepage": "https://ppltrades.pages.dev",

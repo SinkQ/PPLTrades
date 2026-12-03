@@ -29,6 +29,7 @@ import ru.sink_q.ppltrades.ItemPickerLayout.TileGrid;
 import ru.sink_q.ppltrades.ItemPickerLayout.Viewport;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.sign.SignSearchWorld;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 
@@ -100,6 +101,12 @@ public final class ItemPickerScreen extends Screen {
     public ItemPickerScreen(Screen parent) {
         super(text("title"));
         this.parent = parent;
+    }
+
+    @Override
+    public void added() {
+        super.added();
+        SignSearchWorld.clear();
     }
 
     @Override
@@ -489,8 +496,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private boolean inLotWorld(Lot lot) {
-        return minecraft.level != null && PepeLand.isConnected() && lot.world().equals(PepeLand.worldId())
-                && lot.dimension().equals(minecraft.level.dimension().identifier().toString());
+        return BarrelHighlight.inCurrentWorld(lot.world(), lot.dimension());
     }
 
     /** ЛКМ по арту: подсветить самую дешёвую бочку и скопировать координаты, как в списке лотов. */
@@ -505,9 +511,9 @@ public final class ItemPickerScreen extends Screen {
             BarrelHighlight.clear();
             message = Component.translatable("ppltrades.info.highlight_cleared");
         } else {
-            BarrelHighlight.show(pos);
             minecraft.keyboardHandler.setClipboard(lot.coords());
-            message = Component.translatable("ppltrades.info.highlighted", lot.coords());
+            BarrelHighlight.show(pos, Component.translatable("ppltrades.info.highlighted", lot.coords()));
+            return;
         }
         if (minecraft.player != null) {
             minecraft.player.sendOverlayMessage(message);
@@ -697,12 +703,10 @@ public final class ItemPickerScreen extends Screen {
             return true;
         }
         if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
-            if (SignSearch.search(stack)) {
+            SignSearch.search(stack, () -> {
                 HISTORY.record(stack, context);
-                if (minecraft.gui.screen() == this) {
-                    onClose();
-                }
-            }
+                SignSearch.returnToWorld(this);
+            });
             return true;
         }
         return false;

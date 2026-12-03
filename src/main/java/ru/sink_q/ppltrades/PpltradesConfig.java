@@ -89,12 +89,17 @@ public final class PpltradesConfig {
     // --- поиск по табличкам ----------------------------------------------------------------------
     /** Что писать в чат после запуска поиска по табличкам. */
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
+    public SearchCommandHandler searchCommandHandler = SearchCommandHandler.PPLTRADES;
+    public boolean signSearchClassicMode = false;
+    public boolean signSearchThroughBlocks = true;
+    public boolean signSearchHighlights = true;
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
     public boolean dealHints = true;
-    /** Насколько подробны панели подсказок на табличке и оценки сделки. */
+    /** Насколько подробна подсказка при редактировании таблички. */
     public PanelStyle panelStyle = PanelStyle.MINIMAL;
+    public PanelStyle dealPanelStyle = PanelStyle.MINIMAL;
     /** Сдвиг панели оценки сделки от места по умолчанию (перетаскивание мышью) и её масштаб (колесо). */
     public int dealPanelX = 0;
     public int dealPanelY = 0;
@@ -152,6 +157,8 @@ public final class PpltradesConfig {
 
     public enum SearchOverlay { OFF, ITEM_NAME, FILTER, BOTH }
 
+    public enum SearchCommandHandler { PPLTRADES, POCHATOK }
+
     public enum PanelStyle { MINIMAL, DETAILED }
 
     public static PpltradesConfig get() {
@@ -208,6 +215,9 @@ public final class PpltradesConfig {
         if (loaded.searchOverlay == null) {
             loaded.searchOverlay = SearchOverlay.ITEM_NAME;
         }
+        if (loaded.searchCommandHandler == null) {
+            loaded.searchCommandHandler = SearchCommandHandler.PPLTRADES;
+        }
         if (loaded.panelStyle == null) {
             loaded.panelStyle = PanelStyle.MINIMAL;
         }
@@ -248,6 +258,7 @@ public final class PpltradesConfig {
             normalizeEnumValue(root, "litematicaHighlightMode",
                     LitematicaHighlightMode.values(), LitematicaHighlightMode.WHITE);
             normalizeEnumValue(root, "panelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
+            normalizeEnumValue(root, "dealPanelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
             loaded.signSearchAliases = limitedAliases(loaded.signSearchAliases);
             normalizePriceCurrency(loaded);
@@ -259,6 +270,11 @@ public final class PpltradesConfig {
             }
             if (loaded.panelStyle == null) {
                 loaded.panelStyle = PanelStyle.MINIMAL;
+            }
+            if (!root.has("dealPanelStyle")) {
+                loaded.dealPanelStyle = loaded.panelStyle;
+            } else if (loaded.dealPanelStyle == null) {
+                loaded.dealPanelStyle = PanelStyle.MINIMAL;
             }
             return new ConfigRead(loaded, true);
         } catch (Exception failure) {

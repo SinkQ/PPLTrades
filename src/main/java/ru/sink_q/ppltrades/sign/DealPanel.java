@@ -468,7 +468,7 @@ final class DealPanel extends AbstractWidget {
     }
 
     private static boolean minimal() {
-        return ru.sink_q.ppltrades.PpltradesConfig.get().panelStyle
+        return ru.sink_q.ppltrades.PpltradesConfig.get().dealPanelStyle
                 != ru.sink_q.ppltrades.PpltradesConfig.PanelStyle.DETAILED;
     }
 
@@ -1181,8 +1181,9 @@ final class DealPanel extends AbstractWidget {
         for (AltHit hit : altHits) {
             if (hit.rect().contains(x, y)) {
                 DealMath.Lot lot = hit.lot();
-                BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()));
-                playDownSound(Minecraft.getInstance().getSoundManager());
+                if (BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()))) {
+                    playDownSound(Minecraft.getInstance().getSoundManager());
+                }
                 return;
             }
         }

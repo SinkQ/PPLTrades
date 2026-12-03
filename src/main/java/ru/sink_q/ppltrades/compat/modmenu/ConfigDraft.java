@@ -17,7 +17,7 @@ import static ru.sink_q.ppltrades.PpltradesConfig.*;
 
 final class ConfigDraft {
     enum Tab {
-        PRICES("tooltip"), SIGNS("sign_search"), LITEMATICA("litematica"),
+        PRICES("tooltip"), SIGNS("sign_search"), BARRELS("barrels"), DEALS("deals"), LITEMATICA("litematica"),
         COLLECTION("collection"), CONNECTION("connection");
 
         final String key;
@@ -89,11 +89,20 @@ final class ConfigDraft {
             choice(Tab.PRICES, "comparison", "trend", "trend", TrendMode.values(), c -> c.trend, (c, v) -> c.trend = v),
             choice(Tab.SIGNS, "", "search_overlay", "search_overlay", SearchOverlay.values(),
                     c -> c.searchOverlay, (c, v) -> c.searchOverlay = v),
+            choice(Tab.SIGNS, "", "search_command_handler", "search_command_handler", SearchCommandHandler.values(),
+                    c -> c.searchCommandHandler, (c, v) -> c.searchCommandHandler = v),
+            toggle(Tab.SIGNS, "", "classic_search", c -> c.signSearchClassicMode, (c, v) -> c.signSearchClassicMode = v),
             ALIASES,
-            toggle(Tab.SIGNS, "", "sign_hints", c -> c.signHints, (c, v) -> c.signHints = v),
-            toggle(Tab.SIGNS, "", "deal_hints", c -> c.dealHints, (c, v) -> c.dealHints = v),
-            choice(Tab.SIGNS, "", "panel_style", "panel_style", PanelStyle.values(),
+            toggle(Tab.BARRELS, "", "barrel_highlights", c -> c.signSearchHighlights, (c, v) -> c.signSearchHighlights = v),
+            toggle(Tab.BARRELS, "", "through_blocks", c -> c.signSearchThroughBlocks, (c, v) -> c.signSearchThroughBlocks = v),
+            toggle(Tab.BARRELS, "", "sign_hints", c -> c.signHints, (c, v) -> c.signHints = v),
+            choice(Tab.BARRELS, "", "panel_style", "panel_style", PanelStyle.values(),
                     c -> c.panelStyle, (c, v) -> c.panelStyle = v),
+            toggle(Tab.BARRELS, "", "shop_notifications", c -> c.shopNotifications, (c, v) -> c.shopNotifications = v),
+            toggle(Tab.BARRELS, "", "shop_undercut_alerts", c -> c.shopUndercutAlerts, (c, v) -> c.shopUndercutAlerts = v),
+            toggle(Tab.DEALS, "", "deal_hints", c -> c.dealHints, (c, v) -> c.dealHints = v),
+            choice(Tab.DEALS, "", "deal_panel_style", "panel_style", PanelStyle.values(),
+                    c -> c.dealPanelStyle, (c, v) -> c.dealPanelStyle = v),
             toggle(Tab.LITEMATICA, "", "litematica_prices", c -> c.litematicaPrices, (c, v) -> c.litematicaPrices = v),
             toggle(Tab.LITEMATICA, "", "litematica_purchase_prices",
                     c -> c.litematicaPurchasePrices, (c, v) -> c.litematicaPurchasePrices = v),
@@ -103,8 +112,6 @@ final class ConfigDraft {
                     LitematicaHighlightMode.values(), c -> c.litematicaHighlightMode, (c, v) -> c.litematicaHighlightMode = v),
             SEND_REPORTS,
             REPORT_BUYOUT,
-            toggle(Tab.COLLECTION, "", "shop_notifications", c -> c.shopNotifications, (c, v) -> c.shopNotifications = v),
-            toggle(Tab.COLLECTION, "", "shop_undercut_alerts", c -> c.shopUndercutAlerts, (c, v) -> c.shopUndercutAlerts = v),
             MAP_PREVIEWS,
             ADDRESS, MIRRORS, PROXY,
             toggle(Tab.CONNECTION, "chat", "notify_unreachable", c -> c.notifyUnreachable, (c, v) -> c.notifyUnreachable = v),

@@ -1,7 +1,6 @@
 package ru.sink_q.ppltrades;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.loader.api.FabricLoader;
@@ -23,16 +22,17 @@ import ru.sink_q.ppltrades.compat.jei.PpltradesJeiPlugin;
 import ru.sink_q.ppltrades.compat.rei.PpltradesReiPlugin;
 import ru.sink_q.ppltrades.mixin.AbstractContainerScreenAccessor;
 import ru.sink_q.ppltrades.mixin.CreativeModeInventoryScreenAccessor;
+import ru.sink_q.ppltrades.sign.SignSearchWorld;
 
-/** Поиск предмета под курсором по табличкам модом Pochatok (клавиша N). */
+import java.util.function.Predicate;
+
+/** Точки входа в поиск по табличкам из инвентаря, карточки предмета и чата. */
 public final class SignSearch {
     /** Торговые названия из поиска по табличкам: их же используют подсказки при редактировании таблички. */
     public static java.util.Map<String, java.util.List<String>> tradeNames() {
         return SignSearchMask.builtInNames();
     }
 
-    private static final String POCHATOK_ID = "pochatok";
-    private static final String SEARCH_COMMAND = "signsearchmask";
     private static final int BRAND_ACCENT = 0x2DD4BF;
     private static final int SEARCH_ITEM_COLOR = 0xC6D8E5;
     private static final boolean JEI_LOADED = FabricLoader.getInstance().isModLoaded("jei");
@@ -46,6 +46,9 @@ public final class SignSearch {
     }
 
     public static void register() {
+        SignSearchCommands.register();
+        SignSearchWorld.register();
+        SignSearchWorld.registerControls();
         searchKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.ppltrades.sign_search",
                 InputConstants.Type.KEYBOARD,
@@ -96,23 +99,14 @@ public final class SignSearch {
         }
     }
 
-    /** Запустить поиск по табличкам (Pochatok). Возвращает true, если команда была отправлена. */
+    /** Возвращает true сразу после запуска сессии, даже если в мире пока нет совпадений. */
     public static boolean search(ItemStack stack) {
+        return search(stack, () -> {});
+    }
+
+    static boolean search(ItemStack stack, Runnable afterStarted) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null) {
-            return false;
-        }
-
-        if (!FabricLoader.getInstance().isModLoaded(POCHATOK_ID)) {
-            mc.player.sendOverlayMessage(Component.translatable("ppltrades.message.no_pochatok")
-                    .withStyle(ChatFormatting.RED));
-            return false;
-        }
-
-        var dispatcher = ClientCommands.getActiveDispatcher();
-        if (dispatcher == null || dispatcher.getRoot().getChild(SEARCH_COMMAND) == null) {
-            mc.player.sendOverlayMessage(Component.translatable("ppltrades.message.no_signsearchmask")
-                    .withStyle(ChatFormatting.RED));
+        if (mc.player == null || stack.isEmpty()) {
             return false;
         }
 
@@ -122,20 +116,59 @@ public final class SignSearch {
         Component itemName = stack.getItemName();
         String mask = SignSearchMask.build(vanillaPath, entry == null ? null : entry.mask(), itemName.getString(),
                 PpltradesConfig.get().signSearchAliases.get(id.toString()));
-        if (mask == null) {
+        return launchItemSearch(mask, query -> SignSearchWorld.startMask(mc, query, stack), () -> {
+            notifySearch(mc, itemName, mask);
+            afterStarted.run();
+        });
+    }
+
+    static boolean launchItemSearch(String mask, Predicate<String> startLocal, Runnable afterStarted) {
+        if (mask == null || !startLocal.test(mask)) {
             return false;
         }
+        afterStarted.run();
+        return true;
+    }
 
-        // Клиентская команда Pochatok; Fabric перехватывает её и не отправляет на сервер.
-        mc.player.connection.sendCommand(SEARCH_COMMAND + " " + mask);
-        // Pochatok сразу пишет маску над хотбаром. Убираем эту строку перед сообщением в чате.
-        mc.gui.hud.setOverlayMessage(Component.empty(), false);
-        Component message = searchMessage(PpltradesConfig.get().searchOverlay, itemName, mask);
-        if (message != null) {
+    static void returnToWorld(Screen origin) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gui.screen() == origin) {
+            if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) {
+                mc.player.closeContainer();
+            } else {
+                mc.gui.setScreen(null);
+            }
+        }
+    }
+
+    static int searchText(String query) {
+        if (query.isBlank()) {
+            SignSearchWorld.clear();
+            return 1;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || !SignSearchWorld.startText(mc, query)) {
+            return 0;
+        }
+        notifySearch(mc, Component.literal(query), query);
+        return 1;
+    }
+
+    private static void notifySearch(Minecraft mc, Component searchName, String filter) {
+        notify(mc, searchMessage(PpltradesConfig.get().searchOverlay, searchName, filter));
+    }
+
+    static void notifyHighlight(Minecraft mc, Component body) {
+        if (PpltradesConfig.get().searchOverlay != PpltradesConfig.SearchOverlay.OFF) {
+            notify(mc, searchNotice(body));
+        }
+    }
+
+    private static void notify(Minecraft mc, Component message) {
+        if (message != null && mc.player != null) {
             mc.player.sendSystemMessage(message);
             mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.AMETHYST_BLOCK_RESONATE, 1.0F, 0.5F));
         }
-        return true;
     }
 
     static Component searchMessage(PpltradesConfig.SearchOverlay mode, Component itemName, String mask) {
@@ -148,13 +181,14 @@ public final class SignSearch {
             case BOTH -> Component.translatable("ppltrades.message.searching_signs.both",
                     itemName.copy().withColor(SEARCH_ITEM_COLOR), Component.literal(mask).withStyle(ChatFormatting.GOLD));
         };
-        if (body == null) {
-            return null;
-        }
+        return body == null ? null : searchNotice(body);
+    }
+
+    private static Component searchNotice(Component body) {
         return Component.empty()
                 .append(Component.literal("[PPLTrades]").withColor(BRAND_ACCENT))
                 .append(" ")
-                .append(body.withStyle(ChatFormatting.WHITE));
+                .append(body.copy().withStyle(ChatFormatting.WHITE));
     }
 
     /** Предмет под курсором: слот контейнера, затем JEI и REI (список, закладки, окно рецептов). */
