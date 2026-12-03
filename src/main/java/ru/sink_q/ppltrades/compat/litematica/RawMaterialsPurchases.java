@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.compat.litematica;
 
+import ru.sink_q.ppltrades.TextFit;
 import fi.dy.masa.malilib.gui.Message.MessageType;
 import fi.dy.masa.malilib.gui.button.ButtonGeneric;
 import fi.dy.masa.malilib.util.input.ScanCodes;
@@ -88,7 +89,7 @@ public final class RawMaterialsPurchases {
                 Math.max(mc.font.width(text("show_materials")), mc.font.width(text("show_plan"))) + 16);
         int markWidth = Math.min(available - width - viewWidth - 8,
                 Math.max(mc.font.width(text("mark")), mc.font.width(text("unmark"))) + 16);
-        String label = LitematicaPrices.clip(mc.font, text("action").getString(), width - 8);
+        String label = TextFit.plain(mc.font, text("action").getString(), width - 8);
         var button = gui.addButton(new ButtonGeneric(12, 45, width, 20, label,
                 text("action_hint").getString()), (clicked, mouseButton) -> {
             if (mouseButton != ScanCodes.OFFSET_MOUSE_LEFT || !LitematicaPrices.active()) {
@@ -196,7 +197,7 @@ public final class RawMaterialsPurchases {
     }
 
     private static void setLabel(ButtonGeneric button, Component label) {
-        button.setDisplayString(LitematicaPrices.clip(Minecraft.getInstance().font, label.getString(), button.getWidth() - 8));
+        button.setDisplayString(TextFit.plain(Minecraft.getInstance().font, label.getString(), button.getWidth() - 8));
     }
 
     static void setTableLabel(ButtonGeneric button, String key) {

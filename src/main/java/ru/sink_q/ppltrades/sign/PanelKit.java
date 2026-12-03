@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.sign;
 
+import ru.sink_q.ppltrades.TextFit;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.network.chat.Component;
@@ -54,11 +55,11 @@ final class PanelKit {
         }
         int tw = x + w - tx;
         if (sub == null || sub.getString().isEmpty()) {
-            g.text(font, clip(font, title, tw), tx, y + 6, titleColor, false);
+            g.text(font, TextFit.styled(font, title, tw), tx, y + 6, titleColor, false);
             return;
         }
-        g.text(font, clip(font, title, tw), tx, y + 1, titleColor, false);
-        g.text(font, clip(font, sub, tw), tx, y + 11, TradeScreenTheme.MUTED, false);
+        g.text(font, TextFit.styled(font, title, tw), tx, y + 1, titleColor, false);
+        g.text(font, TextFit.styled(font, sub, tw), tx, y + 11, TradeScreenTheme.MUTED, false);
     }
 
     /** Ширина шапки по содержимому. */
@@ -70,7 +71,7 @@ final class PanelKit {
     /** Плашка высотой {@link #PILL_H} по ширине текста (не шире {@code maxW}); возвращает её ширину. */
     static int pill(GuiGraphicsExtractor g, Font font, int x, int y, int maxW, Component text,
                     int fill, int border, int textColor) {
-        Component shown = clip(font, text, maxW - 10);
+        Component shown = TextFit.styled(font, text, maxW - 10);
         int w = Math.min(maxW, font.width(shown) + 10);
         TradeScreenTheme.surface(g, x, y, w, PILL_H, fill, border);
         g.text(font, shown, x + 5, y + 3, textColor, false);
@@ -87,12 +88,4 @@ final class PanelKit {
                 hover ? TradeScreenTheme.BORDER_HOVER : TradeScreenTheme.ROW_BORDER);
     }
 
-    /** Обрезает строку по ширине с «…»; цвета частей при этом теряются, но строка остаётся читаемой. */
-    static Component clip(Font font, Component c, int width) {
-        if (font.width(c) <= width) {
-            return c;
-        }
-        String cut = font.plainSubstrByWidth(c.getString(), Math.max(0, width - font.width("…")));
-        return Component.literal(cut + "…").withStyle(c.getStyle());
-    }
 }

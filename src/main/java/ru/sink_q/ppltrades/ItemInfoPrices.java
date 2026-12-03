@@ -65,8 +65,8 @@ final class ItemInfoPrices {
     static final int COLUMN_GAP = 6;
     /** Padding above and below the text block of every period row. */
     static final int ROW_PADDING = 3;
-    private static final int RISE = 0xF87171;
-    private static final int FALL = 0x4ADE80;
+    private static final int RISE = TradeScreenTheme.rgb(TradeScreenTheme.BAD);
+    private static final int FALL = TradeScreenTheme.rgb(TradeScreenTheme.GOOD);
 
     /**
      * @param changeWidth width reserved at the right of the median column for the change when it is drawn on the

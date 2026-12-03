@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.sign;
 
+import ru.sink_q.ppltrades.TextFit;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenMouseEvents;
@@ -11,7 +12,6 @@ import net.minecraft.client.gui.narration.NarrationElementOutput;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.world.Container;
@@ -20,12 +20,8 @@ import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.WallSignBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignTextSlot;
-import net.minecraft.world.level.block.state.BlockState;
 import ru.sink_q.ppltrades.BarrelHighlight;
+import ru.sink_q.ppltrades.TimeText;
 import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
@@ -65,11 +61,11 @@ final class DealPanel extends AbstractWidget {
     // цвета — из общей темы окон мода (настройки, окно предмета, «Мои бочки»)
     private static final int C_TEXT = TradeScreenTheme.TEXT;
     private static final int C_MUTED = TradeScreenTheme.MUTED;
-    private static final int C_DIM = 0xFF6E6E78;
-    private static final int C_GOOD = 0xFF55DD77;
-    private static final int C_BAD = 0xFFFF6060;
-    private static final int C_WARN = 0xFFFFC850;
-    private static final int C_INFO = 0xFF80C8FF;
+    private static final int C_DIM = TradeScreenTheme.DISABLED_TEXT;
+    private static final int C_GOOD = TradeScreenTheme.GOOD;
+    private static final int C_BAD = TradeScreenTheme.BAD;
+    private static final int C_WARN = TradeScreenTheme.WARN;
+    private static final int C_INFO = TradeScreenTheme.INFO;
 
     /** Свёрнута ли панель: запоминается до перезапуска игры. */
     private static boolean collapsed;
@@ -234,7 +230,7 @@ final class DealPanel extends AbstractWidget {
         }
 
         // табличка: первая с распознанной ценой
-        List<List<String>> signs = readSigns(mc.level, barrelPos);
+        List<List<String>> signs = BarrelSigns.read(mc.level, barrelPos);
         if (signs.isEmpty()) {
             status = Status.WAITING; // бочка без таблички — склад, а не магазин: панель не нужна
             key = null;
@@ -252,8 +248,8 @@ final class DealPanel extends AbstractWidget {
             }
         }
         SignLint.Parts parts = SignLint.parts(lines, offer, player);
-        seller = parts.nickLine() >= 0 ? SignLint.stripDecor(lines.get(parts.nickLine()).strip()) : null;
-        own = DealMath.sameSeller(seller, player);
+        seller = parts.nickLine() >= 0 ? SignNicks.seller(lines.get(parts.nickLine())) : null;
+        own = SignNicks.includes(seller, player);
         offerText = offer == null ? null : lines.get(offer.line()).substring(offer.start(), offer.end()).strip();
 
         // Товар — тот, что написан на табличке. Содержимое бочки бывает декорацией (золотое яблоко
@@ -335,36 +331,6 @@ final class DealPanel extends AbstractWidget {
             }
         }
         return sum;
-    }
-
-    /** Строки настенных табличек на бочке (лицевая сторона, если пустая — оборотная). */
-    private static List<List<String>> readSigns(Level level, BlockPos barrel) {
-        List<List<String>> out = new ArrayList<>();
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            BlockPos pos = barrel.relative(dir);
-            BlockState state = level.getBlockState(pos);
-            if (!(state.getBlock() instanceof WallSignBlock) || state.getValue(WallSignBlock.FACING) != dir) {
-                continue;
-            }
-            BlockEntity be = level.getBlockEntity(pos);
-            if (!(be instanceof SignBlockEntity sign)) {
-                continue;
-            }
-            for (SignTextSlot slot : new SignTextSlot[]{SignTextSlot.FRONT, SignTextSlot.BACK}) {
-                List<String> lines = new ArrayList<>(4);
-                boolean blank = true;
-                for (Component c : sign.getText(slot).getMessages(false)) {
-                    String s = c.getString();
-                    lines.add(s);
-                    blank &= s.isBlank();
-                }
-                if (!blank) {
-                    out.add(lines);
-                    break;
-                }
-            }
-        }
-        return out;
     }
 
     // =============================================================================================
@@ -1050,7 +1016,7 @@ final class DealPanel extends AbstractWidget {
             tip.add(tr("tip.unit", unitPrice(lot.unit()), delta));
             tip.add(tr("tip.stock", lot.count()));
             tip.add(tr("tip.pos", lot.x(), lot.y(), lot.z()));
-            tip.add(tr("tip.seen", age(lot.ageSeconds())));
+            tip.add(tr("tip.seen", TimeText.ago(lot.ageSeconds())));
             double save = (verdict.here().unit() - lot.unit()) * verdict.here().pack();
             if (save >= 0.5 && !soldOut()) {
                 tip.add(tr("tip.save", money(save), PriceAdvisor.quantityText(verdict.here().pack(), maxStack)).withColor(C_GOOD));
@@ -1286,7 +1252,7 @@ final class DealPanel extends AbstractWidget {
     }
 
     private Component clip(Component c, int width) {
-        return PanelKit.clip(font, c, width);
+        return TextFit.styled(font, c, width);
     }
 
     private static Component join(List<Component> parts) {
@@ -1335,16 +1301,6 @@ final class DealPanel extends AbstractWidget {
         }
         double d = Math.sqrt(player.distanceToSqr(lot.x() + 0.5, lot.y() + 0.5, lot.z() + 0.5));
         return Long.toString(Math.round(d));
-    }
-
-    private Component age(long seconds) {
-        if (seconds < 3600) {
-            return tr("age.min", Math.max(1, seconds / 60));
-        }
-        if (seconds < 86_400) {
-            return tr("age.hour", seconds / 3600);
-        }
-        return tr("age.day", seconds / 86_400);
     }
 
     /** Цена за штуку (или за стак, см. {@link #perStack}) в валюте из настроек, без «/шт». */

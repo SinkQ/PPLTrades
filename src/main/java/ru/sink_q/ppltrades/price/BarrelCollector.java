@@ -6,9 +6,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.ContainerScreen;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.network.chat.Component;
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.MenuType;
@@ -18,13 +16,9 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.MapItem;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BarrelBlock;
-import net.minecraft.world.level.block.WallSignBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignText;
-import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.saveddata.maps.MapId;
+import ru.sink_q.ppltrades.sign.BarrelSigns;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -102,32 +96,11 @@ public final class BarrelCollector {
         if (report != null) {
             PriceApi.enqueue(report);
             watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report));
-            if (ru.sink_q.ppltrades.shop.ShopNotifier.signsMention(signLines(report), mc.getUser().getName())) {
+            if (ru.sink_q.ppltrades.shop.ShopNotifier.signsMention(BarrelSigns.read(p.level(), p.barrelPos()), mc.getUser().getName())) {
                 // Своя бочка: сервер начнёт её отслеживать — пора снова проверять покупки.
                 ru.sink_q.ppltrades.shop.ShopNotifier.onOwnBarrel();
             }
         }
-    }
-
-    private static List<List<String>> signLines(JsonObject report) {
-        List<List<String>> result = new java.util.ArrayList<>();
-        com.google.gson.JsonElement signs = report.get("signs");
-        if (signs == null || !signs.isJsonArray()) {
-            return result;
-        }
-        for (com.google.gson.JsonElement sign : signs.getAsJsonArray()) {
-            if (!sign.isJsonArray()) {
-                continue;
-            }
-            List<String> lines = new java.util.ArrayList<>();
-            for (com.google.gson.JsonElement line : sign.getAsJsonArray()) {
-                if (line.isJsonPrimitive()) {
-                    lines.add(line.getAsString());
-                }
-            }
-            result.add(lines);
-        }
-        return result;
     }
 
     /**
@@ -161,11 +134,10 @@ public final class BarrelCollector {
         }
         BlockPos pos = blockHit.getBlockPos();
         BlockState state = mc.level.getBlockState(pos);
-        if (state.getBlock() instanceof WallSignBlock) {
-            pos = pos.relative(state.getValue(WallSignBlock.FACING).getOpposite());
-            state = mc.level.getBlockState(pos);
+        if (state.getBlock() instanceof BarrelBlock) {
+            return pos;
         }
-        return state.getBlock() instanceof BarrelBlock ? pos : null;
+        return BarrelSigns.barrelBehind(mc.level, pos, state);
     }
 
     /** Содержимое отчёта без времени наблюдения и превью карты: для сравнения открытия и закрытия. */
@@ -230,7 +202,7 @@ public final class BarrelCollector {
                 if (CURRENCY.contains(stack.getItem())) {
                     continue;
                 }
-                String key = ItemVariants.priceKey(stack);
+                String key = ItemVariants.reportKey(stack);
                 if (key == null) {
                     hasOther = true;
                     continue; // предметы модов
@@ -243,9 +215,15 @@ public final class BarrelCollector {
                 }
             }
         }
-        JsonArray signs = collectSigns(level, barrel);
-        if (signs.isEmpty()) {
+        List<List<String>> signLines = BarrelSigns.read(level, barrel);
+        if (signLines.isEmpty()) {
             return null;
+        }
+        JsonArray signs = new JsonArray();
+        for (List<String> lines : signLines) {
+            JsonArray array = new JsonArray();
+            lines.forEach(array::add);
+            signs.add(array);
         }
 
         JsonObject report = new JsonObject();
@@ -274,7 +252,7 @@ public final class BarrelCollector {
         String key = counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
         ItemStack sample = samples.get(key);
         report.addProperty("item", TradeCategories.marketItemPath(sample));
-        String variant = ItemVariants.variant(sample);
+        String variant = ItemVariants.reportVariant(sample);
         if (variant != null) {
             report.addProperty("variant", variant);
         }
@@ -300,7 +278,7 @@ public final class BarrelCollector {
                     ItemStack s = samples.get(e.getKey());
                     JsonObject c = new JsonObject();
                     c.addProperty("item", TradeCategories.marketItemPath(s));
-                    String v = ItemVariants.variant(s);
+                    String v = ItemVariants.reportVariant(s);
                     if (v != null) {
                         c.addProperty("variant", v);
                     }
@@ -360,47 +338,5 @@ public final class BarrelCollector {
         Map.Entry<Integer, Integer> mode = freq.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow();
         int max = counts.stream().max(Integer::compare).orElseThrow();
         return mode.getKey() == max && mode.getValue() * 3 >= counts.size() * 2 ? mode.getKey() : null;
-    }
-
-    /** Тексты настенных табличек, прикреплённых к бочке. */
-    private static JsonArray collectSigns(Level level, BlockPos barrel) {
-        JsonArray signs = new JsonArray();
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            BlockPos signPos = barrel.relative(dir);
-            BlockState state = level.getBlockState(signPos);
-            if (!(state.getBlock() instanceof WallSignBlock) || state.getValue(WallSignBlock.FACING) != dir) {
-                continue;
-            }
-            BlockEntity be = level.getBlockEntity(signPos);
-            if (!(be instanceof SignBlockEntity sign)) {
-                continue;
-            }
-            JsonArray lines = readLines(sign.getText(SignTextSlot.FRONT));
-            if (lines == null) {
-                lines = readLines(sign.getText(SignTextSlot.BACK));
-            }
-            if (lines != null) {
-                signs.add(lines);
-            }
-        }
-        return signs;
-    }
-
-    /** Строки таблички или null, если она пустая. */
-    private static JsonArray readLines(SignText text) {
-        List<Component> messages = text.getMessages(false);
-        JsonArray lines = new JsonArray();
-        boolean empty = true;
-        for (Component message : messages) {
-            String line = message.getString();
-            if (line.length() > 90) {
-                line = line.substring(0, 90);
-            }
-            if (!line.isBlank()) {
-                empty = false;
-            }
-            lines.add(line);
-        }
-        return empty ? null : lines;
     }
 }

@@ -365,3 +365,21 @@ def test_catalog_labels_preserve_species_and_material_shorthand() -> None:
     deepslate = c("deepslate_diamond_ore", 8)
     offer = resolve_offer([deepslate], [["Алмазная руда", "1 шт - 2 алм"]], deepslate)
     assert offer[:5] == ("deepslate_diamond_ore", "", 8, 64, 2.0)
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("Настольная игра", '"Кости"'),
+    ("«Кости»", ""),
+    ("Игра „Кости“", ""),
+])
+def test_quoted_product_is_not_priced_as_the_vanilla_item(first: str, second: str) -> None:
+    bones = c("bone", 16)
+    sign = [first, second, "1шт - 10аб", "Luk_o_vka"]
+    _, variant, count, _, price, _ = resolve_offer([bones], [sign], bones)
+    assert (variant, count, price) == ("unresolved", 0, None)
+
+
+def test_plain_title_with_the_item_name_keeps_its_price() -> None:
+    bones = c("bone", 832)
+    _, variant, _, _, price, error = resolve_offer([bones], [["Кости", "64 шт - 7 алм", "", "Maharishi_F"]], bones)
+    assert variant == "" and error is None and price is not None

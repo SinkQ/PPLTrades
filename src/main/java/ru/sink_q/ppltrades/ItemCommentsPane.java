@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import ru.sink_q.ppltrades.util.Json;
 import com.google.gson.JsonPrimitive;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
@@ -204,7 +205,7 @@ final class ItemCommentsPane {
         PriceApi.fetchComments(key, before, before == null ? null : feedSource, (source, json) -> {
             loading = false;
             try {
-                if (source == null || json == null || !key.equals(string(json, "key"))) {
+                if (source == null || json == null || !key.equals(Json.string(json, "key"))) {
                     throw new IllegalArgumentException();
                 }
                 var items = json.getAsJsonArray("comments");
@@ -297,9 +298,9 @@ final class ItemCommentsPane {
 
     private Card parse(String source, JsonElement element) {
         JsonObject object = element.getAsJsonObject();
-        String uuid = string(object, "uuid");
-        String nick = string(object, "nickname");
-        String text = string(object, "text");
+        String uuid = Json.requireString(object, "uuid");
+        String nick = Json.requireString(object, "nickname");
+        String text = Json.requireString(object, "text");
         if (!UUID_TEXT.matcher(uuid).matches() || !NICK.matcher(nick).matches() || !validText(text)) {
             throw new IllegalArgumentException();
         }
@@ -320,14 +321,6 @@ final class ItemCommentsPane {
             throw new IllegalArgumentException();
         }
         return n;
-    }
-
-    private static String string(JsonObject object, String field) {
-        JsonElement value = object.get(field);
-        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
-            throw new IllegalArgumentException();
-        }
-        return value.getAsString();
     }
 
     private static boolean validText(String text) {
@@ -421,7 +414,7 @@ final class ItemCommentsPane {
     void draw(GuiGraphicsExtractor g, int mouseX, int mouseY) {
         if (key == null) {
             Rect bounds = layout.refresh();
-            g.text(font, TradeScreenButton.elide(font, label("unsupported"), layout.input().width() + layout.send().width()),
+            g.text(font, TextFit.plain(font, label("unsupported"), layout.input().width() + layout.send().width()),
                     bounds.x(), bounds.y(), MUTED, false);
             return;
         }
@@ -440,7 +433,7 @@ final class ItemCommentsPane {
         try {
             if (cards.isEmpty()) {
                 String state = loading ? "loading" : loadFailed ? "load_failed" : "empty";
-                g.text(font, TradeScreenButton.elide(font, label(state), clip.width()), clip.x(), clip.y() + 2, MUTED, false);
+                g.text(font, TextFit.plain(font, label(state), clip.width()), clip.x(), clip.y() + 2, MUTED, false);
             } else {
                 int y = view.y(0);
                 long now = System.currentTimeMillis() / 1000;
@@ -479,7 +472,7 @@ final class ItemCommentsPane {
         Component message = label(status);
         int available = counterX - bounds.x() - 6;
         if (bounds.height() > 0) {
-            g.text(font, TradeScreenButton.elide(font, message, available), bounds.x(), bounds.y(), color, false);
+            g.text(font, TextFit.plain(font, message, available), bounds.x(), bounds.y(), color, false);
             g.text(font, counter, counterX, bounds.y(), length > MAX_TEXT ? ERROR : MUTED, false);
         }
         if (bounds.contains(mouseX, mouseY) && font.width(message) > available
@@ -497,7 +490,7 @@ final class ItemCommentsPane {
         surface(g, clip.x(), clip.y(), clip.width(), clip.height(), SURFACE, ROW_BORDER);
         g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
         try {
-            g.text(font, TradeScreenButton.elide(font, label("moderation"), clip.width() - 16),
+            g.text(font, TextFit.plain(font, label("moderation"), clip.width() - 16),
                     clip.x() + 8, view.y(5), ACCENT_TEXT, false);
             int y = view.y(17);
             for (FormattedCharSequence line : noticeLines) {
@@ -529,7 +522,7 @@ final class ItemCommentsPane {
             g.blit(RenderPipelines.GUI_TEXTURED, fallback, left + 5, y + 5, 8, 8, 18, 18, 8, 8, 64, 64);
             g.blit(RenderPipelines.GUI_TEXTURED, fallback, left + 5, y + 5, 40, 8, 18, 18, 8, 8, 64, 64);
         }
-        Component time = ItemInfoScreen.ago(age);
+        Component time = TimeText.duration(age);
         int timeRight = clip.right() - 6;
         if (canReport(card)) {
             int fx = flagX(clip), fy = y + 2;
@@ -544,7 +537,7 @@ final class ItemCommentsPane {
             timeRight = fx - 5;
         }
         int timeX = timeRight - font.width(time);
-        String nick = TradeScreenButton.elide(font, Component.literal(card.nick()), timeX - left - 35);
+        String nick = TextFit.plain(font, Component.literal(card.nick()), timeX - left - 35);
         g.text(font, nick, left + 30, y + 4, ACCENT_TEXT, false);
         g.text(font, time, timeX, y + 4, MUTED, false);
         int lineY = y + 16;

@@ -109,7 +109,7 @@ final class ItemInfoTest {
                     "Tabs that fit must be equal segments spanning the work area");
         }
         var longTitle = Component.literal("Очень длинное имя предмета из сборки ".repeat(8));
-        check(font.width(TradeScreenButton.elide(font, longTitle, cramped.identity().width()))
+        check(font.width(TextFit.plain(font, longTitle, cramped.identity().width()))
                 <= cramped.identity().width(), "Long title exceeds its reserved width");
         var toolbar = ItemInfoPrices.Toolbar.fit(0, 152, font.lineHeight, 126, 40, 48);
         check(toolbar.buttons().getFirst().y() > toolbar.title().bottom(), "Long toolbar caption overlaps the controls");
@@ -290,13 +290,13 @@ final class ItemInfoTest {
 
     private static void listingSign() {
         var listing = JsonParser.parseString("{\"signs\":[[\"Other shop\"],[\"Actual shop\"]]}").getAsJsonObject();
-        check(ItemInfoScreen.listingSign(listing).get(0).getAsString().equals("Other shop"),
+        check(ru.sink_q.ppltrades.price.ListingJson.sign(listing).get(0).equals("Other shop"),
                 "Legacy listings without an index should keep their first sign");
         listing.addProperty("signIndex", 1);
-        check(ItemInfoScreen.listingSign(listing).get(0).getAsString().equals("Actual shop"),
+        check(ru.sink_q.ppltrades.price.ListingJson.sign(listing).get(0).equals("Actual shop"),
                 "The UI must display the sign that was used to parse the offer");
         listing.addProperty("signIndex", 1.5);
-        check(ItemInfoScreen.listingSign(listing).isEmpty(), "An invalid index must not misattribute the listing");
+        check(ru.sink_q.ppltrades.price.ListingJson.sign(listing).isEmpty(), "An invalid index must not misattribute the listing");
     }
 
     private static void themeStates() {

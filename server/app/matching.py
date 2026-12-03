@@ -473,6 +473,9 @@ _BUNDLE_TITLE = re.compile(
     # a set is a lot, not an item, so its price is never attributed to one thing in the barrel.
     r"|(?=.*\bнезер(?:ит[а-я]*)?\b)(?=.*\b(?:сет[а-я]*|брон[а-я]*)\b)"
 )
+# «Настольная игра "Кости"»: a name in quotes is the seller's own product (a renamed item, a set, a game).
+# The vanilla item whose word it contains is only the material, so its price must not count for that item.
+_QUOTED_PRODUCT = re.compile(r"[\"«„“”][^\"«»„“”]{2,40}[\"»“”]")
 _MIXED_LOT_TITLE = re.compile(r"(?:разные рудные блоки|(?:редкие )?руды|руда|цветы)")
 
 
@@ -593,6 +596,10 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
     # A bare "Золото" names the material, not a golden food item left in a slot.
     if (not curated and not phrases and not labels and "золото" in headings
             and item not in {"gold_ingot", "gold_block", "gold_nugget", "raw_gold", "raw_gold_block"}):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
+    # Map arts are named products by nature («Закат»): their title is the picture, not a material.
+    if (item not in ("filled_map", "bundle")
+            and any(_QUOTED_PRODUCT.search(" ".join(sign[:2])) for sign in signs)):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     missing = detect_sold_out(candidates, signs, item)
     if missing:

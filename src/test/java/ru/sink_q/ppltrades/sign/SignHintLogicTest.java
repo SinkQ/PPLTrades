@@ -25,6 +25,10 @@ public final class SignHintLogicTest {
         equal(List.of("snrGID", "GIDCORP"), SignNicks.parse("snrGID & GIDCORP"), "two owners joined by &");
         equal(List.of("Silphy08"), SignNicks.parse("☀ Silphy08 ☀"), "decorated single nick");
         equal(List.of("APCHItik", "c48wx"), SignNicks.parse("APCHItik/c48wx"), "two owners joined by slash");
+        equal(List.of("motherSatoru"), SignNicks.parse("motherSatoru._"), "punctuation inside the nick line");
+        check(SignNicks.parse("Арт за 5").isEmpty() && SignNicks.parse("1 шт. - 32 алм").isEmpty()
+                && SignNicks.parse("a.b.c").isEmpty() && SignNicks.parse("Steve.Alex").isEmpty(),
+                "punctuated text with several words is not a nick");
         check(SignNicks.parse("100 алм").isEmpty() && SignNicks.parse("64шт - 1АЛМ").isEmpty()
                 && SignNicks.parse("5 / 10").isEmpty() && SignNicks.parse("Золотая морковь").isEmpty(),
                 "price and name lines are not owners");
@@ -33,7 +37,7 @@ public final class SignHintLogicTest {
         check(offer != null && offer.line() == 1 && offer.quantity() == 64 && offer.price() == 1,
                 "price line of the co-owned sign is parsed");
         equal(2, SignLint.parts(lines, offer, null).nickLine(), "owner line of the co-owned sign");
-        check(DealMath.sameSeller("snrGID & GIDCORP", "gidcorp") && DealMath.sameSeller("snrGID & GIDCORP", "snrGID"),
+        check(SignNicks.includes("snrGID & GIDCORP", "gidcorp") && SignNicks.includes("snrGID & GIDCORP", "snrGID"),
                 "either co-owner counts as the seller");
     }
 

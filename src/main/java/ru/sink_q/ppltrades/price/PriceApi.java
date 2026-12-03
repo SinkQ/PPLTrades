@@ -11,6 +11,7 @@ import net.minecraft.client.User;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.PrivateJsonFiles;
+import ru.sink_q.ppltrades.util.Json;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -200,6 +201,21 @@ public final class PriceApi {
     public static boolean isTradingWorld(String worldId) {
         Set<String> worlds = tradingWorlds;
         return worlds != null && worldId != null && worlds.contains(worldId);
+    }
+
+    /** Лоты предмета: {@code /v1/listings?key=...}. */
+    public static String listingsPath(String key) {
+        return "/v1/listings?key=" + query(key);
+    }
+
+    /** История цены предмета; range — {@code day}, {@code week}, {@code month} и т. п. */
+    public static String historyPath(String range, String key) {
+        return "/v1/history?range=" + query(range) + "&key=" + query(key);
+    }
+
+    /** Значение параметра запроса. */
+    public static String query(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     /**
@@ -698,8 +714,8 @@ public final class PriceApi {
                         JsonObject json = parseObject(response.body());
                         status = siteLoginStatus(response.statusCode(), json);
                         if (status == 200) {
-                            String target = jsonString(json, "origin");
-                            String nickname = jsonString(json, "nickname");
+                            String target = Json.stringOrEmpty(json, "origin");
+                            String nickname = Json.stringOrEmpty(json, "nickname");
                             if (origin.equals(target) && user.getName().equalsIgnoreCase(nickname)
                                     && user.getProfileId().equals(Minecraft.getInstance().getUser().getProfileId())) {
                                 result = new SiteLoginApproval(verified, code, nickname, user.getProfileId());
@@ -719,15 +735,9 @@ public final class PriceApi {
         });
     }
 
-    private static String jsonString(JsonObject object, String field) {
-        JsonElement value = object == null ? null : object.get(field);
-        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
-                ? value.getAsString() : "";
-    }
-
     static int siteLoginStatus(int status, JsonObject json) {
         // A gateway's generic 404 is different from the login API rejecting a pairing code.
-        return status == 404 && !"pairing not found".equals(jsonString(json, "error")) ? 501 : status;
+        return status == 404 && !"pairing not found".equals(Json.stringOrEmpty(json, "error")) ? 501 : status;
     }
 
     private static HttpResponse<String> siteLoginRequest(Session verified, String step, String code) throws Exception {
@@ -778,7 +788,7 @@ public final class PriceApi {
             Minecraft.getInstance().execute(() -> onDone.accept(null, null));
             return;
         }
-        String path = "/v1/comments?key=" + URLEncoder.encode(key, StandardCharsets.UTF_8)
+        String path = "/v1/comments?key=" + query(key)
                 + (before != null ? "&before=" + before.longValue() : "");
         EXECUTOR.execute(() -> {
             String source = null;

@@ -3,7 +3,6 @@ package ru.sink_q.ppltrades;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -27,21 +26,21 @@ import ru.sink_q.ppltrades.ItemInfoPrices.Table;
 import ru.sink_q.ppltrades.ItemInfoPrices.Toolbar;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.price.ItemVariants;
+import ru.sink_q.ppltrades.price.ListingJson;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
 import ru.sink_q.ppltrades.sign.PriceAdvisor;
 import ru.sink_q.ppltrades.sign.PriceSlider;
+import ru.sink_q.ppltrades.sign.SignNicks;
+import ru.sink_q.ppltrades.util.Json;
 
 import java.net.URI;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 import static ru.sink_q.ppltrades.ItemInfoLayout.*;
 import static ru.sink_q.ppltrades.TradeScreenTheme.*;
@@ -51,9 +50,7 @@ public final class ItemInfoScreen extends Screen {
     private static final int MAX_HISTORY_POINTS = 32;
     private static final int MAX_LISTINGS = 500;
     private static final int MAX_CHART_LINE_STEPS = 4096;
-    private static final double MAX_PRICE = 900_000.0;
     private static final int INVALID_COORDINATE = Integer.MIN_VALUE;
-    private static final Pattern SIGN_CONTROL = Pattern.compile("[§\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]");
 
     private static final Component PRICES = text("prices");
     private static final Component HISTORY = text("history");
@@ -298,7 +295,7 @@ public final class ItemInfoScreen extends Screen {
             return null;
         }
         try {
-            URI uri = URI.create(url + "/#/item/" + enc(key).replace("+", "%20"));
+            URI uri = URI.create(url + "/#/item/" + PriceApi.query(key).replace("+", "%20"));
             return uri.getHost() != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
                     ? uri : null;
         } catch (IllegalArgumentException ignored) {
@@ -334,7 +331,7 @@ public final class ItemInfoScreen extends Screen {
 
 
     private void loadHistory(Range requested) {
-        PriceApi.fetchJson("/v1/history?range=" + requested.api + "&key=" + enc(key), json -> {
+        PriceApi.fetchJson(PriceApi.historyPath(requested.api, key), json -> {
             if (json == null) {
                 histories.put(requested, new History(null, true));
                 return;
@@ -359,10 +356,10 @@ public final class ItemInfoScreen extends Screen {
                         continue;
                     }
                     JsonObject p = el.getAsJsonObject();
-                    long t = integer(p, "t", oldestAllowed, newestAllowed);
-                    double median = price(p, "median");
-                    double min = price(p, "min");
-                    double avg = price(p, "avg");
+                    long t = Json.requireInteger(p, "t", oldestAllowed, newestAllowed);
+                    double median = ListingJson.price(p, "median");
+                    double min = ListingJson.price(p, "min");
+                    double avg = ListingJson.price(p, "avg");
                     if (min > median || min > avg) {
                         continue;
                     }
@@ -384,18 +381,10 @@ public final class ItemInfoScreen extends Screen {
         });
     }
 
-    /** Партия на табличке лота (64 для «1 ст - 3 алм») или 0, если сервер её не распознал. */
-    private static int packSize(JsonObject l) {
-        try {
-            return (int) integer(l, "packSize", 1, 100_000);
-        } catch (IllegalArgumentException ignored) {
-            return 0;
-        }
-    }
 
     private void loadListings() {
         listingsFailed = false;
-        PriceApi.fetchJson("/v1/listings?key=" + enc(key), json -> {
+        PriceApi.fetchJson(PriceApi.listingsPath(key), json -> {
             if (json == null) {
                 listingsFailed = true;
                 return;
@@ -415,37 +404,19 @@ public final class ItemInfoScreen extends Screen {
                         continue;
                     }
                     JsonObject l = el.getAsJsonObject();
-                    int x = (int) integer(l, "x", -30_000_000, 30_000_000);
-                    int y = (int) integer(l, "y", -2048, 2048);
-                    int z = (int) integer(l, "z", -30_000_000, 30_000_000);
-                    double price = price(l, "price");
-                    int count = (int) integer(l, "count", 1, 100_000);
-                    long lastSeen = integer(l, "lastSeen", Math.max(1, now - 8 * 86_400), now + 86_400);
+                    ListingJson.Core c = ListingJson.core(l, now);
                     List<String> lines = new ArrayList<>();
-                    JsonArray signLines = listingSign(l);
-                    for (int j = 0; j < Math.min(signLines.size(), 4); j++) {
-                        if (signLines.get(j).isJsonPrimitive() && signLines.get(j).getAsJsonPrimitive().isString()) {
-                            String raw = signLines.get(j).getAsString();
-                            String s = SIGN_CONTROL.matcher(raw.substring(0, Math.min(90, raw.length())))
-                                    .replaceAll(" ").strip();
-                            if (!s.isEmpty()) {
-                                lines.add(s);
-                            }
+                    for (String raw : ListingJson.sign(l)) {
+                        String line = ListingJson.displayLine(raw);
+                        if (!line.isEmpty()) {
+                            lines.add(line);
                         }
                     }
                     // продавец — последняя строка, похожая на ник; в тексте таблички её не повторяем
-                    String seller = "";
-                    for (int j = lines.size() - 1; j >= 0; j--) {
-                        String nicks = ru.sink_q.ppltrades.sign.SignNicks.seller(lines.get(j));
-                        if (nicks != null) {
-                            lines.remove(j);
-                            seller = nicks;
-                            break;
-                        }
-                    }
-                    out.add(new Listing(new BlockPos(x, y, z), optionalString(l, "world"),
-                            optionalString(l, "dimension"), price, count, String.join(" / ", lines),
-                            seller, lastSeen, packSize(l)));
+                    int sellerLine = ListingJson.sellerLine(lines);
+                    String seller = sellerLine < 0 ? "" : SignNicks.seller(lines.remove(sellerLine));
+                    out.add(new Listing(new BlockPos(c.x(), c.y(), c.z()), c.world(), c.dimension(), c.price(),
+                            c.count(), String.join(" / ", lines), seller, c.lastSeen(), c.packSize()));
                 } catch (RuntimeException ignored) {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
@@ -454,27 +425,7 @@ public final class ItemInfoScreen extends Screen {
         });
     }
 
-    static JsonArray listingSign(JsonObject listing) {
-        if (listing.get("signs") instanceof JsonArray signs && !signs.isEmpty()) {
-            int index = 0;
-            if (listing.has("signIndex")) {
-                try {
-                    index = (int) integer(listing, "signIndex", 0, signs.size() - 1);
-                } catch (IllegalArgumentException ignored) {
-                    return new JsonArray();
-                }
-            }
-            if (signs.get(index) instanceof JsonArray lines) {
-                return lines;
-            }
-        }
-        return new JsonArray();
-    }
 
-    private static String optionalString(JsonObject data, String field) {
-        return data.get(field) instanceof JsonPrimitive value && value.isString()
-                && value.getAsString().length() <= 128 ? value.getAsString() : "";
-    }
 
     private void syncContent() {
         Section active = view.active(layout);
@@ -604,9 +555,9 @@ public final class ItemInfoScreen extends Screen {
         g.item(stack, bounds.x() - 22, iconY);
         boolean hasMetadata = !metadata.getString().isEmpty();
         int nameY = hasMetadata ? bounds.y() : bounds.y() + (bounds.height() - font.lineHeight) / 2;
-        g.text(font, TradeScreenButton.elide(font, title, bounds.width()), bounds.x(), nameY, TEXT, false);
+        g.text(font, TextFit.plain(font, title, bounds.width()), bounds.x(), nameY, TEXT, false);
         if (hasMetadata) {
-            g.text(font, TradeScreenButton.elide(font, metadata, bounds.width()),
+            g.text(font, TextFit.plain(font, metadata, bounds.width()),
                     bounds.x(), bounds.y() + font.lineHeight + 2, MUTED, false);
         }
         if (bounds.contains(mouseX, mouseY) && (font.width(title) > bounds.width() || font.width(metadata) > bounds.width())) {
@@ -635,7 +586,7 @@ public final class ItemInfoScreen extends Screen {
                     default -> text("history_empty");
                 };
                 int y = scroll.y(prices.chartY());
-                g.text(font, TradeScreenButton.elide(font, state, clip.width()), clip.x(), y, MUTED, false);
+                g.text(font, TextFit.plain(font, state, clip.width()), clip.x(), y, MUTED, false);
                 if (clip.contains(mouseX, mouseY) && mouseY >= y && mouseY < y + font.lineHeight
                         && font.width(state) > clip.width()) {
                     hoverTip = List.of(state);
@@ -648,7 +599,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private void drawToolbarTitle(GuiGraphicsExtractor g, Component label, Rect bounds) {
-        g.text(font, TradeScreenButton.elide(font, label, bounds.width()), bounds.x(), bounds.y(), TEXT, false);
+        g.text(font, TextFit.plain(font, label, bounds.width()), bounds.x(), bounds.y(), TEXT, false);
     }
 
     private void drawPriceTable(GuiGraphicsExtractor g) {
@@ -658,7 +609,7 @@ public final class ItemInfoScreen extends Screen {
         int y = scroll.y(prices.tableY());
         if (table.rows().isEmpty()) {
             Component empty = text(key == null ? "key_unavailable" : "prices_empty");
-            g.text(font, TradeScreenButton.elide(font, empty, clip.width()), clip.x(), y, MUTED, false);
+            g.text(font, TextFit.plain(font, empty, clip.width()), clip.x(), y, MUTED, false);
             return;
         }
         int headerY = y + (table.headerHeight() - font.lineHeight + 1) / 2;
@@ -770,11 +721,11 @@ public final class ItemInfoScreen extends Screen {
             }
         }
         if (prices.data() == Data.SINGLE_POINT) {
-            g.text(font, TradeScreenButton.elide(font, text("one_point"), bounds.width()),
+            g.text(font, TextFit.plain(font, text("one_point"), bounds.width()),
                     bounds.x(), bounds.bottom() + GAP, MUTED, false);
         }
         if (hover != null) {
-            hoverTip = List.of(text("point", ago(System.currentTimeMillis() / 1000 - hover.t()),
+            hoverTip = List.of(text("point", TimeText.duration(System.currentTimeMillis() / 1000 - hover.t()),
                     priceText(hover.median()), priceText(hover.min())));
         }
     }
@@ -794,7 +745,7 @@ public final class ItemInfoScreen extends Screen {
                 Component count = visibleListings.isEmpty() ? Component.empty()
                         : Component.literal(Integer.toString(visibleListings.size()));
                 int countWidth = font.width(count);
-                g.text(font, TradeScreenButton.elide(font, text("listings"), pane.width() - countWidth - GAP),
+                g.text(font, TextFit.plain(font, text("listings"), pane.width() - countWidth - GAP),
                         pane.x(), pane.y(), TEXT, false);
                 g.text(font, count, pane.right() - countWidth, pane.y(), MUTED, false);
             }
@@ -802,7 +753,7 @@ public final class ItemInfoScreen extends Screen {
                 Component status = text(key == null ? "key_unavailable" : listingsFailed ? "load_failed"
                         : listings == null ? "loading" : "lots_empty");
                 int y = listingsFailed ? retryLotsButton.getBottom() + GAP : pane.y() + font.lineHeight + 6;
-                g.text(font, TradeScreenButton.elide(font, status, pane.width()),
+                g.text(font, TextFit.plain(font, status, pane.width()),
                         pane.x(), y, MUTED, false);
                 if (pane.contains(mouseX, mouseY) && mouseY >= y && mouseY < y + font.lineHeight
                         && font.width(status) > pane.width()) {
@@ -857,10 +808,10 @@ public final class ItemInfoScreen extends Screen {
                 g.fill(clip.x(), y + lots.rowHeight() - 1, clip.right(), y + lots.rowHeight(), ROW_BORDER);
                 List<Component> info = List.of(priceText(listing.price()), Component.literal(Integer.toString(listing.count())),
                         Component.literal(listing.coords()), Component.literal(listing.seller()),
-                        Component.literal(listing.sign()), ago(now - listing.lastSeen()));
+                        Component.literal(listing.sign()), TimeText.duration(now - listing.lastSeen()));
                 for (int col = 0; col < info.size(); col++) {
                     Rect bounds = lots.columns().get(col);
-                    String visible = TradeScreenButton.elide(font, info.get(col), bounds.width() - 4);
+                    String visible = TextFit.plain(font, info.get(col), bounds.width() - 4);
                     int color = col == 0 ? ACCENT_TEXT : col == 4 || col == 5 ? MUTED : TEXT;
                     g.text(font, visible, bounds.x() + 2, y + lotLine(col), color, false);
                 }
@@ -1274,40 +1225,6 @@ public final class ItemInfoScreen extends Screen {
         return (int) Math.round(clipped);
     }
 
-    private static double price(JsonObject object, String name) {
-        JsonElement element = object.get(name);
-        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) {
-            throw new IllegalArgumentException("Missing or nonnumeric price");
-        }
-        double value = element.getAsDouble();
-        if (!Double.isFinite(value) || value <= 0 || value > MAX_PRICE) {
-            throw new IllegalArgumentException("Price outside accepted range");
-        }
-        return value;
-    }
-
-    private static long integer(JsonObject object, String name, long min, long max) {
-        JsonElement element = object.get(name);
-        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) {
-            throw new IllegalArgumentException("Missing or nonnumeric integer");
-        }
-        double value = element.getAsDouble();
-        if (!Double.isFinite(value) || value < min || value > max || value != Math.rint(value)) {
-            throw new IllegalArgumentException("Integer outside accepted range");
-        }
-        return (long) value;
-    }
-
-    static Component ago(long seconds) {
-        if (seconds < 3600) {
-            return Component.translatable("ppltrades.info.ago.min", Math.max(1, seconds / 60));
-        }
-        if (seconds < 86400) {
-            return Component.translatable("ppltrades.info.ago.hour", seconds / 3600);
-        }
-        return Component.translatable("ppltrades.info.ago.day", seconds / 86400);
-    }
-
     private static double referenceMedian(Map<PriceStats.Window, PriceStats.Trend> prices) {
         for (PriceStats.Window w : new PriceStats.Window[]{PriceStats.Window.WEEK, PriceStats.Window.DAY, PriceStats.Window.HOUR}) {
             PriceStats.Trend t = prices.get(w);
@@ -1316,9 +1233,5 @@ public final class ItemInfoScreen extends Screen {
             }
         }
         return 1;
-    }
-
-    private static String enc(String s) {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 }

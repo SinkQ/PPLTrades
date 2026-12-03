@@ -1,5 +1,7 @@
 package ru.sink_q.ppltrades.sign;
 
+import ru.sink_q.ppltrades.TextFit;
+import ru.sink_q.ppltrades.TradeScreenTheme;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.network.chat.Component;
@@ -10,8 +12,8 @@ import net.minecraft.network.chat.Component;
  */
 public final class PriceSlider {
     public static final int HEIGHT = 22;
-    private static final int C_ACCENT = 0xFF55DD77;
-    private static final int C_MUTED = 0xFFA0A8B0;
+    private static final int C_ACCENT = TradeScreenTheme.GOOD;
+    private static final int C_MUTED = TradeScreenTheme.MUTED;
 
     private PriceSlider() {
     }
@@ -34,9 +36,7 @@ public final class PriceSlider {
             int right = i == at.length - 1 ? x + width
                     : x0 + (int) Math.round((at[i] + at[i + 1]) / 2 * w) - 1;
             String label = Component.translatable(keys[i]).getString();
-            if (font.width(label) > right - left) {
-                label = font.plainSubstrByWidth(label, Math.max(0, right - left - font.width("…"))) + "…";
-            }
+            label = TextFit.plain(font, label, right - left);
             int lw = font.width(label);
             int lx = Math.max(left, Math.min(right - lw, tx - lw / 2));
             boolean near = Math.abs(value - at[i]) < 0.04;

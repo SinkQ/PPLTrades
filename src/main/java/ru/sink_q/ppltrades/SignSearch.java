@@ -33,7 +33,6 @@ public final class SignSearch {
 
     private static final String POCHATOK_ID = "pochatok";
     private static final String SEARCH_COMMAND = "signsearchmask";
-    private static final int BRAND_ACCENT = 0x2DD4BF;
     private static final int SEARCH_ITEM_COLOR = 0xC6D8E5;
     private static final boolean JEI_LOADED = FabricLoader.getInstance().isModLoaded("jei");
     private static final boolean REI_LOADED = FabricLoader.getInstance().isModLoaded("roughlyenoughitems");
@@ -151,10 +150,7 @@ public final class SignSearch {
         if (body == null) {
             return null;
         }
-        return Component.empty()
-                .append(Component.literal("[PPLTrades]").withColor(BRAND_ACCENT))
-                .append(" ")
-                .append(body.withStyle(ChatFormatting.WHITE));
+        return TradeScreenTheme.chatPrefix().append(body.withStyle(ChatFormatting.WHITE));
     }
 
     /** Предмет под курсором: слот контейнера, затем JEI и REI (список, закладки, окно рецептов). */

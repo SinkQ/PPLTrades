@@ -778,10 +778,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private String fit(Component label, int availableWidth) {
-        if (font.width(label) <= availableWidth) {
-            return label.getString();
-        }
-        return font.plainSubstrByWidth(label.getString(), Math.max(0, availableWidth - font.width("…"))) + "…";
+        return TextFit.plain(font, label, availableWidth);
     }
 
     private static Component text(String key) {

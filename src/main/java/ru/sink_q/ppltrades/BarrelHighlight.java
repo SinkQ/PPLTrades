@@ -15,18 +15,14 @@ import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BarrelBlock;
-import net.minecraft.world.level.block.WallSignBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SignTextSlot;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import ru.sink_q.ppltrades.sign.BarrelSigns;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -43,7 +39,7 @@ import java.util.OptionalDouble;
 public final class BarrelHighlight {
     private static final long DURATION_MS = 5 * 60_000;
     private static final long SHOP_DURATION_MS = 10 * 60_000;
-    private static final int COLOR = 0x602DD4BF;
+    private static final int COLOR = TradeScreenTheme.withAlpha(TradeScreenTheme.ACCENT, 0x60);
     private static final int SHOP_COLOR = 0x80FFF8DF;
     private static final double SHOP_RANGE_SQUARED = 64.0 * 64.0;
     private static final int MAX_SHOP_DRAWS = 32;
@@ -312,23 +308,10 @@ public final class BarrelHighlight {
             return null;
         }
 
-        for (Direction direction : Direction.Plane.HORIZONTAL) {
-            BlockPos signPos = barrel.relative(direction);
-            if (!level.hasChunkAt(signPos)) {
-                continue;
-            }
-            BlockState state = level.getBlockState(signPos);
-            if (!(state.getBlock() instanceof WallSignBlock)
-                    || state.getValue(WallSignBlock.FACING) != direction) {
-                continue;
-            }
-            BlockEntity blockEntity = level.getBlockEntity(signPos);
-            if (!(blockEntity instanceof SignBlockEntity sign)) {
-                continue;
-            }
-            if (matchesSign(sign, advertisedSign)) {
-                var shape = state.getShape(level, signPos);
-                return shape.isEmpty() ? new AABB(signPos) : shape.bounds().move(signPos);
+        for (BarrelSigns.Attached attached : BarrelSigns.attached(level, barrel)) {
+            if (matchesSign(attached.sign(), advertisedSign)) {
+                var shape = attached.state().getShape(level, attached.pos());
+                return shape.isEmpty() ? new AABB(attached.pos()) : shape.bounds().move(attached.pos());
             }
         }
         return null;
@@ -341,17 +324,7 @@ public final class BarrelHighlight {
 
     private static boolean matchesSignText(net.minecraft.world.level.block.entity.SignText text,
                                            List<String> advertisedSign) {
-        List<Component> messages = text.getMessages(false);
-        if (messages.size() != 4) {
-            return false;
-        }
-        for (int i = 0; i < messages.size(); i++) {
-            String line = messages.get(i).getString();
-            if (!(line.length() > 90 ? line.substring(0, 90) : line).equals(advertisedSign.get(i))) {
-                return false;
-            }
-        }
-        return true;
+        return BarrelSigns.lines(text).equals(advertisedSign);
     }
 
     /** Draws the six faces of one box. */

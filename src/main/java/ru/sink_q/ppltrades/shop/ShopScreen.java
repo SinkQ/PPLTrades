@@ -1,5 +1,7 @@
 package ru.sink_q.ppltrades.shop;
 
+import ru.sink_q.ppltrades.TextFit;
+import ru.sink_q.ppltrades.TimeText;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -45,11 +47,8 @@ import static ru.sink_q.ppltrades.TradeScreenTheme.*;
  * Оформление общее с меню поиска предметов и окном предмета ({@link ru.sink_q.ppltrades.TradeScreenTheme}).
  */
 public final class ShopScreen extends Screen {
-    private static final int GOOD = 0xFF4ADE80;
-    private static final int BAD = ERROR;
-    private static final int WARN = 0xFFFBBF24;
-    private static final int BAR_DIM = 0xA02DD4BF;
-    private static final int CHART_HOVER = 0x302DD4BF;
+    private static final int BAR_DIM = withAlpha(ACCENT, 0xA0);
+    private static final int CHART_HOVER = withAlpha(ACCENT, 0x30);
     private static final int STRIPE = 0x0CFFFFFF;
     private static final int CELL = 18;
     /** Строка списка бочек вместе с зазором. */
@@ -394,11 +393,11 @@ public final class ShopScreen extends Screen {
         }
         boolean twoLines = layout.bodyTop() - layout.panel().y() >= HEADER_HEIGHT;
         if (twoLines) {
-            g.text(font, TradeScreenButton.elide(font, this.title, textWidth), textX, title.y(), TEXT, false);
-            g.text(font, TradeScreenButton.elide(font, subtitle(), textWidth), textX, title.y() + font.lineHeight + 2,
+            g.text(font, TextFit.plain(font, this.title, textWidth), textX, title.y(), TEXT, false);
+            g.text(font, TextFit.plain(font, subtitle(), textWidth), textX, title.y() + font.lineHeight + 2,
                     MUTED, false);
         } else {
-            g.text(font, TradeScreenButton.elide(font, this.title, textWidth), textX,
+            g.text(font, TextFit.plain(font, this.title, textWidth), textX,
                     title.y() + (title.height() - font.lineHeight) / 2, TEXT, false);
         }
     }
@@ -409,7 +408,7 @@ public final class ShopScreen extends Screen {
             return;
         }
         int right = highlight.visible ? highlight.getX() - 8 : footer.right();
-        g.text(font, TradeScreenButton.elide(font, notice, right - footer.x()), footer.x(),
+        g.text(font, TextFit.plain(font, notice, right - footer.x()), footer.x(),
                 footer.y() + (footer.height() - font.lineHeight + 1) / 2, WARN, false);
     }
 
@@ -576,7 +575,7 @@ public final class ShopScreen extends Screen {
                     ShopText.money(best.sales().week().revenue(), false)));
         }
         if (s.lastSale() > 0) {
-            lines.add(tr("insight.last_sale", ShopText.ago(s.lastSale())));
+            lines.add(tr("insight.last_sale", TimeText.agoSince(s.lastSale())));
         }
         ShopData.Barrel urgent = soonestSellOut();
         if (urgent != null) {
@@ -721,7 +720,7 @@ public final class ShopScreen extends Screen {
         g.item(ShopText.stack(b.item()), x, y);
         g.text(font, clip(ShopText.itemName(b.item(), b.variant()), w - 20), x + 20, y, TEXT, false);
         g.text(font, clip(Component.empty().append(ShopText.coords(b.x(), b.y(), b.z())).append(" · ")
-                .append(tr("updated", ShopText.ago(b.lastSeen()))), w - 20), x + 20, y + font.lineHeight + 1, MUTED, false);
+                .append(tr("updated", TimeText.agoSince(b.lastSeen()))), w - 20), x + 20, y + font.lineHeight + 1, MUTED, false);
         y += 24;
 
         if (b.soldOut()) {
@@ -809,7 +808,7 @@ public final class ShopScreen extends Screen {
                     y += line;
                 }
                 if (c.undercutSince() != null) {
-                    g.text(font, clip(tr("detail.undercut_since", ShopText.ago(c.undercutSince())), w), x, y, WARN, false);
+                    g.text(font, clip(tr("detail.undercut_since", TimeText.agoSince(c.undercutSince())), w), x, y, WARN, false);
                     y += line;
                     ShopStats.UndercutImpact impact = ShopStats.undercutImpact(data, index, now);
                     if (impact != null) {
@@ -992,11 +991,7 @@ public final class ShopScreen extends Screen {
     }
 
     private Component clip(Component text, int maxWidth) {
-        if (font.width(text) <= maxWidth) {
-            return text;
-        }
-        String plain = font.plainSubstrByWidth(text.getString(), Math.max(0, maxWidth - font.width("…")));
-        return Component.literal(plain + "…").withStyle(text.getStyle());
+        return TextFit.styled(font, text, maxWidth);
     }
 
     private static String fmt(double value) {

@@ -67,6 +67,8 @@ public final class ShopText {
             String base = variant.replaceFirst("^(strong|long)_", "");
             detail.append(base.contains(":") ? Component.literal(base)
                     : Component.translatable("effect.minecraft." + base));
+        } else if (ru.sink_q.ppltrades.price.ItemVariants.NAMED.equals(variant)) {
+            detail.append(Component.translatable("ppltrades.variant.named"));
         } else {
             detail.append(variant);
         }
@@ -106,20 +108,6 @@ public final class ShopText {
     }
 
     /** «5 мин назад» для отметки последнего осмотра бочки. */
-    public static MutableComponent ago(long epochSeconds) {
-        long seconds = Math.max(0, Instant.now().getEpochSecond() - epochSeconds);
-        if (seconds < 60) {
-            return Component.translatable("ppltrades.shop.ago.now");
-        }
-        if (seconds < 3600) {
-            return Component.translatable("ppltrades.shop.ago.minutes", seconds / 60);
-        }
-        if (seconds < 86400) {
-            return Component.translatable("ppltrades.shop.ago.hours", seconds / 3600);
-        }
-        return Component.translatable("ppltrades.shop.ago.days", seconds / 86400);
-    }
-
     /** Строка события для чата и истории: «14:30 · Купили 3 × Незеритовый слиток — 27 алм (12 64 -5)». */
     public static MutableComponent event(ShopData.Event e, boolean withCoords) {
         MutableComponent line = Component.empty()
