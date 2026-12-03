@@ -33,7 +33,7 @@
   "ppltrades.message.api_unreachable": "[PPLTrades] Сервер цен недоступен — возможно, Cloudflare заблокирован у вашего провайдера. Включите VPN/системный прокси или укажите proxy в config/ppltrades.json. Собранные цены сохранятся и отправятся позже.",
   "ppltrades.message.api_unreachable.proxy": "[PPLTrades] Сервер цен недоступен ни через прокси, ни напрямую. Проверьте VPN/прокси или добавьте зеркало в mirrorUrls в config/ppltrades.json. Собранные цены сохранятся и отправятся позже.",
   "ppltrades.sign_search.unknown_price": "Цена не распознана",
-  "ppltrades.sign_search.price_text": "%s алм. — %s × %s",
+  "ppltrades.sign_search.price_text": "%s — %s × %s",
   "ppltrades.sign_search.hud.found": "Найдено лотов: %s",
   "ppltrades.sign_search.hud.empty": "Пустых: %s",
   "ppltrades.sign_search.hud.control": "%1$s — %2$s",

@@ -33,7 +33,7 @@
   "ppltrades.message.api_unreachable": "[PPLTrades] The price server is unreachable — Cloudflare may be blocked by your ISP. Enable a VPN/system proxy or set proxy in config/ppltrades.json. Collected prices are kept and will be sent later.",
   "ppltrades.message.api_unreachable.proxy": "[PPLTrades] The price server is unreachable both via the proxy and directly. Check your VPN/proxy or add a mirror to mirrorUrls in config/ppltrades.json. Collected prices are kept and will be sent later.",
   "ppltrades.sign_search.unknown_price": "Price not recognized",
-  "ppltrades.sign_search.price_text": "%s diamonds — %s × %s",
+  "ppltrades.sign_search.price_text": "%s — %s × %s",
   "ppltrades.sign_search.hud.found": "Lots found: %s",
   "ppltrades.sign_search.hud.empty": "Empty: %s",
   "ppltrades.sign_search.hud.control": "%1$s — %2$s",

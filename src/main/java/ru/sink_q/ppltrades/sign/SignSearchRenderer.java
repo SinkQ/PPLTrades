@@ -13,7 +13,6 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.AABB;
@@ -110,11 +109,10 @@ final class SignSearchRenderer {
             return;
         }
         var screen = new ScreenRectangle(0, 0, width, height);
-        ItemStack diamond = new ItemStack(Items.DIAMOND);
         if (classic) {
-            drawClassic(mc.font, graphics, state, frame, markers, diamond, screen);
+            drawClassic(mc.font, graphics, state, frame, markers, screen);
         } else {
-            drawBarrels(mc, graphics, state, markers, diamond, screen);
+            drawBarrels(mc, graphics, state, markers, screen);
         }
     }
 
@@ -189,7 +187,7 @@ final class SignSearchRenderer {
 
     private static void drawClassic(Font font, GuiGraphicsExtractor graphics, GameRenderState state,
                                     SignSearchGeometry.Frame frame, List<SignSearchGeometry.Projected> markers,
-                                    ItemStack diamond, ScreenRectangle screen) {
+                                    ScreenRectangle screen) {
         for (var marker : markers.reversed()) {
             if (!marker.corners().isEmpty()) {
                 var style = marker.marker().style();
@@ -206,7 +204,7 @@ final class SignSearchRenderer {
             }
             var marker = projected.marker();
             var label = marker.label();
-            var line = label.priced() ? PriceLine.measure(font.width(label.diamonds()), font.width(label.quantityText())) : null;
+            var line = label.priced() ? measurePriceLine(font, label) : null;
             int width = line == null ? CLASSIC_CROSS_SIZE : line.width();
             int height = line == null ? CLASSIC_CROSS_SIZE : ROW_HEIGHT;
             float scale = SignSearchGeometry.labelScale(frame.camera().distanceTo(marker.board().anchor()));
@@ -222,14 +220,14 @@ final class SignSearchRenderer {
             if (line == null) {
                 drawCross(graphics, 4, CLASSIC_CROSS);
             } else {
-                drawPriceLine(graphics, font, diamond, label, line, CLASSIC_TEXT);
+                drawPriceLine(graphics, font, label, line, CLASSIC_TEXT);
             }
             graphics.pose().popMatrix();
         }
     }
 
     private static void drawBarrels(Minecraft mc, GuiGraphicsExtractor graphics, GameRenderState state,
-                                    List<SignSearchGeometry.Projected> markers, ItemStack diamond, ScreenRectangle screen) {
+                                    List<SignSearchGeometry.Projected> markers, ScreenRectangle screen) {
         var highlights = new HashMap<BlockPos, SignSearchGeometry.Projected>();
         for (var projected : markers) {
             if (projected.barrel() != null) {
@@ -248,7 +246,7 @@ final class SignSearchRenderer {
         // Paint distant signs first so a nearer panel can cover one directly behind it.
         for (var projected : markers.reversed()) {
             if (projected.panel() != null) {
-                drawPanel(mc, graphics, state, projected, diamond, screen);
+                drawPanel(mc, graphics, state, projected, screen);
             }
         }
     }
@@ -269,9 +267,9 @@ final class SignSearchRenderer {
         };
     }
 
-    record PriceLine(int diamondIcon, int price, int quantity, int itemIcon, int width) {
-        static PriceLine measure(int priceWidth, int quantityWidth) {
-            int price = PAD + ICON + ICON_GAP;
+    record PriceLine(int currencyIcon, int price, int quantity, int itemIcon, int width) {
+        static PriceLine measure(int priceWidth, int quantityWidth, boolean currencyIcon) {
+            int price = PAD + (currencyIcon ? ICON + ICON_GAP : 0);
             int quantity = price + priceWidth;
             int itemIcon = quantity + quantityWidth + ICON_GAP;
             return new PriceLine(PAD, price, quantity, itemIcon, itemIcon + ICON + PAD);
@@ -279,7 +277,7 @@ final class SignSearchRenderer {
     }
 
     private static void drawPanel(Minecraft mc, GuiGraphicsExtractor graphics, GameRenderState state,
-                                  SignSearchGeometry.Projected projected, ItemStack diamond, ScreenRectangle screen) {
+                                  SignSearchGeometry.Projected projected, ScreenRectangle screen) {
         var marker = projected.marker();
         var panel = projected.panel();
         var label = marker.label();
@@ -288,14 +286,14 @@ final class SignSearchRenderer {
         int border = marker.style() == SignSearchSession.Style.CHEAPEST ? BEST_EDGE : TradeScreenTheme.BORDER;
         state.guiRenderState.addGuiElement(new PanelFill(panel.surface(border), panel.bounds(), screen));
 
-        drawPrice(graphics, mc.font, panel, diamond, label, seller == null ? divider : divider - 9);
+        drawPrice(graphics, mc.font, panel, label, seller == null ? divider : divider - 9);
         if (seller != null) {
             drawSeller(mc, graphics, panel, seller, divider + 9);
         }
     }
 
     private static void drawPrice(GuiGraphicsExtractor graphics, Font font, SignSearchGeometry.Panel panel,
-                                  ItemStack diamond, SignSearchOffer.Label label, float centerY) {
+                                  SignSearchOffer.Label label, float centerY) {
         if (!label.priced()) {
             graphics.pose().pushMatrix().mul(panel.rowPose(CROSS_SIZE, CROSS_SIZE, centerY));
             drawCross(graphics, 1, TradeScreenTheme.ERROR);
@@ -303,17 +301,23 @@ final class SignSearchRenderer {
             return;
         }
 
-        PriceLine line = PriceLine.measure(font.width(label.diamonds()), font.width(label.quantityText()));
+        PriceLine line = measurePriceLine(font, label);
         graphics.pose().pushMatrix().mul(panel.rowPose(line.width(), ROW_HEIGHT, centerY));
-        drawPriceLine(graphics, font, diamond, label, line, TradeScreenTheme.TEXT);
+        drawPriceLine(graphics, font, label, line, TradeScreenTheme.TEXT);
         graphics.pose().popMatrix();
     }
 
-    private static void drawPriceLine(GuiGraphicsExtractor graphics, Font font, ItemStack diamond,
-                                      SignSearchOffer.Label label, PriceLine line, int textColor) {
+    private static PriceLine measurePriceLine(Font font, SignSearchOffer.Label label) {
+        return PriceLine.measure(font.width(label.price()), font.width(label.quantityText()), !label.currencyIcon().isEmpty());
+    }
+
+    private static void drawPriceLine(GuiGraphicsExtractor graphics, Font font, SignSearchOffer.Label label,
+                                      PriceLine line, int textColor) {
         int textY = (ROW_HEIGHT - font.lineHeight + 1) / 2;
-        drawIcon(graphics, diamond, line.diamondIcon());
-        graphics.text(font, label.diamonds(), line.price(), textY, textColor, false);
+        if (!label.currencyIcon().isEmpty()) {
+            drawIcon(graphics, label.currencyIcon(), line.currencyIcon());
+        }
+        graphics.text(font, label.price(), line.price(), textY, textColor, false);
         graphics.text(font, label.quantityText(), line.quantity(), textY, textColor, false);
         drawIcon(graphics, label.item(), line.itemIcon());
     }

@@ -29,7 +29,9 @@ import org.joml.Matrix4f;
 import ru.sink_q.ppltrades.BarrelHudHighlight;
 import ru.sink_q.ppltrades.GuiMeshAssertions;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.PriceDisplay;
 import ru.sink_q.ppltrades.price.ItemVariants;
 
 import java.util.ArrayList;
@@ -134,12 +136,12 @@ public final class SignSearchWorldTest {
         fixture.tick(PriceUnit.AUTO);
         equal(List.of(sign), fixture.session.snapshot(fixture.world).stream().map(SignSearchSession.Marker::pos).toList(),
                 "the selected item excludes other products that match the mask");
-        equal("7", fixture.label(sign).diamonds(), "a priced reverse offer beats an unpriced front");
+        equal("7", fixture.label(sign).price(), "a priced reverse offer beats an unpriced front");
         fixture.tick(PriceUnit.SHULKER);
         equal(1728, fixture.label(sign).quantity(), "upstream shulker unit works for world-search prices");
         fixture.sign(sign, Direction.SOUTH, cobblestone, List.of("Stone", "1 ст - 7 алм"));
         fixture.cycle();
-        equal("7", fixture.label(sign).diamonds(), "a different front-side product cannot hide the right back-side offer");
+        equal("7", fixture.label(sign).price(), "a different front-side product cannot hide the right back-side offer");
     }
 
     private static void pricesWithoutService() {
@@ -191,7 +193,7 @@ public final class SignSearchWorldTest {
         equal(null, resolve(List.of("1 шт - 3 алм"), observed), "no name and multiple local products");
         equal("stone", resolve(List.of("1 шт - 3 алм"), fullSlot).product().key(), "single local product");
         equal("ppltrades.sign_search.unknown_price",
-                ((TranslatableContents) SignSearchOffer.label(null, PriceUnit.AUTO, '.').accessibleText().getContents()).getKey(),
+                ((TranslatableContents) SignSearchOffer.label(null, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.').accessibleText().getContents()).getKey(),
                 "unrecognized price status");
 
         var variant = price("Potion of Swiftness 2", "1 шт - 3 алм", EMPTY, PriceUnit.AUTO, "3", 1);
@@ -203,11 +205,12 @@ public final class SignSearchWorldTest {
             var book = price("Mending", "3 алм", EMPTY, PriceUnit.AUTO, "3", 1);
             equal("enchanted_book@mending=1", ItemVariants.priceKey(book.product().icon()), "unobserved enchantment icon");
         }
-        var line = SignSearchRenderer.PriceLine.measure(16, 25);
-        expect(line.diamondIcon() < line.price() && line.price() < line.quantity() && line.quantity() < line.itemIcon(),
+        var line = SignSearchRenderer.PriceLine.measure(16, 25, true);
+        expect(line.currencyIcon() < line.price() && line.price() < line.quantity() && line.quantity() < line.itemIcon(),
                 "label order: diamond icon, price, dash and quantity, product icon");
-        var readable = (TranslatableContents) SignSearchOffer.label(offer, PriceUnit.PIECE, ',').accessibleText().getContents();
-        equal(List.of("1,25", 1, SignNames.displayName("stone")), List.of(readable.getArgs()),
+        var readable = (TranslatableContents) SignSearchOffer.label(offer, PriceUnit.PIECE, PriceCurrency.DIAMONDS, ',').accessibleText().getContents();
+        equal(List.of(PriceDisplay.withUnit(1.25, PriceCurrency.DIAMONDS).getString().replace("1.25", "1,25"),
+                1, SignNames.displayName("stone")), List.of(readable.getArgs()),
                 "the text label names the item and places price before quantity");
         config.collectPrices = true;
         expect(names == SignNames.searchIndex(registries, config.signSearchAliases), "the local index ignores price collection");
@@ -219,9 +222,9 @@ public final class SignSearchWorldTest {
         var offer = resolve(List.of(item, inscription, "", ""), contents);
         expect(offer != null, "could not read " + item + " / " + inscription + " / "
                 + names.search(item, false, null, 6));
-        var label = SignSearchOffer.label(offer, unit, ',');
+        var label = SignSearchOffer.label(offer, unit, PriceCurrency.DIAMONDS, ',');
         equal(quantity, label.quantity(), item + " / " + inscription + " quantity");
-        equal(diamonds, label.diamonds(), item + " / " + inscription + " price");
+        equal(diamonds, label.price(), item + " / " + inscription + " price");
         expect(label.item() == offer.product().icon(), "the label must keep the resolved icon");
         return offer;
     }
@@ -251,7 +254,7 @@ public final class SignSearchWorldTest {
         fixture.cycle();
         equal(List.of(wanted), fixture.session.snapshot(fixture.world).stream().map(SignSearchSession.Marker::pos).toList(),
                 "selected enchantment and level on a wrapped back side");
-        equal("189", fixture.label(wanted).diamonds(), "book payment in diamond blocks");
+        equal("189", fixture.label(wanted).price(), "book payment in diamond blocks");
         equal("Phaeton123", fixture.marker(wanted).seller(), "book seller uses the existing sign format");
         equal(null, wind.inspect(List.of("Wind Burst", "3 алм"), EMPTY), "payment is not an enchantment level");
         equal(null, wind.inspect(List.of("Wind Charge", "3 шт - 21 аб"), EMPTY), "wind charges are not books");
@@ -309,19 +312,25 @@ public final class SignSearchWorldTest {
         f.sign(neighboringSign, Direction.EAST, List.of("Cobblestone", "1 ст - 8 алм"), BLANK);
         f.session.chunkChanged(f.world, CENTER, false);
         f.tick(PriceUnit.AUTO);
-        equal("3", f.label(sign).diamonds(), "only the matching back supplies the price");
+        equal("3", f.label(sign).price(), "only the matching back supplies the price");
         equal("MarketUser7", f.marker(sign).seller(), "the first valid seller comes from the matching side");
-        equal("8", f.label(neighboringSign).diamonds(), "another sign on the same barrel has its own price");
+        equal("8", f.label(neighboringSign).price(), "another sign on the same barrel has its own price");
         equal(null, f.marker(neighboringSign).seller(), "a sign without a seller keeps a price-only panel");
         f.tick(PriceUnit.PIECE);
         equal(1, f.label(sign).quantity(), "changing priceUnit updates an active search");
-        equal("0,047", f.label(sign).diamonds(), "reformatted immediately");
+        equal("0,047", f.label(sign).price(), "reformatted immediately");
         f.tick(PriceUnit.STACK);
-        equal("3", f.label(sign).diamonds(), "STACK restores a whole stack while the session is active");
+        equal("3", f.label(sign).price(), "STACK restores a whole stack while the session is active");
+        f.tick(PriceUnit.STACK, PriceCurrency.BLOCKS);
+        equal("0,33", f.label(sign).price(), "changing only currency reformats the active selection");
+        expect(f.label(sign).currencyIcon().is(Items.DIAMOND_BLOCK), "the label uses the block icon for block prices");
+        f.tick(PriceUnit.STACK, PriceCurrency.MIXED);
+        expect(f.label(sign).currencyIcon().isEmpty(), "mixed prices carry their own unit labels");
+        equal(PriceDisplay.withUnit(3, PriceCurrency.MIXED).getString(), f.label(sign).price(), "mixed currency format");
 
         f.sign(sign, Direction.SOUTH, BLANK, List.of("Stone", "1 ст - 4 алм"));
         f.cycle();
-        equal("4", f.label(sign).diamonds(), "changed sign text");
+        equal("4", f.label(sign).price(), "changed sign text");
         Vec3 camera = new Vec3(0.5, 60.5, 0);
         var projection = new Matrix4f().perspective((float) Math.toRadians(70), 1.5f, 0.05f, 100, true).rotateY((float) Math.PI);
         var frame = new SignSearchGeometry.Frame(camera, projection, 320, 240);
@@ -335,7 +344,7 @@ public final class SignSearchWorldTest {
         f.cycle();
         equal(before, f.session.snapshot(f.world), "a wall only affects rendering, not the search snapshot");
         var cell = SignSearchRenderer.project(frame, barrels, marker, f, false, true, true);
-        equal("4", cell.marker().label().diamonds(), "price behind the wall");
+        equal("4", cell.marker().label().price(), "price behind the wall");
         expect(cell.panel() != null && cell.barrel() != null && cell.corners().isEmpty(),
                 "the new mode draws a panel and a barrel highlight through the wall when enabled");
         equal(null, SignSearchRenderer.project(frame, barrels, marker, f, false, false, true),
@@ -396,7 +405,7 @@ public final class SignSearchWorldTest {
         f.sign(across, Direction.WEST, List.of("Stone", "1 ст - 2 алм"), BLANK);
         f.session.chunkChanged(f.world, CENTER, false);
         f.tick(PriceUnit.AUTO);
-        equal("2", f.label(across).diamonds(), "sign supported across a chunk boundary");
+        equal("2", f.label(across).price(), "sign supported across a chunk boundary");
         f.supports.remove(support);
         f.session.chunkChanged(f.world, ChunkPos.containing(support), true);
         equal(List.of(), f.session.snapshot(f.world), "support chunk unload removes neighbor");
@@ -406,7 +415,7 @@ public final class SignSearchWorldTest {
         f.supports.put(support, barrelState);
         f.sign(across, Direction.WEST, List.of("stone", "1 ст - 2 алм"), BLANK);
         f.tick(PriceUnit.AUTO);
-        equal("2", f.label(across).diamonds(), "item search is independent of the command handler");
+        equal("2", f.label(across).price(), "item search is independent of the command handler");
         f.session.clear();
         equal(List.of(), f.session.snapshot(f.world), "explicit clear");
         f.session.start(f.world, SignSearchSession.text("stone"));
@@ -567,9 +576,9 @@ public final class SignSearchWorldTest {
         }
         int[] reads = {0};
         var view = new SignSearchSession.ChunkView(positions, positions, p -> { reads[0]++; return null; });
-        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, '.');
+        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.');
         equal(SignSearchSession.ENTITIES_PER_TICK, reads[0], "first tick is bounded");
-        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, '.');
+        session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.');
         equal(80, reads[0], "next tick resumes where it stopped");
     }
 
@@ -597,7 +606,7 @@ public final class SignSearchWorldTest {
         var markers = fixture.session.snapshot(fixture.world);
         equal(List.of(newSign), markers.stream().map(SignSearchSession.Marker::pos).toList(),
                 "rescan discovers a sign added after the original snapshot");
-        equal("4", fixture.label(newSign).diamonds(), "new sign is read from the live chunk");
+        equal("4", fixture.label(newSign).price(), "new sign is read from the live chunk");
     }
 
     private record FakeSign(BlockState state, List<String> front, List<String> back) {}
@@ -624,7 +633,11 @@ public final class SignSearchWorldTest {
         }
 
         void tick(PriceUnit unit) {
-            session.tick(world, CAMERA_BLOCK, this::view, SignSearchWorldTest::inspect, names, unit, ',');
+            tick(unit, PriceCurrency.DIAMONDS);
+        }
+
+        void tick(PriceUnit unit, PriceCurrency currency) {
+            session.tick(world, CAMERA_BLOCK, this::view, SignSearchWorldTest::inspect, names, unit, currency, ',');
         }
 
         void cycle() {

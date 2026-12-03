@@ -4,6 +4,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
+import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
 import ru.sink_q.ppltrades.price.ItemVariants;
 
@@ -57,6 +58,7 @@ final class SignSearchSession {
     private final Map<ChunkPos, Map<BlockPos, Entry>> areas = new HashMap<>();
     private Scan scan;
     private PriceUnit priceUnit;
+    private PriceCurrency priceCurrency;
     private char separator;
     private Object names;
     private boolean dirty;
@@ -208,7 +210,7 @@ final class SignSearchSession {
 
     void tick(Object current, BlockPos camera, Function<ChunkPos, ChunkView> loadedChunk,
               BiFunction<List<String>, BarrelContents, SignSearchOffer.Listing> resolve, Object names,
-              PriceUnit unit, char separator) {
+              PriceUnit unit, PriceCurrency currency, char separator) {
         changeWorld(current);
         if (!active(current)) {
             return;
@@ -229,8 +231,9 @@ final class SignSearchSession {
             queueNearby();
             dirty = true;
         }
-        if (priceUnit != unit || this.separator != separator) {
+        if (priceUnit != unit || priceCurrency != currency || this.separator != separator) {
             priceUnit = unit;
+            priceCurrency = currency;
             this.separator = separator;
             dirty = true;
         }
@@ -311,7 +314,7 @@ final class SignSearchSession {
                 Style style = listing.observedEmpty() ? Style.EMPTY : pos.equals(cheapest) ? Style.CHEAPEST : Style.STANDARD;
                 var candidate = entry.candidate();
                 markers.add(new Marker(pos, candidate.barrel(), SignSearchGeometry.board(candidate.board(), pos, candidate.barrel()),
-                        SignSearchOffer.label(listing.offer(), priceUnit, separator), style, listing.seller()));
+                        SignSearchOffer.label(listing.offer(), priceUnit, priceCurrency, separator), style, listing.seller()));
             }
         }
         published = new Published(world, List.copyOf(markers),

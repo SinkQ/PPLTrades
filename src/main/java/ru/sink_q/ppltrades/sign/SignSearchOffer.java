@@ -2,6 +2,7 @@ package ru.sink_q.ppltrades.sign;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
 import ru.sink_q.ppltrades.PriceDisplay;
@@ -12,6 +13,7 @@ import java.util.regex.Pattern;
 
 record SignSearchOffer(SignProduct product, int packSize, double payment) {
     private static final Pattern PLAYER_NAME = Pattern.compile("[A-Za-z0-9_]{3,16}");
+    private static final Pattern DECIMAL_POINT = Pattern.compile("(?<=\\d)\\.(?=\\d)");
 
     record Listing(SignSearchOffer offer, boolean observedEmpty, String seller, String productKey) {}
 
@@ -65,7 +67,7 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
         return offer.packSize(product.maxStack(), product.slotSize());
     }
 
-    record Label(ItemStack item, String diamonds, int quantity, Component accessibleText) {
+    record Label(ItemStack item, ItemStack currencyIcon, String price, int quantity, Component accessibleText) {
         boolean priced() {
             return quantity > 0;
         }
@@ -75,14 +77,23 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
         }
     }
 
-    static Label label(SignSearchOffer offer, PriceUnit unit, char decimalSeparator) {
+    static Label label(SignSearchOffer offer, PriceUnit unit, PriceCurrency currency, char decimalSeparator) {
         if (offer == null) {
-            return new Label(ItemStack.EMPTY, "", 0, Component.translatable("ppltrades.sign_search.unknown_price"));
+            return new Label(ItemStack.EMPTY, ItemStack.EMPTY, "", 0,
+                    Component.translatable("ppltrades.sign_search.unknown_price"));
         }
         int quantity = PriceDisplay.quantity(unit, offer.product.maxStack(), offer.payment / offer.packSize);
-        String diamonds = PriceDisplay.format(offer.payment * quantity / offer.packSize, PriceCurrency.DIAMONDS)
-                .getString().replace('.', decimalSeparator);
-        return new Label(offer.product.icon(), diamonds, quantity, Component.translatable(
-                "ppltrades.sign_search.price_text", diamonds, quantity, SignNames.displayName(offer.product.key())));
+        double diamonds = offer.payment * quantity / offer.packSize;
+        ItemStack currencyIcon = switch (currency) {
+            case DIAMONDS -> new ItemStack(Items.DIAMOND);
+            case BLOCKS -> new ItemStack(Items.DIAMOND_BLOCK);
+            case MIXED -> ItemStack.EMPTY;
+        };
+        String withUnit = DECIMAL_POINT.matcher(PriceDisplay.withUnit(diamonds, currency).getString())
+                .replaceAll(Character.toString(decimalSeparator));
+        String price = currencyIcon.isEmpty() ? withUnit
+                : PriceDisplay.format(diamonds, currency).getString().replace('.', decimalSeparator);
+        return new Label(offer.product.icon(), currencyIcon, price, quantity, Component.translatable(
+                "ppltrades.sign_search.price_text", withUnit, quantity, SignNames.displayName(offer.product.key())));
     }
 }

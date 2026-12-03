@@ -27,6 +27,7 @@ import org.joml.Matrix4fc;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.PriceDisplay;
 
 import java.text.DecimalFormatSymbols;
 import java.util.List;
@@ -154,7 +155,7 @@ public final class SignSearchWorld {
         SESSION.tick(level, mc.gameRenderer.mainCamera().blockPosition(),
                 pos -> loadedChunk(level, pos, filtered), (side, contents) -> SignSearchOffer.inspect(side, contents,
                         name -> SignProduct.search(name, names, contents, registries)),
-                names, config.priceUnit, decimal);
+                names, config.priceUnit, PriceDisplay.currency(), decimal);
     }
 
     private static SignSearchSession.ChunkView loadedChunk(ClientLevel level, ChunkPos pos, boolean filtered) {
