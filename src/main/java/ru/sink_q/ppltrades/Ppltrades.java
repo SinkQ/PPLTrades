@@ -91,6 +91,7 @@ public class Ppltrades implements ClientModInitializer {
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
+            ru.sink_q.ppltrades.price.SignScanner.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });
@@ -131,6 +132,7 @@ public class Ppltrades implements ClientModInitializer {
         }
         if (isCollectingActive()) {
             BarrelCollector.tick(mc);
+            ru.sink_q.ppltrades.price.SignScanner.tick(mc);
             if ((ticks % REPORTS_FLUSH_TICKS == 0 && PriceApi.hasQueued()) || PriceApi.hasFullBatch()) {
                 PriceApi.flush(PepeLand.currentAddress());
             }

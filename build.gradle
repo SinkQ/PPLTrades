@@ -232,6 +232,12 @@ tasks.register('testDealMath', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.sign.DealMathTest'
 }
 
+tasks.register('testSignListings', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.price.SignListingsTest'
+}
+
 tasks.register('testItemVariantsBundle', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -266,7 +272,7 @@ tasks.named('test') {
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
             'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',
             'testSignHintLogic', 'testShopStats', 'testShopNotifier', 'testShopLayout', 'testDealMath',
-            'testShopPollPolicy', 'testFlushBackoff'
+            'testShopPollPolicy', 'testFlushBackoff', 'testSignListings'
 }
 
 jar {
