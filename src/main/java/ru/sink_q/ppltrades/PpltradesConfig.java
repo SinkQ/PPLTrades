@@ -95,6 +95,8 @@ public final class PpltradesConfig {
     public boolean signSearchClassicMode = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;
+    public boolean signSearchCategoryBeam = true;
+    public boolean signSearchCategoryBeamSound = true;
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */

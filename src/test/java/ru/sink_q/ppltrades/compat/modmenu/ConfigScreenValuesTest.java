@@ -67,7 +67,7 @@ public final class ConfigScreenValuesTest {
         config.apiUrl = "https://previous.example.org";
         config.signSearchAliases = aliases;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 41 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 43 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
@@ -121,7 +121,8 @@ public final class ConfigScreenValuesTest {
 
     private static void verifyBarrelTabs() {
         var expected = Map.of(
-                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "aliases"),
+                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search",
+                        "category_beam", "category_beam_sound", "aliases"),
                 Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
                         "shop_notifications", "shop_undercut_alerts"),
                 Tab.DEALS, List.of("deal_hints", "deal_panel_style"));

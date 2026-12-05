@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
  * Чистая логика без Minecraft: размер стака и «слота» подставляет вызывающий код.
  */
 public final class SignOfferParser {
-    public enum Unit { PIECE, STACK, SLOT, SHULKER }
+    public enum Unit { PIECE, BLOCK, STACK, SLOT, SHULKER }
 
     public enum Currency { DIAMOND, BLOCK }
 
@@ -41,7 +41,7 @@ public final class SignOfferParser {
         /** Сколько предметов в партии или -1, если получается дробное число. */
         public int packSize(int maxStack, Integer slotSize) {
             int unitSize = switch (unit) {
-                case PIECE -> 1;
+                case PIECE, BLOCK -> 1;
                 case STACK -> maxStack;
                 case SLOT -> slotSize != null ? slotSize : maxStack;
                 case SHULKER -> 27 * maxStack;
@@ -60,13 +60,27 @@ public final class SignOfferParser {
             double d = priceDiamonds();
             return d >= 1 && Math.abs(d - Math.rint(d)) < 1e-6;
         }
+
+        int tradePackSize(int maxStack, Integer slotSize) {
+            if (form == Form.NO_CURRENCY || !wholePrice()
+                    || unit == Unit.SLOT && slotSize == null && maxStack > 1) {
+                return -1;
+            }
+            return packSize(maxStack, slotSize);
+        }
+
+        private boolean validNumbers() {
+            return quantity > 0 && quantity <= 10_000 && price > 0 && price <= 100_000;
+        }
     }
 
-    private static final String NUM = "(?<![\\p{L}\\d.,])(\\d{1,6}(?:[.,]\\d{1,2})?)";
+    private static final String NUM = "(?<![\\p{L}\\d.,])([-−]?\\d{1,6}(?:[.,]\\d{1,2})?)";
     private static final String UNIT = "(?<![\\p{L}])(шт(?:ук[аи]?|уки)?|pcs|ст(?:ак(?:а|ов|и)?|ек(?:а|ов|и)?|к)?|stacks?|слот(?:а|ов)?|сл"
             + "|шалкер(?:а|ов)?|шалк|шулкер(?:а|ов)?|шб|бл(?:ок(?:а|ов)?)?)(?![\\p{L}])\\.?";
     private static final String CUR = "(?<![\\p{L}])(аб|ab|алм(?:аз(?:ик)?(?:а|ов|ы|ик(?:а|ов)?)?)?|ал|diamonds?|dia)(?![\\p{L}])\\.?";
-    private static final String SEP = "\\s*(?:[-‐‑‒–—―=:→>/\\\\|]+|за|по)?\\s*";
+    private static final String RELATION = "[-‐‑‒–—―=:]";
+    private static final String SEPARATOR = "[-‐‑‒–—―=:→>/\\\\|]";
+    private static final String SEP = "\\s*(?:" + separators(SEPARATOR) + "|за|по)?\\s*";
 
     private static final int FLAGS = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS;
     /** «1 шт - 40 алм», «стак = 2 алмаза». */
@@ -77,7 +91,7 @@ public final class SignOfferParser {
     private static final Pattern NO_CURRENCY = Pattern.compile("(?:" + NUM + "\\s*)?" + UNIT + SEP + NUM
             + "(?!\\s*[\\p{L}\\d])", FLAGS);
     /** «64 - 1 алмаз»: количество без единицы, значит штуки. */
-    private static final Pattern BARE_QTY = Pattern.compile(NUM + "\\s*[-‐‑‒–—―=:]+\\s*" + NUM + "\\s*" + CUR, FLAGS);
+    private static final Pattern BARE_QTY = Pattern.compile(NUM + "\\s*" + separators(RELATION) + "\\s*" + NUM + "\\s*" + CUR, FLAGS);
     /** «1 алм». */
     private static final Pattern PRICE_ONLY = Pattern.compile(NUM + "\\s*" + CUR, FLAGS);
     private static final List<Pattern> FORMS = List.of(QTY_FIRST, PRICE_FIRST, BARE_QTY, NO_CURRENCY, PRICE_ONLY);
@@ -85,21 +99,15 @@ public final class SignOfferParser {
     private SignOfferParser() {
     }
 
+    private static String separators(String chars) {
+        // After the first separator, a dash attached to digits belongs to the number.
+        return chars + "(?:(?!-\\d)" + chars + ")*";
+    }
+
     /** Первая строка с полной записью цены; если таких нет — с неполной. null, если цены нет. */
     public static Offer parse(List<String> lines) {
-        for (Pattern pattern : FORMS) {
-            for (int i = 0; i < lines.size(); i++) {
-                String line = lines.get(i);
-                if (line == null || line.isBlank()) {
-                    continue;
-                }
-                Offer offer = match(pattern, i, fixMixedScript(line));
-                if (offer != null) {
-                    return offer;
-                }
-            }
-        }
-        return null;
+        var parsed = inspect(lines);
+        return parsed.malformed() ? null : parsed.first();
     }
 
     private static final Pattern MIXED_WORD = Pattern.compile("[\\p{IsLatin}\\p{IsCyrillic}]*\\p{IsCyrillic}[\\p{IsLatin}\\p{IsCyrillic}]*");
@@ -125,9 +133,14 @@ public final class SignOfferParser {
         }
     }
 
-    /** Independent expressions on one side, with the most specific syntax taking precedence on each span. */
-    static List<Offer> searchOffers(List<String> lines) {
+    /** Keep malformed spans for title extraction and suppress prices from that side. */
+    record Parsed(Offer first, List<Offer> offers, boolean malformed) {}
+
+    static Parsed inspect(List<String> lines) {
         List<Offer> offers = new ArrayList<>();
+        Offer first = null;
+        int firstPriority = FORMS.size();
+        boolean malformed = false;
         for (int i = 0; i < lines.size(); i++) {
             String line = lines.get(i);
             if (line == null || line.isBlank()) {
@@ -135,7 +148,8 @@ public final class SignOfferParser {
             }
             String normalized = fixMixedScript(line);
             List<Span> spans = new ArrayList<>();
-            for (Pattern pattern : FORMS) {
+            for (int priority = 0; priority < FORMS.size(); priority++) {
+                Pattern pattern = FORMS.get(priority);
                 Matcher matcher = pattern.matcher(normalized);
                 while (matcher.find()) {
                     int start = matcher.start();
@@ -145,14 +159,16 @@ public final class SignOfferParser {
                     }
                     spans.add(new Span(start, end));
                     Offer offer = toOffer(pattern, i, matcher);
-                    if (offer == null) {
-                        return List.of(); // A malformed lot must not turn into a price-only offer.
+                    if (priority < firstPriority) {
+                        first = offer;
+                        firstPriority = priority;
                     }
+                    malformed |= !offer.validNumbers();
                     offers.add(offer);
                 }
             }
         }
-        return offers;
+        return new Parsed(first, malformed ? List.of() : offers, malformed);
     }
 
     /** In «Острот 5 - 10 алм», a recognized book title can own the number before the dash. */
@@ -160,21 +176,6 @@ public final class SignOfferParser {
         Matcher matcher = BARE_QTY.matcher(fixMixedScript(line)).region(offer.start(), offer.end());
         return matcher.matches() ? new Offer(offer.line(), matcher.start(2), offer.end(), 1, Unit.PIECE,
                 offer.price(), offer.currency(), Form.NO_QUANTITY) : null;
-    }
-
-    private static Offer match(Pattern pattern, int lineIndex, String line) {
-        Matcher m = pattern.matcher(line);
-        while (m.find()) {
-            try {
-                Offer offer = toOffer(pattern, lineIndex, m);
-                if (offer != null) {
-                    return offer;
-                }
-            } catch (NumberFormatException ignored) {
-                // число не разобралось — ищем дальше
-            }
-        }
-        return null;
     }
 
     private static Offer toOffer(Pattern pattern, int line, Matcher m) {
@@ -197,14 +198,11 @@ public final class SignOfferParser {
     }
 
     private static Offer offer(int line, Matcher m, double qty, Unit unit, double price, Currency currency, Form form) {
-        if (!(qty > 0) || !(price > 0) || qty > 10_000 || price > 100_000) {
-            return null;
-        }
         return new Offer(line, m.start(), m.end(), qty, unit, price, currency, form);
     }
 
     private static double number(String s) {
-        return Double.parseDouble(asciiDigits(s).replace(',', '.'));
+        return Double.parseDouble(asciiDigits(s).replace(',', '.').replace('−', '-'));
     }
 
     static String asciiDigits(String text) {
@@ -220,7 +218,10 @@ public final class SignOfferParser {
 
     static Unit unit(String word) {
         String w = word.toLowerCase(Locale.ROOT);
-        if (w.startsWith("шт") || w.startsWith("pcs") || w.startsWith("бл")) {
+        if (w.startsWith("бл")) {
+            return Unit.BLOCK;
+        }
+        if (w.startsWith("шт") || w.startsWith("pcs")) {
             return Unit.PIECE;
         }
         if (w.startsWith("сл")) {

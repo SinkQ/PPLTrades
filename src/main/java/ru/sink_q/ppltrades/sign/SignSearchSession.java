@@ -4,8 +4,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.price.ItemVariants;
 
 import java.text.Normalizer;
@@ -22,28 +24,42 @@ import java.util.Map;
 import java.util.SequencedSet;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /** Search state and bounded scanner. A tick reads live block entities; rendering reads the published snapshot. */
 final class SignSearchSession {
     static final int RANGE = 64;
+    static final int CATEGORY_BEAM_RANGE = 64;
+    private static final int CATEGORY_ARRIVAL_RANGE = 10;
+    private static final long CATEGORY_FADE_NANOS = 2_000_000_000L;
     private static final int CHUNK_RADIUS = RANGE / 16;
     static final int CHUNKS_PER_TICK = 6;
     static final int ENTITIES_PER_TICK = 48;
+    static final long SCAN_BUDGET_NANOS = 4_000_000;
     private static final List<ChunkPos> NEARBY = nearbyOffsets();
     static final Comparator<BlockPos> POSITION_ORDER = Comparator.<BlockPos>comparingInt(BlockPos::getX)
             .thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ);
 
     record Candidate(BlockPos barrel, AABB board, List<String> front, List<String> back, BarrelContents contents) {}
     record ChunkView(Object identity, Collection<BlockPos> livePositions, Function<BlockPos, Candidate> read) {}
-    enum Style { STANDARD, CHEAPEST, EMPTY }
+    enum Style { STANDARD, CHEAPEST, EMPTY, INSUFFICIENT }
     record Marker(BlockPos pos, BlockPos barrel, SignSearchGeometry.Board board, SignSearchOffer.Label label,
                   Style style, String seller) {}
-    record ItemSummary(ItemStack item, int found, int empty) {}
+    record ItemSummary(ItemStack item, int found, int empty, int insufficient) {}
     private record Published(Object world, List<Marker> markers, ItemSummary itemSummary) {}
     private record Entry(Candidate candidate, SignSearchOffer.Listing listing) {}
-    private record Scan(ChunkPos pos, Object identity, Iterator<BlockPos> positions, Map<BlockPos, Entry> matches) {}
+    private record Scan(ChunkPos pos, Object identity, Iterator<BlockPos> positions, Map<BlockPos, Entry> entries) {}
+    private record BeamFade(long started, float from, float to) {
+        float opacity(long now) {
+            float progress = Math.clamp((now - started) / (float) CATEGORY_FADE_NANOS, 0.0F, 1.0F);
+            float eased = progress * progress * (3.0F - 2.0F * progress);
+            return from + (to - from) * eased;
+        }
+    }
+    private record BeamFades(Object world, Map<TradeCategoryBeam, BeamFade> transitions) {}
+    private static final BeamFades NO_BEAMS = new BeamFades(null, Map.of());
 
     private interface Search {
         SignSearchOffer.Listing find(Candidate candidate,
@@ -56,13 +72,26 @@ final class SignSearchSession {
     private BlockPos cameraBlock;
     private final SequencedSet<ChunkPos> queued = new LinkedHashSet<>();
     private final Map<ChunkPos, Map<BlockPos, Entry>> areas = new HashMap<>();
+    private final LongSupplier nanoTime;
     private Scan scan;
     private PriceUnit priceUnit;
     private PriceCurrency priceCurrency;
     private char separator;
     private Object names;
     private boolean dirty;
+    private TradeCategoryBeam categoryBeam;
+    private boolean categoryBeamActive;
+    private boolean categoryReached;
+    private volatile BeamFades beamFades = NO_BEAMS;
     private volatile Published published = new Published(null, List.of(), null);
+
+    SignSearchSession() {
+        this(System::nanoTime);
+    }
+
+    SignSearchSession(LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
+    }
 
     static Predicate<String> mask(String mask) {
         return Pattern.compile(mask).asPredicate();
@@ -113,27 +142,38 @@ final class SignSearchSession {
             return front;
         }
         var back = resolve.apply(candidate.back());
-        return front == null || hasAvailablePrice(back) || front.observedEmpty() && back != null && !back.observedEmpty()
+        return front == null || hasAvailablePrice(back)
+                || front.observedEmpty() && back != null && !back.observedEmpty()
                 ? back : front;
     }
 
     private static boolean hasAvailablePrice(SignSearchOffer.Listing listing) {
-        return listing != null && !listing.observedEmpty() && listing.offer() != null;
+        return listing != null && listing.hadEnoughStock() && listing.offer() != null;
     }
 
     private boolean startSearch(Object world, Search search, ItemStack item) {
-        clear();
+        if (this.world == world) {
+            clear();
+        } else {
+            changeWorld(world);
+        }
         if (world == null || search == null) {
             return false;
         }
         this.world = world;
         this.search = search;
-        var summary = item.isEmpty() ? null : new ItemSummary(item.copyWithCount(1), 0, 0);
+        categoryBeam = item.isEmpty() ? null : TradeCategoryBeam.forEntry(TradeCategories.get(item));
+        var summary = item.isEmpty() ? null : new ItemSummary(item.copyWithCount(1), 0, 0, 0);
         published = new Published(world, List.of(), summary);
         return true;
     }
 
     void clear() {
+        fadeOutCategoryBeam();
+        resetSearch();
+    }
+
+    private void resetSearch() {
         world = null;
         search = null;
         center = null;
@@ -144,11 +184,17 @@ final class SignSearchSession {
         published = new Published(null, List.of(), null);
         names = null;
         dirty = false;
+        categoryBeam = null;
+        categoryBeamActive = false;
+        categoryReached = false;
     }
 
     void changeWorld(Object next) {
         if (world != next) {
-            clear();
+            resetSearch();
+        }
+        if (beamFades.world() != next) {
+            beamFades = NO_BEAMS;
         }
     }
 
@@ -168,6 +214,68 @@ final class SignSearchSession {
     ItemSummary itemSummary(Object current) {
         Published currentSnapshot = published;
         return currentSnapshot.world() == current ? currentSnapshot.itemSummary() : null;
+    }
+
+    void setCategoryBeam(TradeCategoryBeam beam) {
+        categoryBeam = beam;
+    }
+
+    List<TradeCategoryBeam> visibleCategoryBeams(Object current, Vec3 player) {
+        var fades = beamFades;
+        if (fades.world() != current || fades.transitions().isEmpty()) {
+            return List.of();
+        }
+        long now = nanoTime.getAsLong();
+        List<TradeCategoryBeam> visible = new ArrayList<>();
+        fades.transitions().forEach((beam, fade) -> {
+            float opacity = fade.opacity(now);
+            if (opacity > 0 && inCategoryBeamRange(beam.origin().distanceToSqr(player))) {
+                visible.add(beam.withOpacity(opacity));
+            }
+        });
+        return visible;
+    }
+
+    /** Returns the beam only on the tick it appears, for the spatial sound. */
+    TradeCategoryBeam updateCategoryBeam(Object current, Vec3 player) {
+        if (!active(current) || categoryBeam == null || categoryReached) {
+            return null;
+        }
+        double distance = categoryBeam.origin().distanceToSqr(player);
+        if (distance <= CATEGORY_ARRIVAL_RANGE * CATEGORY_ARRIVAL_RANGE) {
+            categoryReached = true;
+            fadeOutCategoryBeam();
+            return null;
+        }
+        if (categoryBeamActive || !inCategoryBeamRange(distance)) {
+            return null;
+        }
+        categoryBeamActive = true;
+        animateCategoryBeam(1.0F);
+        return categoryBeam;
+    }
+
+    private static boolean inCategoryBeamRange(double distanceSquared) {
+        return distanceSquared <= CATEGORY_BEAM_RANGE * CATEGORY_BEAM_RANGE;
+    }
+
+    private void fadeOutCategoryBeam() {
+        if (categoryBeamActive) {
+            animateCategoryBeam(0.0F);
+            categoryBeamActive = false;
+        }
+    }
+
+    private void animateCategoryBeam(float target) {
+        long now = nanoTime.getAsLong();
+        var transitions = new HashMap<>(beamFades.transitions());
+        BeamFade previous = transitions.remove(categoryBeam);
+        float opacity = previous == null ? 0.0F : previous.opacity(now);
+        transitions.values().removeIf(fade -> fade.to() == 0 && fade.opacity(now) == 0);
+        if (opacity > 0 || target > 0) {
+            transitions.put(categoryBeam, new BeamFade(now, opacity, target));
+        }
+        beamFades = new BeamFades(world, Map.copyOf(transitions));
     }
 
     void chunkChanged(Object current, ChunkPos pos, boolean unloaded) {
@@ -220,15 +328,23 @@ final class SignSearchSession {
             dirty = true;
         }
         ChunkPos nextCenter = ChunkPos.containing(camera);
-        if (!nextCenter.equals(center) || this.names != names) {
-            if (this.names != names) {
-                areas.clear();
-                this.names = names;
-            }
+        if (this.names != names || center == null) {
+            this.names = names;
+            areas.clear();
             center = nextCenter;
             scan = null;
+            queued.clear();
+            queueNearby(null);
+            dirty = true;
+        } else if (!nextCenter.equals(center)) {
+            ChunkPos previousCenter = center;
+            center = nextCenter;
             areas.keySet().removeIf(pos -> !near(pos));
-            queueNearby();
+            queued.removeIf(pos -> !near(pos));
+            if (scan != null && !near(scan.pos())) {
+                scan = null;
+            }
+            queueNearby(previousCenter);
             dirty = true;
         }
         if (priceUnit != unit || priceCurrency != currency || this.separator != separator) {
@@ -238,30 +354,37 @@ final class SignSearchSession {
             dirty = true;
         }
 
+        long started = nanoTime.getAsLong();
         int entities = 0;
         for (int chunks = 0; chunks < CHUNKS_PER_TICK && entities < ENTITIES_PER_TICK; chunks++) {
+            if (chunks > 0 && nanoTime.getAsLong() - started >= SCAN_BUDGET_NANOS) {
+                break;
+            }
+            ChunkView chunk;
             if (scan == null) {
                 if (queued.isEmpty()) {
-                    queueNearby();
+                    queueNearby(null);
                     break;
                 }
                 ChunkPos pos = queued.removeFirst();
-                ChunkView chunk = loadedChunk.apply(pos);
+                chunk = loadedChunk.apply(pos);
                 if (chunk == null) {
                     dirty |= areas.remove(pos) != null;
                     continue;
                 }
                 // The fastutil map can be edited before the next tick, even while the chunk stays loaded.
                 scan = new Scan(pos, chunk.identity(), List.copyOf(chunk.livePositions()).iterator(), new HashMap<>());
+            } else {
+                chunk = loadedChunk.apply(scan.pos());
             }
-            ChunkView chunk = loadedChunk.apply(scan.pos());
             if (chunk == null || scan.identity() != chunk.identity()) {
                 dirty |= areas.remove(scan.pos()) != null;
                 scan = null;
                 continue;
             }
             Map<BlockPos, Entry> previous = areas.getOrDefault(scan.pos(), Map.of());
-            while (entities < ENTITIES_PER_TICK && scan.positions().hasNext()) {
+            while (entities < ENTITIES_PER_TICK && scan.positions().hasNext()
+                    && (entities == 0 || nanoTime.getAsLong() - started < SCAN_BUDGET_NANOS)) {
                 BlockPos pos = scan.positions().next();
                 entities++;
                 Candidate candidate = chunk.read().apply(pos);
@@ -269,22 +392,19 @@ final class SignSearchSession {
                     continue;
                 }
                 Entry old = previous.get(pos);
-                if (old != null && old.candidate().equals(candidate)) {
-                    scan.matches().put(pos, old);
-                    continue;
-                }
-                var listing = search.find(candidate, resolve);
-                if (listing != null) {
-                    scan.matches().put(pos, new Entry(candidate, listing));
-                }
+                var entry = old != null && old.candidate().equals(candidate) ? old
+                        : new Entry(candidate, search.find(candidate, resolve));
+                scan.entries().put(pos, entry);
             }
             if (!scan.positions().hasNext()) {
-                scan.matches().keySet().retainAll(chunk.livePositions());
-                if (!previous.equals(scan.matches())) {
-                    areas.put(scan.pos(), scan.matches());
+                scan.entries().keySet().retainAll(chunk.livePositions());
+                if (!previous.equals(scan.entries())) {
+                    areas.put(scan.pos(), scan.entries());
                     dirty = true;
                 }
                 scan = null;
+            } else {
+                break;
             }
         }
         publish();
@@ -299,26 +419,35 @@ final class SignSearchSession {
         ItemSummary summary = published.itemSummary();
         int found = 0;
         int empty = 0;
+        int insufficient = 0;
         for (var entries : areas.values()) {
             for (var match : entries.entrySet()) {
                 BlockPos pos = match.getKey();
                 Entry entry = match.getValue();
                 var listing = entry.listing();
+                if (listing == null) {
+                    continue;
+                }
                 if (summary != null && pos.distSqr(cameraBlock) <= RANGE * RANGE) {
                     if (listing.observedEmpty()) {
                         empty++;
                     } else {
                         found++;
+                        if (listing.observedInsufficient()) {
+                            insufficient++;
+                        }
                     }
                 }
-                Style style = listing.observedEmpty() ? Style.EMPTY : pos.equals(cheapest) ? Style.CHEAPEST : Style.STANDARD;
+                Style style = listing.observedEmpty() ? Style.EMPTY
+                        : listing.observedInsufficient() ? Style.INSUFFICIENT
+                        : pos.equals(cheapest) ? Style.CHEAPEST : Style.STANDARD;
                 var candidate = entry.candidate();
                 markers.add(new Marker(pos, candidate.barrel(), SignSearchGeometry.board(candidate.board(), pos, candidate.barrel()),
                         SignSearchOffer.label(listing.offer(), priceUnit, priceCurrency, separator), style, listing.seller()));
             }
         }
         published = new Published(world, List.copyOf(markers),
-                summary == null ? null : new ItemSummary(summary.item(), found, empty));
+                summary == null ? null : new ItemSummary(summary.item(), found, empty, insufficient));
         dirty = false;
     }
 
@@ -326,15 +455,26 @@ final class SignSearchSession {
         BlockPos best = null;
         double bestPrice = Double.POSITIVE_INFINITY;
         double bestDistance = Double.POSITIVE_INFINITY;
+        String product = null;
         for (var entries : areas.values()) {
             for (var entry : entries.entrySet()) {
                 var listing = entry.getValue().listing();
-                if (listing.observedEmpty() || listing.offer() == null) {
+                if (listing == null) {
                     continue;
                 }
                 BlockPos pos = entry.getKey();
                 double distance = pos.distSqr(cameraBlock);
                 if (distance > RANGE * RANGE) {
+                    continue;
+                }
+                String key = listing.productKey();
+                if (key != null) {
+                    if (product != null && !product.equals(key)) {
+                        return null;
+                    }
+                    product = key;
+                }
+                if (!listing.hadEnoughStock() || listing.offer() == null) {
                     continue;
                 }
                 double price = listing.offer().diamondsPerPiece();
@@ -350,13 +490,21 @@ final class SignSearchSession {
     }
 
     private boolean near(ChunkPos pos) {
+        return near(center, pos);
+    }
+
+    private static boolean near(ChunkPos center, ChunkPos pos) {
         return center != null && Math.abs(center.x() - pos.x()) <= CHUNK_RADIUS
                 && Math.abs(center.z() - pos.z()) <= CHUNK_RADIUS;
     }
 
-    private void queueNearby() {
-        queued.clear();
-        NEARBY.forEach(offset -> queued.add(new ChunkPos(center.x() + offset.x(), center.z() + offset.z())));
+    private void queueNearby(ChunkPos previousCenter) {
+        for (ChunkPos offset : NEARBY) {
+            var pos = new ChunkPos(center.x() + offset.x(), center.z() + offset.z());
+            if (!near(previousCenter, pos)) {
+                queued.addLast(pos);
+            }
+        }
     }
 
     private static List<ChunkPos> nearbyOffsets() {

@@ -68,6 +68,11 @@ public final class ItemNameIndex {
         return names.size();
     }
 
+    List<String> exactKeys(String text) {
+        String normalized = normalize(text);
+        return names.stream().filter(name -> name.text().equals(normalized)).map(Name::key).distinct().toList();
+    }
+
     /**
      * Лучшие кандидаты по убыванию уверенности, не больше {@code limit}.
      *

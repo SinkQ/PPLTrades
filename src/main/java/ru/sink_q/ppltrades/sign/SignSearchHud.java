@@ -43,9 +43,15 @@ final class SignSearchHud {
         String title = summary.item().getItemName().getString();
         Component found = Component.translatable("ppltrades.sign_search.hud.found", summary.found());
         Component empty = Component.translatable("ppltrades.sign_search.hud.empty", summary.empty());
+        Component insufficient = summary.insufficient() == 0 ? null
+                : Component.translatable("ppltrades.sign_search.hud.insufficient", summary.insufficient());
         int iconWidth = ICON_SIZE + ICON_GAP;
-        int width = Math.min(graphics.guiWidth() - 2 * MARGIN, 2 * PADDING +
-                Math.max(iconWidth + font.width(title), Math.max(font.width(found), font.width(empty))));
+        int countWidth = Math.max(font.width(found), font.width(empty));
+        if (insufficient != null) {
+            countWidth = Math.max(countWidth, font.width(insufficient));
+        }
+        int width = Math.min(graphics.guiWidth() - 2 * MARGIN,
+                2 * PADDING + Math.max(iconWidth + font.width(title), countWidth));
         int titleWidth = width - 2 * PADDING - iconWidth;
         title = shorten(font, title, titleWidth);
 
@@ -55,7 +61,8 @@ final class SignSearchHud {
         int iconY = y + PADDING;
         int foundY = iconY + ICON_SIZE + 3;
         int emptyY = foundY + font.lineHeight + 2;
-        int bottom = emptyY + font.lineHeight + PADDING;
+        int insufficientY = emptyY + font.lineHeight + 2;
+        int bottom = (insufficient == null ? emptyY : insufficientY) + font.lineHeight + PADDING;
         TradeScreenTheme.surface(graphics, x, y, width, bottom - y,
                 TradeScreenTheme.PANEL, TradeScreenTheme.BORDER);
         graphics.item(summary.item(), textX, iconY);
@@ -63,6 +70,10 @@ final class SignSearchHud {
                 TradeScreenTheme.TEXT, false);
         graphics.text(font, found, textX, foundY, TradeScreenTheme.TEXT, false);
         graphics.text(font, empty, textX, emptyY, TradeScreenTheme.MUTED, false);
+        if (insufficient != null) {
+            String detail = shorten(font, insufficient.getString(), width - 2 * PADDING);
+            graphics.text(font, detail, textX, insufficientY, TradeScreenTheme.MUTED, false);
+        }
         return bottom;
     }
 
