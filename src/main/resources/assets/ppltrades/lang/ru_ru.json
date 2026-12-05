@@ -36,6 +36,8 @@
   "ppltrades.sign_search.price_text": "%s — %s × %s",
   "ppltrades.sign_search.hud.found": "Найдено лотов: %s",
   "ppltrades.sign_search.hud.empty": "Пустых: %s",
+  "ppltrades.sign_search.insufficient": "Не хватало на партию",
+  "ppltrades.sign_search.hud.insufficient": "Не хватало на партию: %s",
   "ppltrades.sign_search.hud.control": "%1$s — %2$s",
   "ppltrades.message.searching_signs": "Поиск по табличкам: %s",
   "ppltrades.message.searching_signs.both": "Поиск по табличкам: %1$s · %2$s",

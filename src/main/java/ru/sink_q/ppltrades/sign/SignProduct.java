@@ -9,14 +9,20 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.ToDoubleFunction;
+import java.util.regex.Pattern;
 
 /** Uses the offer text to identify the product before borrowing any slot data from a barrel. */
 record SignProduct(String key, ItemStack icon, int maxStack, Integer slotSize) {
     static final double DEAL_MIN_CONFIDENCE = 0.55;
     private static final double SEARCH_MIN_CONFIDENCE = 0.76;
     private static final double SEARCH_MARGIN = 0.07;
+    private static final Pattern REDSTONE = Pattern.compile("р[еэ]дстоу?н|redstone");
 
-    static String dealKey(String name, ItemNameIndex index, BarrelContents contents, ToDoubleFunction<String> popularity) {
+    static String dealKey(String name, SignOfferParser.Offer offer, ItemNameIndex index,
+                          BarrelContents contents, ToDoubleFunction<String> popularity) {
+        if (namesRedstoneBlock(name, offer)) {
+            return "redstone_block";
+        }
         var matches = index.search(name, false,
                 key -> popularity.applyAsDouble(key) + (contents.products().containsKey(key) ? 0.25 : 0), 1);
         if (!matches.isEmpty() && matches.getFirst().score() >= DEAL_MIN_CONFIDENCE) {
@@ -26,9 +32,15 @@ record SignProduct(String key, ItemStack icon, int maxStack, Integer slotSize) {
         return dominant == null ? null : dominant.getKey();
     }
 
-    static SignProduct search(String name, ItemNameIndex index, BarrelContents contents, HolderLookup.Provider registries) {
-        String key = searchKey(name, index, contents);
+    static SignProduct search(String name, SignOfferParser.Offer offer, ItemNameIndex index,
+                              BarrelContents contents, HolderLookup.Provider registries) {
+        String key = namesRedstoneBlock(name, offer) ? "redstone_block" : searchKey(name, index, contents);
         return key == null ? null : of(key, contents, registries);
+    }
+
+    private static boolean namesRedstoneBlock(String name, SignOfferParser.Offer offer) {
+        return offer != null && offer.unit() == SignOfferParser.Unit.BLOCK
+                && REDSTONE.matcher(ItemNameIndex.normalize(name)).matches();
     }
 
     static String searchKey(String name, ItemNameIndex index, BarrelContents contents) {

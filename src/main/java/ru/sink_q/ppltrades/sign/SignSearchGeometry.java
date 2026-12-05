@@ -190,7 +190,8 @@ final class SignSearchGeometry {
                 .sorted(Comparator.comparingInt((SignSearchSession.Marker marker) -> switch (marker.style()) {
                     case CHEAPEST -> 0;
                     case STANDARD -> 1;
-                    case EMPTY -> 2;
+                    case INSUFFICIENT -> 2;
+                    case EMPTY -> 3;
                 }).thenComparing(nearestFirst(camera)));
     }
 

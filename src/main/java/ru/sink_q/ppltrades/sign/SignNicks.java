@@ -54,6 +54,22 @@ public final class SignNicks {
         return false;
     }
 
+    /** A shop owner must be named on the seller line after the price. */
+    public static boolean signedBy(List<String> lines, String player) {
+        String sellers = null;
+        for (int i = lines.size() - 1; i > 0; i--) {
+            if (!lines.get(i).isBlank()) {
+                sellers = seller(lines.get(i));
+                break;
+            }
+        }
+        if (!includes(sellers, player)) {
+            return false;
+        }
+        var price = SignOfferParser.inspect(lines).first();
+        return price != null && SignLint.parts(lines, price, null).nickLine() >= 0;
+    }
+
     /**
      * Ник из части строки. Точки и прочие знаки иногда пишут прямо в ник («motherSatoru._»): тогда ником
      * считается единственное подходящее слово, а остальное должно быть одним «_».

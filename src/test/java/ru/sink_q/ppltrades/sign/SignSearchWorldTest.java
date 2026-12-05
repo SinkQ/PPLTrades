@@ -24,6 +24,7 @@ import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import ru.sink_q.ppltrades.BarrelHudHighlight;
@@ -65,6 +66,8 @@ public final class SignSearchWorldTest {
         bind(Items.DIAMOND_BLOCK, 64);
         bind(Items.POTION, 1);
         bind(Items.ENCHANTED_BOOK, 1);
+        bind(Items.REDSTONE, 64);
+        bind(Items.REDSTONE_BLOCK, 64);
         registries = VanillaRegistries.createWorldLookup();
         blocks();
         matching();
@@ -72,8 +75,13 @@ public final class SignSearchWorldTest {
         bookOffers();
         lifecycleAndRender();
         itemSearchUsesMatchingOffer();
+        redstoneBlockOffer();
         stockAndRanking();
+        mixedProductsDoNotRank();
         scannerBudget();
+        scanDeadline();
+        scanningWhileMoving();
+        cachesRejectedSigns();
         changingFastutilChunk();
     }
 
@@ -144,6 +152,30 @@ public final class SignSearchWorldTest {
         equal("7", fixture.label(sign).price(), "a different front-side product cannot hide the right back-side offer");
     }
 
+    private static void redstoneBlockOffer() {
+        var fixture = new Fixture();
+        var block = new BlockPos(0, 60, 10);
+        var dust = block.east();
+        fixture.supports.put(block.north(), barrelState);
+        fixture.supports.put(dust.north(), barrelState);
+        fixture.sign(block, Direction.SOUTH, List.of("Редстоун", "8 бл - 1 алм"), BLANK);
+        fixture.sign(dust, Direction.SOUTH, List.of("Редстоун", "2 ст - 1 алм"), BLANK);
+        var mask = SignSearchSession.mask("(?iu)редстоун");
+        fixture.session.start(fixture.world, mask, new ItemStack(Items.REDSTONE_BLOCK));
+        fixture.tick(PriceUnit.AUTO);
+        var markers = fixture.session.snapshot(fixture.world);
+        equal(List.of(block), markers.stream().map(SignSearchSession.Marker::pos).toList(), "blocks search keeps the block lot");
+        expect(fixture.label(block).item().is(Items.REDSTONE_BLOCK), "the quantity of blocks identifies the item");
+        equal(8, resolve(List.of("Редстоун", "8 бл - 1 алм"), EMPTY).packSize(), "eight blocks, not eight stacks");
+        var blockPrice = SignOfferParser.parse(List.of("8 бл - 1 алм"));
+        equal("redstone_block", SignProduct.dealKey("Редстоун", blockPrice, names, EMPTY, key -> 0.0),
+                "the deal panel applies the same item disambiguation");
+        fixture.session.start(fixture.world, mask, new ItemStack(Items.REDSTONE));
+        fixture.tick(PriceUnit.AUTO);
+        equal(List.of(dust), fixture.session.snapshot(fixture.world).stream().map(SignSearchSession.Marker::pos).toList(),
+                "ordinary redstone is still recognized and does not match the block lot");
+    }
+
     private static void pricesWithoutService() {
         PpltradesConfig config = PpltradesConfig.get();
         config.apiUrl = "";
@@ -184,7 +216,8 @@ public final class SignSearchWorldTest {
                 new ItemStack(Items.STONE, 64)));
         price("Stone", "80 алм / сл", fullSlot, PriceUnit.PIECE, "1,25", 1);
         for (String invalid : List.of("слот - 40 алм", "1 шт - 3", "0 шт - 3 алм", "0,5 шт - 1 алм",
-                "1 шт - 1,25 алм", "1 шт - 0 алм", "1 шт - 100001 алм")) {
+                "1 шт - 1,25 алм", "1 шт - 0 алм", "1 шт - 100001 алм", "-1 шт - 2 алм",
+                "1 шт - -2 алм", "1 шт --2 алм")) {
             equal(null, resolve(List.of("Stone", invalid), EMPTY), invalid);
         }
         equal(null, resolve(List.of("Stone", "1 ст - 3 алм", "1 ст - 4 алм"), EMPTY), "prices conflict by line");
@@ -234,7 +267,8 @@ public final class SignSearchWorldTest {
     }
 
     private static SignSearchOffer.Listing inspect(List<String> lines, BarrelContents contents) {
-        return SignSearchOffer.inspect(lines, contents, name -> SignProduct.search(name, names, contents, registries));
+        return SignSearchOffer.inspect(lines, contents,
+                (name, offer) -> SignProduct.search(name, offer, names, contents, registries));
     }
 
     private static void bookOffers() {
@@ -265,6 +299,12 @@ public final class SignSearchWorldTest {
                 SignNames.variantIcon("enchanted_book@wind_burst=1", registries)));
         equal(null, wind.inspect(List.of("Wind Burst", "21 аб"), mixedLevels), "ambiguous stock cannot confirm a level");
         expect(wind.inspect(List.of("Порыв 3", "21 аб"), EMPTY).offer() != null, "short Russian spelling");
+        var wrappedLevel = wind.inspect(List.of("Порыв", "3 - 21 аб", "Phaeton123"), EMPTY).offer();
+        equal(1, wrappedLevel.packSize(), "a level on the next line is not a quantity");
+        equal(189.0, wrappedLevel.payment(), "payment after a wrapped level");
+        equal(null, wind.inspect(List.of("Порыв", "3 шт - 21 аб"), EMPTY), "explicit pieces cannot supply the level");
+        equal(3, wind.inspect(List.of("Порыв III", "3 шт - 21 аб"), EMPTY).offer().packSize(),
+                "an explicit quantity remains a quantity with a known level");
         var styled = wind.inspect(List.of("Порыв 𝟥", "𝟣 шт - ٢𝟣 аб", "Phaeton123"), EMPTY).offer();
         equal(189.0, styled.payment(), "Unicode decimal digits in both the level and the price");
         equal(1, styled.packSize(), "supplementary Unicode digit in the pack quantity");
@@ -534,7 +574,16 @@ public final class SignSearchWorldTest {
         fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 32))));
         fixture.session.chunkChanged(fixture.world, CENTER, false);
         fixture.tick(PriceUnit.AUTO);
+        equal(SignSearchSession.Style.INSUFFICIENT, fixture.marker(second).style(), "partial stock has its own marker");
+        expect(fixture.label(second).priced(), "partial stock keeps the advertised price");
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(first).style(), "a partial lot cannot win");
+        equal(1, fixture.session.itemSummary(fixture.world).insufficient(), "separate count of short lots");
+        lotCounts(fixture, 2, 0);
+        fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 64))));
+        fixture.session.chunkChanged(fixture.world, CENTER, false);
+        fixture.tick(PriceUnit.AUTO);
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "stock observed again restores the result");
+        equal(0, fixture.session.itemSummary(fixture.world).insufficient(), "the stock warning clears after restocking");
         lotCounts(fixture, 2, 0);
 
         fixture.sign(second, Direction.SOUTH, List.of("Stone", "слот - 8 алм"), BLANK);
@@ -566,8 +615,25 @@ public final class SignSearchWorldTest {
         equal(empty, summary.empty(), "lots observed without the product");
     }
 
+    private static void mixedProductsDoNotRank() {
+        var fixture = new Fixture();
+        var stone = new BlockPos(0, 60, 5);
+        var cobblestone = stone.east();
+        fixture.supports.put(stone.north(), barrelState);
+        fixture.supports.put(cobblestone.north(), barrelState);
+        fixture.sign(stone, Direction.SOUTH, List.of("Stone", "1 шт - 2 алм"), BLANK);
+        fixture.sign(cobblestone, Direction.SOUTH, List.of("Cobblestone", "1 ст - 1 алм"), BLANK);
+        fixture.session.start(fixture.world, SignSearchSession.text("stone"));
+        fixture.tick(PriceUnit.AUTO);
+        equal(SignSearchSession.Style.STANDARD, fixture.marker(stone).style(), "mixed search keeps the stone result");
+        equal(SignSearchSession.Style.STANDARD, fixture.marker(cobblestone).style(), "cobblestone cannot win against stone");
+        fixture.sign(cobblestone, Direction.SOUTH, List.of("Stone", "1 ст - 1 алм"), BLANK);
+        fixture.cycle();
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(cobblestone).style(), "same-product text search still ranks");
+    }
+
     private static void scannerBudget() {
-        var session = new SignSearchSession();
+        var session = new SignSearchSession(() -> 0L);
         var world = new Object();
         session.start(world, SignSearchSession.text("stone"));
         List<BlockPos> positions = new ArrayList<>();
@@ -580,6 +646,69 @@ public final class SignSearchWorldTest {
         equal(SignSearchSession.ENTITIES_PER_TICK, reads[0], "first tick is bounded");
         session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect, names, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.');
         equal(80, reads[0], "next tick resumes where it stopped");
+    }
+
+    private static void scanDeadline() {
+        long[] nanos = {0};
+        var session = new SignSearchSession(() -> nanos[0]);
+        var world = new Object();
+        session.start(world, SignSearchSession.text("stone"));
+        var positions = List.of(CAMERA_BLOCK, CAMERA_BLOCK.east());
+        List<BlockPos> read = new ArrayList<>();
+        var view = new SignSearchSession.ChunkView(positions, positions, p -> {
+            read.add(p);
+            nanos[0] += SignSearchSession.SCAN_BUDGET_NANOS;
+            return null;
+        });
+        for (int tick = 1; tick <= positions.size(); tick++) {
+            session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, SignSearchWorldTest::inspect,
+                    names, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.');
+            equal(positions.subList(0, tick), read, "deadline defers the next entity without losing progress");
+        }
+    }
+
+    private static void scanningWhileMoving() {
+        var fixture = new Fixture();
+        for (int i = 0; i < 80; i++) {
+            BlockPos sign = new BlockPos(i % 16, 60 + i / 16, 6);
+            fixture.supports.put(sign.north(), barrelState);
+            fixture.sign(sign, Direction.SOUTH, List.of("Stone", "1 алм"), BLANK);
+        }
+        var nextChunkSign = new BlockPos(14, 60, 64);
+        fixture.supports.put(nextChunkSign.north(), barrelState);
+        fixture.sign(nextChunkSign, Direction.SOUTH, List.of("Stone", "1 алм"), BLANK);
+        fixture.session.start(fixture.world, SignSearchSession.text("stone"));
+        for (int tick = 0; tick < 24; tick++) {
+            fixture.tickAt(new BlockPos(15 + tick % 2, 60, 15), PriceUnit.AUTO, PriceCurrency.DIAMONDS);
+        }
+        equal(81, fixture.session.snapshot(fixture.world).size(), "recenter preserves the active scan and the rest of the queue");
+        fixture.marker(nextChunkSign);
+        fixture.tickAt(new BlockPos(160, 60, 15), PriceUnit.AUTO, PriceCurrency.DIAMONDS);
+        equal(List.of(), fixture.session.snapshot(fixture.world), "results outside the new scan area are dropped");
+    }
+
+    private static void cachesRejectedSigns() {
+        var session = new SignSearchSession(() -> 0L);
+        var world = new Object();
+        var pos = CAMERA_BLOCK.south(2);
+        var lines = new ArrayList<>(List.of("Cobblestone", "1 алм"));
+        int[] parses = {0};
+        session.start(world, SignSearchSession.text("stone"), new ItemStack(Items.STONE));
+        var view = new SignSearchSession.ChunkView(world, List.of(pos), p ->
+                new SignSearchSession.Candidate(pos.north(), new AABB(pos), List.copyOf(lines), BLANK, EMPTY));
+        for (int pass = 0; pass < 6; pass++) {
+            session.tick(world, CAMERA_BLOCK, p -> p.equals(CENTER) ? view : null, (side, contents) -> {
+                parses[0]++;
+                return inspect(side, contents);
+            }, names, PriceUnit.AUTO, PriceCurrency.DIAMONDS, '.');
+            int expectedParses = pass < 5 ? 1 : 2;
+            equal(expectedParses, parses[0], "unchanged rejected signs are reused, edited signs are parsed again");
+            if (pass == 4) {
+                lines.set(0, "Stone");
+            }
+            session.chunkChanged(world, CENTER, false);
+        }
+        equal(1, session.snapshot(world).size(), "a rejected sign can become an item match after editing");
     }
 
     private static void changingFastutilChunk() {
@@ -613,7 +742,7 @@ public final class SignSearchWorldTest {
 
     private static final class Fixture implements BlockGetter {
         final Object world = new Object();
-        final SignSearchSession session = new SignSearchSession();
+        final SignSearchSession session = new SignSearchSession(() -> 0L);
         final Map<BlockPos, BlockState> supports = new HashMap<>();
         final Map<BlockPos, BarrelContents> observations = new HashMap<>();
         final Map<ChunkPos, Map<BlockPos, FakeSign>> chunks = new HashMap<>();
@@ -637,7 +766,11 @@ public final class SignSearchWorldTest {
         }
 
         void tick(PriceUnit unit, PriceCurrency currency) {
-            session.tick(world, CAMERA_BLOCK, this::view, SignSearchWorldTest::inspect, names, unit, currency, ',');
+            tickAt(CAMERA_BLOCK, unit, currency);
+        }
+
+        void tickAt(BlockPos camera, PriceUnit unit, PriceCurrency currency) {
+            session.tick(world, camera, this::view, SignSearchWorldTest::inspect, names, unit, currency, ',');
         }
 
         void cycle() {

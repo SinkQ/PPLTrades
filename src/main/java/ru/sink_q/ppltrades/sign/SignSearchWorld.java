@@ -154,7 +154,7 @@ public final class SignSearchWorld {
         boolean filtered = mc.isTextFilteringEnabled();
         SESSION.tick(level, mc.gameRenderer.mainCamera().blockPosition(),
                 pos -> loadedChunk(level, pos, filtered), (side, contents) -> SignSearchOffer.inspect(side, contents,
-                        name -> SignProduct.search(name, names, contents, registries)),
+                        (name, offer) -> SignProduct.search(name, offer, names, contents, registries)),
                 names, config.priceUnit, PriceDisplay.currency(), decimal);
     }
 

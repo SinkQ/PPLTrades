@@ -61,9 +61,10 @@ final class SignBookOffers {
     }
 
     SignSearchOffer.Listing inspect(List<String> side, BarrelContents contents) {
-        var offers = SignOfferParser.searchOffers(side);
+        var parsed = SignOfferParser.inspect(side);
+        var offers = parsed.offers();
         if (offers.isEmpty()) {
-            var fallback = SignOfferParser.parse(side);
+            var fallback = parsed.first();
             var parts = SignLint.parts(side, fallback, null);
             if (fallback != null) {
                 var heading = title(side, 0, 0, fallback.line(), fallback.start());
@@ -87,8 +88,7 @@ final class SignBookOffers {
             var heading = title(side, line, offset, price.line(), price.start());
             var enchantments = enchantments(heading);
             String priceLine = side.get(price.line());
-            if ((enchantments.isEmpty() || missingLevel(enchantments))
-                    && !priceLine.substring(line == price.line() ? offset : 0, price.start()).isBlank()) {
+            if (!heading.isBlank() && (enchantments.isEmpty() || missingLevel(enchantments))) {
                 var adjusted = SignOfferParser.priceAfterBareQuantity(priceLine, price);
                 if (adjusted != null) {
                     var leveled = enchantments(heading + " " + priceLine.substring(price.start(), adjusted.start()));

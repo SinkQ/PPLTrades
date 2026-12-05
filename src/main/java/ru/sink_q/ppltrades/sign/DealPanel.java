@@ -229,7 +229,7 @@ final class DealPanel extends AbstractWidget {
         // Товар — тот, что написан на табличке. Содержимое бочки бывает декорацией (золотое яблоко
         // «нет в наличии», заполнитель для красоты), поэтому на него смотрим, только если название
         // не распознано, и при равных шансах предпочитаем то, что действительно лежит в бочке.
-        String chosen = SignProduct.dealKey(parts.name(), SignNames.index(), contents, SignNames::popularity);
+        String chosen = SignProduct.dealKey(parts.name(), offer, SignNames.index(), contents, SignNames::popularity);
         if (chosen == null) {
             status = Status.NO_ITEM;
             key = null;
@@ -259,7 +259,7 @@ final class DealPanel extends AbstractWidget {
                 }
             }
         }
-        int pack = offer == null ? -1 : offer.packSize(maxStack, slotSize);
+        int pack = offer == null ? -1 : offer.tradePackSize(maxStack, slotSize);
         if (offer == null || pack <= 0) {
             // Без цены на табличке сравнивать нечего: лоты и историю рынка не загружаем.
             loading = false;

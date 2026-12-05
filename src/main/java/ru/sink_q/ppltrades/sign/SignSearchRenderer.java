@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
@@ -41,6 +42,7 @@ final class SignSearchRenderer {
     private static final int CLASSIC_BACKGROUND = 0xD51B1E26;
     private static final int CLASSIC_TEXT = 0xFFF4FAFF;
     private static final int CLASSIC_CROSS = 0xFFFF6B6B;
+    private static final int INSUFFICIENT_COLOR = 0xFFE6AD74;
     private static final int ROW_HEIGHT = 16;
     private static final int CROSS_SIZE = 7;
     private static final int CLASSIC_CROSS_SIZE = 13;
@@ -207,6 +209,11 @@ final class SignSearchRenderer {
             var line = label.priced() ? measurePriceLine(font, label) : null;
             int width = line == null ? CLASSIC_CROSS_SIZE : line.width();
             int height = line == null ? CLASSIC_CROSS_SIZE : ROW_HEIGHT;
+            var stock = stockWarning(marker);
+            if (stock != null) {
+                width = Math.max(width, font.width(stock) + 2 * PAD);
+                height += font.lineHeight + PAD;
+            }
             float scale = SignSearchGeometry.labelScale(frame.camera().distanceTo(marker.board().anchor()));
             var box = SignSearchGeometry.placeLabel(projected.anchor(), frame.width(), frame.height(), width, height,
                     scale, occupied);
@@ -221,6 +228,9 @@ final class SignSearchRenderer {
                 drawCross(graphics, 4, CLASSIC_CROSS);
             } else {
                 drawPriceLine(graphics, font, label, line, CLASSIC_TEXT);
+            }
+            if (stock != null) {
+                graphics.text(font, stock, PAD, ROW_HEIGHT, INSUFFICIENT_COLOR, false);
             }
             graphics.pose().popMatrix();
         }
@@ -256,6 +266,7 @@ final class SignSearchRenderer {
             case STANDARD -> BarrelHighlight.STANDARD_COLOR;
             case CHEAPEST -> 0x78FFCF64;
             case EMPTY -> 0x288D9A9F;
+            case INSUFFICIENT -> 0x48E6AD74;
         };
     }
 
@@ -264,6 +275,7 @@ final class SignSearchRenderer {
             case STANDARD -> SEARCH_EDGE;
             case CHEAPEST -> BEST_EDGE;
             case EMPTY -> EMPTY_EDGE;
+            case INSUFFICIENT -> INSUFFICIENT_COLOR;
         };
     }
 
@@ -282,14 +294,27 @@ final class SignSearchRenderer {
         var panel = projected.panel();
         var label = marker.label();
         String seller = marker.seller();
+        var stock = stockWarning(marker);
         int divider = SignSearchGeometry.PANEL_HEIGHT / 2;
         int border = marker.style() == SignSearchSession.Style.CHEAPEST ? BEST_EDGE : TradeScreenTheme.BORDER;
         state.guiRenderState.addGuiElement(new PanelFill(panel.surface(border), panel.bounds(), screen));
 
-        drawPrice(graphics, mc.font, panel, label, seller == null ? divider : divider - 9);
+        int priceY = stock != null ? divider - 11 : seller == null ? divider : divider - 9;
+        drawPrice(graphics, mc.font, panel, label, priceY);
         if (seller != null) {
-            drawSeller(mc, graphics, panel, seller, divider + 9);
+            drawSeller(mc, graphics, panel, seller, stock == null ? divider + 9 : divider + 2);
         }
+        if (stock != null) {
+            Font font = mc.font;
+            graphics.pose().pushMatrix().mul(panel.rowPose(font.width(stock), font.lineHeight, divider + 13));
+            graphics.text(font, stock, 0, 0, INSUFFICIENT_COLOR, false);
+            graphics.pose().popMatrix();
+        }
+    }
+
+    private static Component stockWarning(SignSearchSession.Marker marker) {
+        return marker.style() == SignSearchSession.Style.INSUFFICIENT
+                ? Component.translatable("ppltrades.sign_search.insufficient") : null;
     }
 
     private static void drawPrice(GuiGraphicsExtractor graphics, Font font, SignSearchGeometry.Panel panel,

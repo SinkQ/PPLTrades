@@ -36,6 +36,8 @@
   "ppltrades.sign_search.price_text": "%s — %s × %s",
   "ppltrades.sign_search.hud.found": "Lots found: %s",
   "ppltrades.sign_search.hud.empty": "Empty: %s",
+  "ppltrades.sign_search.insufficient": "Short of a lot when checked",
+  "ppltrades.sign_search.hud.insufficient": "Short of a lot when checked: %s",
   "ppltrades.sign_search.hud.control": "%1$s — %2$s",
   "ppltrades.message.searching_signs": "Sign search: %s",
   "ppltrades.message.searching_signs.both": "Sign search: %1$s · %2$s",
