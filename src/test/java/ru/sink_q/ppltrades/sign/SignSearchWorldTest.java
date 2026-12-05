@@ -33,7 +33,9 @@ import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
 import ru.sink_q.ppltrades.PriceDisplay;
+import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.price.ItemVariants;
+import ru.sink_q.ppltrades.price.PriceApi;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -74,6 +76,8 @@ public final class SignSearchWorldTest {
         pricesWithoutService();
         bookOffers();
         lifecycleAndRender();
+        categoryBeam();
+        beamGlassOcclusion();
         itemSearchUsesMatchingOffer();
         redstoneBlockOffer();
         stockAndRanking();
@@ -150,6 +154,146 @@ public final class SignSearchWorldTest {
         fixture.sign(sign, Direction.SOUTH, cobblestone, List.of("Stone", "1 ст - 7 алм"));
         fixture.cycle();
         equal("7", fixture.label(sign).price(), "a different front-side product cannot hide the right back-side offer");
+    }
+
+    private static void categoryBeam() {
+        TradeCategories.load();
+        expect(!PriceApi.hasConfig(), "fixture runs without the price server config");
+        expect(TradeCategoryBeam.supportsWorld("cc13cfb228a19c15"), "recognize PepeLand 11 trading before config arrives");
+        expect(!TradeCategoryBeam.supportsWorld("3977d239eae99c6a"), "the PepeLand lobby has no category entrances");
+        expect(!TradeCategoryBeam.supportsWorld(null), "no category entrances outside a recognized world");
+        var stone = new ItemStack(Items.STONE);
+        var mask = SignSearchSession.mask("(?i)stone");
+        var beam = TradeCategoryBeam.forEntry(TradeCategories.get(stone));
+        equal(new Vec3(0, 0, -29), beam.origin(), "blocks entrance from the item category");
+        var position = beam.origin();
+        var far = position.add(0, 0, 35);
+        var near = position.add(0, 0, 20);
+        var fixture = new Fixture();
+        var session = fixture.session;
+        session.start(fixture.world, mask, stone);
+        equal(null, session.updateCategoryBeam(fixture.world, position.add(0, 0, 65)), "bound the activation range");
+        equal(beam, session.updateCategoryBeam(fixture.world, far), "show the beam before the scanner runs");
+        equal(List.of(), session.visibleCategoryBeams(fixture.world, far), "begin at zero opacity");
+        fixture.nanos = 1_000_000_000L;
+        equal(List.of(beam.withOpacity(0.5F)), session.visibleCategoryBeams(fixture.world, far), "fade in halfway after a second");
+        equal(null, session.updateCategoryBeam(fixture.world, near), "emit the appearance sound once");
+        fixture.nanos = 2_000_000_000L;
+        equal(List.of(beam), session.visibleCategoryBeams(fixture.world, near), "reach full opacity after two seconds");
+        var outside = position.add(0, 0, 64.001);
+        var boundary = position.add(0, 0, 64);
+        equal(List.of(), session.visibleCategoryBeams(fixture.world, outside), "an active beam vanishes outside its range");
+        equal(null, session.updateCategoryBeam(fixture.world, boundary), "re-entering the range does not replay the sound");
+        equal(List.of(beam), session.visibleCategoryBeams(fixture.world, boundary), "an active beam is visible on the boundary");
+        equal(null, session.updateCategoryBeam(fixture.world, position.add(0, 0, 10)), "reaching the beam has no sound");
+        equal(List.of(beam), session.visibleCategoryBeams(fixture.world, near), "begin fading without an opacity jump");
+        fixture.nanos = 3_000_000_000L;
+        equal(List.of(beam.withOpacity(0.5F)), session.visibleCategoryBeams(fixture.world, near), "fade out halfway after a second");
+        fixture.nanos = 4_000_000_000L;
+        equal(List.of(), session.visibleCategoryBeams(fixture.world, near), "remove the reached beam after two seconds");
+        equal(null, session.updateCategoryBeam(fixture.world, near), "do not reactivate within the same search");
+
+        session.start(fixture.world, mask, stone);
+        var sign = CAMERA_BLOCK.south();
+        fixture.supports.put(sign.north(), barrelState);
+        fixture.sign(sign, Direction.SOUTH, List.of("Stone", "1 ст - 1 алм"), BLANK);
+        fixture.tick(PriceUnit.AUTO);
+        equal(1, session.snapshot(fixture.world).size(), "fixture has an already discovered matching sign");
+        equal(beam, session.updateCategoryBeam(fixture.world, position.add(0, 0, 64)),
+                "matching signs do not delay the beam until the player gets closer");
+        fixture.nanos = 5_000_000_000L;
+        session.clear();
+        equal(List.of(beam.withOpacity(0.5F)), session.visibleCategoryBeams(fixture.world, near),
+                "clearing a search mid-appearance starts fading from its current opacity");
+        equal(List.of(), session.visibleCategoryBeams(fixture.world, outside), "a cleared beam's fade respects the range");
+        fixture.nanos = 6_000_000_000L;
+        equal(List.of(beam.withOpacity(0.25F)), session.visibleCategoryBeams(fixture.world, near), "the cleared beam keeps fading");
+        session.start(fixture.world, mask, stone);
+        equal(beam, session.updateCategoryBeam(fixture.world, near), "new search can reactivate the fading beam");
+        equal(List.of(beam.withOpacity(0.25F)), session.visibleCategoryBeams(fixture.world, near),
+                "searching the same category reverses the fade without an opacity jump");
+
+        var queryNames = new ItemNameIndex(Map.of("stone", List.of("Камень", "общий"),
+                "enchanted_book@mending=1", List.of("Починка I", "общий")));
+        equal(beam, TradeCategoryBeam.forQuery("камень", queryNames), "exact localized item query");
+        var books = TradeCategoryBeam.forQuery("Починка I", queryNames);
+        equal(new Vec3(-26, -1, -26), books.origin(), "an exact enchantment query leads to the book entrance");
+        equal(null, TradeCategoryBeam.forQuery("общий", queryNames), "an ambiguous query has no category");
+        var worldNames = SignNames.searchIndex(registries, Map.of());
+        equal(books, TradeCategoryBeam.forQuery("Efficiency I", worldNames),
+                "the actual search index recognizes the displayed name of a level-one book");
+        equal(books, TradeCategoryBeam.forQuery("efficiency 1", worldNames),
+                "the actual search index recognizes a level-one book with an Arabic numeral");
+        equal(books, TradeCategoryBeam.forQuery("Efficiency V", worldNames),
+                "the actual search index recognizes English books with Roman numerals");
+        equal(null, TradeCategoryBeam.forQuery("Stone I", worldNames),
+                "the level fallback does not reinterpret non-book names");
+
+        fixture.nanos = 8_000_000_000L;
+        session.start(fixture.world, mask);
+        session.setCategoryBeam(books);
+        equal(books, session.updateCategoryBeam(fixture.world, near), "show the newly searched category");
+        fixture.nanos = 9_000_000_000L;
+        expect(session.visibleCategoryBeams(fixture.world, near).containsAll(List.of(beam.withOpacity(0.5F), books.withOpacity(0.5F))),
+                "a different category fades in while the previous one fades out");
+        session.changeWorld(new Object());
+        equal(List.of(), session.visibleCategoryBeams(fixture.world, near), "world changes clear both beam animations");
+    }
+
+    private static void beamGlassOcclusion() {
+        var left = new Vec3(-2, -2, 4);
+        var right = new Vec3(2, -2, 4);
+        checkGlassShadow(Vec3.ZERO, left, right, 4, List.of(
+                new AABB(-0.72, -0.4, 1.5, -0.25, 0.6, 2),
+                new AABB(0.35, -0.125, 1.2, 0.475, 1.9, 2.3)));
+        checkGlassShadow(Vec3.ZERO, left, right, 4, List.of(new AABB(-1, -2, 5, 1, 2, 6)));
+        checkGlassShadow(Vec3.ZERO, left, right, 4, List.of(new AABB(-0.8, -0.7, 3.8, 0.4, 0.9, 4.5)));
+        checkGlassShadow(new Vec3(2.3, 11, -3.4), left, right, 18, List.of(
+                new AABB(-2, 7, 0, 2, 8, 2), new AABB(-1.0625, 3, 2, -0.9375, 7, 3)));
+        var fullCover = new BeamGlassOcclusion(Vec3.ZERO);
+        fullCover.add(new AABB(-2, -2, 1, 2, 2, 2));
+        equal(List.of(), fullCover.visibleSide(left, right, 4), "a wide window hides the whole face behind it");
+
+        var fragmented = new BeamGlassOcclusion(Vec3.ZERO);
+        for (int i = 0; i < BeamGlassOcclusion.MAX_GLASS_BOXES; i++) {
+            double y = 0.025 + 0.02 * i;
+            expect(fragmented.add(new AABB(-2, y, 2, 2, y + 0.008, 2.001)), "fit a pane within the box limit");
+        }
+        expect(!fragmented.add(new AABB(-2, -2, 1, 2, 8, 2)), "ignore boxes beyond the occluder limit");
+        var visible = fragmented.visibleSide(left, right, 16);
+        expect(!visible.isEmpty() && visible.size() <= BeamGlassOcclusion.MAX_FACE_POLYGONS,
+                "many disjoint shadows must leave a bounded mesh");
+        expect(visible.stream().noneMatch(polygon -> containsBeamPoint(polygon, 0.5, 2.06)),
+                "the bounded mesh still hides the first pane's shadow");
+    }
+
+    private static void checkGlassShadow(Vec3 eye, Vec3 left, Vec3 right, double height, List<AABB> glass) {
+        var occlusion = new BeamGlassOcclusion(eye);
+        glass.forEach(occlusion::add);
+        var visible = occlusion.visibleSide(left, right, height);
+        for (int x = 0; x < 41; x++) {
+            for (int y = 0; y < 41; y++) {
+                double u = (x + 0.43) / 41;
+                double v = (y + 0.37) * height / 41;
+                Vec3 point = left.lerp(right, u).add(0, v, 0);
+                boolean obstructed = glass.stream().anyMatch(box -> box.clip(eye, point).isPresent());
+                boolean drawn = visible.stream().anyMatch(polygon -> containsBeamPoint(polygon, u, v));
+                equal(!obstructed, drawn, "beam mask agrees with block shape ray at " + point);
+            }
+        }
+    }
+
+    private static boolean containsBeamPoint(List<BeamGlassOcclusion.Point> polygon, double u, double height) {
+        var previous = polygon.getLast();
+        for (var point : polygon) {
+            double cross = (point.u() - previous.u()) * (height - previous.height())
+                    - (point.height() - previous.height()) * (u - previous.u());
+            if (cross > 1.0e-8) {
+                return false;
+            }
+            previous = point;
+        }
+        return true;
     }
 
     private static void redstoneBlockOffer() {
@@ -742,7 +886,8 @@ public final class SignSearchWorldTest {
 
     private static final class Fixture implements BlockGetter {
         final Object world = new Object();
-        final SignSearchSession session = new SignSearchSession(() -> 0L);
+        long nanos;
+        final SignSearchSession session = new SignSearchSession(() -> nanos);
         final Map<BlockPos, BlockState> supports = new HashMap<>();
         final Map<BlockPos, BarrelContents> observations = new HashMap<>();
         final Map<ChunkPos, Map<BlockPos, FakeSign>> chunks = new HashMap<>();

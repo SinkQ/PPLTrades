@@ -4,8 +4,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.price.ItemVariants;
 
 import java.text.Normalizer;
@@ -29,6 +31,9 @@ import java.util.regex.Pattern;
 /** Search state and bounded scanner. A tick reads live block entities; rendering reads the published snapshot. */
 final class SignSearchSession {
     static final int RANGE = 64;
+    static final int CATEGORY_BEAM_RANGE = 64;
+    private static final int CATEGORY_ARRIVAL_RANGE = 10;
+    private static final long CATEGORY_FADE_NANOS = 2_000_000_000L;
     private static final int CHUNK_RADIUS = RANGE / 16;
     static final int CHUNKS_PER_TICK = 6;
     static final int ENTITIES_PER_TICK = 48;
@@ -46,6 +51,15 @@ final class SignSearchSession {
     private record Published(Object world, List<Marker> markers, ItemSummary itemSummary) {}
     private record Entry(Candidate candidate, SignSearchOffer.Listing listing) {}
     private record Scan(ChunkPos pos, Object identity, Iterator<BlockPos> positions, Map<BlockPos, Entry> entries) {}
+    private record BeamFade(long started, float from, float to) {
+        float opacity(long now) {
+            float progress = Math.clamp((now - started) / (float) CATEGORY_FADE_NANOS, 0.0F, 1.0F);
+            float eased = progress * progress * (3.0F - 2.0F * progress);
+            return from + (to - from) * eased;
+        }
+    }
+    private record BeamFades(Object world, Map<TradeCategoryBeam, BeamFade> transitions) {}
+    private static final BeamFades NO_BEAMS = new BeamFades(null, Map.of());
 
     private interface Search {
         SignSearchOffer.Listing find(Candidate candidate,
@@ -65,6 +79,10 @@ final class SignSearchSession {
     private char separator;
     private Object names;
     private boolean dirty;
+    private TradeCategoryBeam categoryBeam;
+    private boolean categoryBeamActive;
+    private boolean categoryReached;
+    private volatile BeamFades beamFades = NO_BEAMS;
     private volatile Published published = new Published(null, List.of(), null);
 
     SignSearchSession() {
@@ -134,18 +152,28 @@ final class SignSearchSession {
     }
 
     private boolean startSearch(Object world, Search search, ItemStack item) {
-        clear();
+        if (this.world == world) {
+            clear();
+        } else {
+            changeWorld(world);
+        }
         if (world == null || search == null) {
             return false;
         }
         this.world = world;
         this.search = search;
+        categoryBeam = item.isEmpty() ? null : TradeCategoryBeam.forEntry(TradeCategories.get(item));
         var summary = item.isEmpty() ? null : new ItemSummary(item.copyWithCount(1), 0, 0, 0);
         published = new Published(world, List.of(), summary);
         return true;
     }
 
     void clear() {
+        fadeOutCategoryBeam();
+        resetSearch();
+    }
+
+    private void resetSearch() {
         world = null;
         search = null;
         center = null;
@@ -156,11 +184,17 @@ final class SignSearchSession {
         published = new Published(null, List.of(), null);
         names = null;
         dirty = false;
+        categoryBeam = null;
+        categoryBeamActive = false;
+        categoryReached = false;
     }
 
     void changeWorld(Object next) {
         if (world != next) {
-            clear();
+            resetSearch();
+        }
+        if (beamFades.world() != next) {
+            beamFades = NO_BEAMS;
         }
     }
 
@@ -180,6 +214,68 @@ final class SignSearchSession {
     ItemSummary itemSummary(Object current) {
         Published currentSnapshot = published;
         return currentSnapshot.world() == current ? currentSnapshot.itemSummary() : null;
+    }
+
+    void setCategoryBeam(TradeCategoryBeam beam) {
+        categoryBeam = beam;
+    }
+
+    List<TradeCategoryBeam> visibleCategoryBeams(Object current, Vec3 player) {
+        var fades = beamFades;
+        if (fades.world() != current || fades.transitions().isEmpty()) {
+            return List.of();
+        }
+        long now = nanoTime.getAsLong();
+        List<TradeCategoryBeam> visible = new ArrayList<>();
+        fades.transitions().forEach((beam, fade) -> {
+            float opacity = fade.opacity(now);
+            if (opacity > 0 && inCategoryBeamRange(beam.origin().distanceToSqr(player))) {
+                visible.add(beam.withOpacity(opacity));
+            }
+        });
+        return visible;
+    }
+
+    /** Returns the beam only on the tick it appears, for the spatial sound. */
+    TradeCategoryBeam updateCategoryBeam(Object current, Vec3 player) {
+        if (!active(current) || categoryBeam == null || categoryReached) {
+            return null;
+        }
+        double distance = categoryBeam.origin().distanceToSqr(player);
+        if (distance <= CATEGORY_ARRIVAL_RANGE * CATEGORY_ARRIVAL_RANGE) {
+            categoryReached = true;
+            fadeOutCategoryBeam();
+            return null;
+        }
+        if (categoryBeamActive || !inCategoryBeamRange(distance)) {
+            return null;
+        }
+        categoryBeamActive = true;
+        animateCategoryBeam(1.0F);
+        return categoryBeam;
+    }
+
+    private static boolean inCategoryBeamRange(double distanceSquared) {
+        return distanceSquared <= CATEGORY_BEAM_RANGE * CATEGORY_BEAM_RANGE;
+    }
+
+    private void fadeOutCategoryBeam() {
+        if (categoryBeamActive) {
+            animateCategoryBeam(0.0F);
+            categoryBeamActive = false;
+        }
+    }
+
+    private void animateCategoryBeam(float target) {
+        long now = nanoTime.getAsLong();
+        var transitions = new HashMap<>(beamFades.transitions());
+        BeamFade previous = transitions.remove(categoryBeam);
+        float opacity = previous == null ? 0.0F : previous.opacity(now);
+        transitions.values().removeIf(fade -> fade.to() == 0 && fade.opacity(now) == 0);
+        if (opacity > 0 || target > 0) {
+            transitions.put(categoryBeam, new BeamFade(now, opacity, target));
+        }
+        beamFades = new BeamFades(world, Map.copyOf(transitions));
     }
 
     void chunkChanged(Object current, ChunkPos pos, boolean unloaded) {

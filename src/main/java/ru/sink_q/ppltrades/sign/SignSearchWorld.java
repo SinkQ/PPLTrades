@@ -16,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
@@ -25,6 +26,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.joml.Matrix4fc;
 import ru.sink_q.ppltrades.BarrelHighlight;
+import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.PriceDisplay;
@@ -45,9 +47,10 @@ public final class SignSearchWorld {
 
     public static void register() {
         BarrelMemory.register();
+        TradeCategoryBeam.register(SESSION);
         ClientTickEvents.END_CLIENT_TICK.register(SignSearchWorld::tick);
         ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((mc, level) -> SESSION.changeWorld(level));
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, mc) -> clear());
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, mc) -> SESSION.changeWorld(null));
         ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> SESSION.chunkChanged(level, chunk.getPos(), false));
         ClientChunkEvents.CHUNK_UNLOAD.register((level, chunk) -> SESSION.chunkChanged(level, chunk.getPos(), true));
     }
@@ -87,16 +90,33 @@ public final class SignSearchWorld {
     }
 
     public static boolean startMask(Minecraft mc, String mask, ItemStack item) {
-        return SESSION.start(mc.level, SignSearchSession.mask(mask), item);
+        boolean started = SESSION.start(mc.level, SignSearchSession.mask(mask), item);
+        if (started) {
+            updateCategoryBeam(mc, PpltradesConfig.get());
+        }
+        return started;
     }
 
     public static boolean startBook(Minecraft mc, String variant, ItemStack item) {
-        return mc.level != null
+        boolean started = mc.level != null
                 && SESSION.startBook(mc.level, new SignBookOffers(mc.level.registryAccess(), variant), item);
+        if (started) {
+            updateCategoryBeam(mc, PpltradesConfig.get());
+        }
+        return started;
     }
 
     public static boolean startText(Minecraft mc, String text) {
-        return SESSION.start(mc.level, SignSearchSession.text(text));
+        if (!SESSION.start(mc.level, SignSearchSession.text(text))) {
+            return false;
+        }
+        var config = PpltradesConfig.get();
+        if (supportsCategoryBeam(mc)) {
+            var names = SignNames.searchIndex(mc.level.registryAccess(), config.signSearchAliases);
+            SESSION.setCategoryBeam(TradeCategoryBeam.forQuery(text, names));
+        }
+        updateCategoryBeam(mc, config);
+        return true;
     }
 
     public static void clear() {
@@ -140,14 +160,15 @@ public final class SignSearchWorld {
     private static void tick(Minecraft mc) {
         var level = mc.level;
         if (mc.player == null) {
-            clear();
+            SESSION.changeWorld(null);
             return;
         }
         if (!SESSION.active(level)) {
             return;
         }
-        var registries = level.registryAccess();
         var config = PpltradesConfig.get();
+        updateCategoryBeam(mc, config);
+        var registries = level.registryAccess();
         ItemNameIndex names = SignNames.searchIndex(registries, config.signSearchAliases);
         char decimal = DecimalFormatSymbols.getInstance(Locale.forLanguageTag(
                 mc.getLanguageManager().getSelected().replace('_', '-'))).getDecimalSeparator();
@@ -156,6 +177,20 @@ public final class SignSearchWorld {
                 pos -> loadedChunk(level, pos, filtered), (side, contents) -> SignSearchOffer.inspect(side, contents,
                         (name, offer) -> SignProduct.search(name, offer, names, contents, registries)),
                 names, config.priceUnit, PriceDisplay.currency(), decimal);
+    }
+
+    private static void updateCategoryBeam(Minecraft mc, PpltradesConfig config) {
+        if (config.signSearchCategoryBeam && mc.player != null && supportsCategoryBeam(mc)) {
+            var appeared = SESSION.updateCategoryBeam(mc.level, mc.player.position());
+            if (appeared != null && config.signSearchCategoryBeamSound) {
+                appeared.playSound(mc);
+            }
+        }
+    }
+
+    private static boolean supportsCategoryBeam(Minecraft mc) {
+        return mc.level != null && Level.OVERWORLD.equals(mc.level.dimension())
+                && PepeLand.isConnected() && TradeCategoryBeam.supportsWorld(PepeLand.worldId());
     }
 
     private static SignSearchSession.ChunkView loadedChunk(ClientLevel level, ChunkPos pos, boolean filtered) {

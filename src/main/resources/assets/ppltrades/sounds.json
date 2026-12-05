@@ -1,0 +1,11 @@
+{
+  "category_beam": {
+    "subtitle": "ppltrades.subtitles.category_beam",
+    "sounds": [
+      {
+        "name": "minecraft:block/beacon/activate",
+        "attenuation_distance": 96
+      }
+    ]
+  }
+}
