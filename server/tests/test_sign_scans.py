@@ -93,17 +93,16 @@ def test_opened_barrel_replaces_the_sign_scan(client: TestClient) -> None:
 
 def test_new_sign_after_the_last_opening_is_shown(client: TestClient) -> None:
     client.post("/v1/reports", json=report(), headers=token())
-    # A scan in the same second counts as older than the report (ts >= ts): bump the report back in time.
-    db = client.app.state.db
-    with db._lock:
-        db._conn.execute("UPDATE reports SET ts=ts-60")
     client.post("/v1/sign-scans", json=scans(scan(sign=["Редстоун", "1 ст - 1 алм", "", "MrGrand434"])),
                 headers=token())
     [lot] = listings(client)["signListings"]
     assert lot["price"] == pytest.approx(1 / 64)
-    # the same text as the opened barrel: the opened state already tells more
+    # Returning to the original text starts a new offer generation, without old stock.
     client.post("/v1/sign-scans", json=scans(scan()), headers=token())
-    assert "signListings" not in listings(client)
+    data = listings(client)
+    assert data["listings"] == [] and data["signListings"][0]["stockUnknown"]
+    client.post("/v1/reports", json=report(), headers=token())
+    assert listings(client)["listings"][0]["count"] == 1280
 
 
 def test_sign_scans_require_a_token_and_an_allowed_server(client: TestClient) -> None:
