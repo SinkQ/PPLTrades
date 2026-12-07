@@ -25,6 +25,19 @@ public final class PriceDisplayTest {
         translation(PriceDisplay.wholeDiamonds(1, PriceCurrency.BLOCKS), "ppltrades.price.mixed.diamonds", "1");
         translation(PriceDisplay.wholeDiamonds(19, PriceCurrency.BLOCKS), "ppltrades.price.mixed", "2", "1");
         translation(PriceDisplay.wholeDiamonds(18, PriceCurrency.BLOCKS), "ppltrades.price.mixed.blocks", "2");
+        translation(PriceDisplay.format(18, PriceCurrency.EXACT), "ppltrades.price.mixed.blocks", "2");
+        translation(PriceDisplay.format(17.999, PriceCurrency.EXACT), "ppltrades.price.mixed.blocks", "2");
+        translation(PriceDisplay.format(19, PriceCurrency.EXACT), "ppltrades.price.mixed.diamonds", "19");
+        translation(PriceDisplay.format(9.25, PriceCurrency.EXACT), "ppltrades.price.mixed.diamonds", "9.25");
+        translation(PriceDisplay.format(0, PriceCurrency.EXACT), "ppltrades.price.mixed.diamonds", "0");
+        translation(PriceDisplay.wholeDiamonds(27, PriceCurrency.EXACT), "ppltrades.price.mixed.blocks", "3");
+        translation(PriceDisplay.wholeDiamonds(28, PriceCurrency.EXACT), "ppltrades.price.mixed.diamonds", "28");
+        equal(PriceDisplay.format(19, PriceCurrency.EXACT).getString(),
+                PriceDisplay.withUnit(19, PriceCurrency.EXACT).getString());
+        equal(Component.translatable("ppltrades.price.mixed.blocks", "20").getString(),
+                PriceDisplay.amount(180, PriceCurrency.EXACT));
+        equal(Component.translatable("ppltrades.price.mixed.diamonds", "175").getString(),
+                PriceDisplay.amount(175, PriceCurrency.EXACT));
         for (PriceCurrency currency : PriceCurrency.values()) {
             equal("?", PriceDisplay.format(Double.POSITIVE_INFINITY, currency).getString());
             equal("?", PriceDisplay.format(Double.NaN, currency).getString());

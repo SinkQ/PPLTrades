@@ -90,7 +90,7 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
         ItemStack currencyIcon = switch (currency) {
             case DIAMONDS -> new ItemStack(Items.DIAMOND);
             case BLOCKS -> new ItemStack(Items.DIAMOND_BLOCK);
-            case MIXED -> ItemStack.EMPTY;
+            case MIXED, EXACT -> ItemStack.EMPTY;
         };
         String withUnit = DECIMAL_POINT.matcher(PriceDisplay.withUnit(diamonds, currency).getString())
                 .replaceAll(Character.toString(decimalSeparator));

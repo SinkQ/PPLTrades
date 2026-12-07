@@ -49,6 +49,7 @@ public final class PriceDisplay {
             case DIAMONDS -> Component.literal(decimal(diamonds));
             case BLOCKS -> Component.literal(decimal(diamonds / DIAMONDS_PER_BLOCK));
             case MIXED -> mixed(diamonds);
+            case EXACT -> exact(rounded(diamonds));
         };
     }
 
@@ -71,13 +72,16 @@ public final class PriceDisplay {
 
     public static MutableComponent withUnit(double diamonds, PriceCurrency currency) {
         var amount = format(diamonds, currency);
-        return currency == PriceCurrency.MIXED ? amount : amount.append(" ").append(currencyLabel(currency));
+        return currency == PriceCurrency.MIXED || currency == PriceCurrency.EXACT ? amount : amount.append(" ").append(currencyLabel(currency));
     }
 
     /** Whole-payment prices never show a fraction of a diamond block. */
     public static MutableComponent wholeDiamonds(long diamonds, PriceCurrency currency) {
         if (currency == PriceCurrency.DIAMONDS) {
             return Component.literal(Long.toString(diamonds)).append(" ").append(currencyLabel(currency));
+        }
+        if (currency == PriceCurrency.EXACT) {
+            return exact(BigDecimal.valueOf(diamonds));
         }
         String blocks = Long.toString(diamonds / DIAMONDS_PER_BLOCK);
         String remainder = Long.toString(diamonds % DIAMONDS_PER_BLOCK);
@@ -113,6 +117,13 @@ public final class PriceDisplay {
         }
         return switch (currency) {
             case DIAMONDS -> Component.translatable("ppltrades.price.mixed.diamonds", compact(diamonds)).getString();
+            case EXACT -> {
+                double tenths = Math.round(diamonds * 10) / 10.0;
+                long blocks = Math.round(tenths / DIAMONDS_PER_BLOCK);
+                yield blocks > 0 && Math.abs(tenths - blocks * DIAMONDS_PER_BLOCK) < 0.05
+                        ? Component.translatable("ppltrades.price.mixed.blocks", Long.toString(blocks)).getString()
+                        : Component.translatable("ppltrades.price.mixed.diamonds", compact(diamonds)).getString();
+            }
             case BLOCKS -> Component.translatable("ppltrades.price.mixed.blocks",
                     compact(diamonds / DIAMONDS_PER_BLOCK)).getString();
             case MIXED -> {
@@ -156,6 +167,15 @@ public final class PriceDisplay {
             return Component.translatable("ppltrades.price.mixed.blocks", blocks);
         }
         return Component.translatable("ppltrades.price.mixed", blocks, remainder);
+    }
+
+    /** Блоки только без остатка: 18 → «2 АБ», 19 → «19 алм», 0 → «0 алм». */
+    private static MutableComponent exact(BigDecimal diamonds) {
+        BigDecimal[] split = diamonds.divideAndRemainder(BLOCK);
+        if (diamonds.signum() > 0 && split[1].signum() == 0) {
+            return Component.translatable("ppltrades.price.mixed.blocks", split[0].setScale(0).toPlainString());
+        }
+        return Component.translatable("ppltrades.price.mixed.diamonds", diamonds.stripTrailingZeros().toPlainString());
     }
 
     private record MixedAmount(BigDecimal blocks, BigDecimal remainder) {}
