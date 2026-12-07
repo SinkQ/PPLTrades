@@ -1,34 +1,27 @@
 package ru.sink_q.ppltrades.price;
 
-import com.google.gson.JsonArray;
+import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignText;
-import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
-import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.sign.BarrelSigns;
 import ru.sink_q.ppltrades.sign.SignScanItems;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,52 +29,28 @@ import java.util.Set;
 /**
  * Таблички торговых бочек вокруг игрока в торговом мире — без открытия бочек. Цена известна по тексту,
  * остаток — нет: сервер показывает такие лоты отдельно (в «Текущих лотах» цена жёлтая, в бочке «?»).
- * <p>
- * Чтобы не было лагов, работа разложена по тикам: за тик обходится несколько чанков (только их блок-сущности,
- * а не блоки) и разбирается несколько бочек, всё в пределах ~1 мс. Бочка отправляется, только если её
- * табличка новая или изменилась (или прошло {@link #RESEND_MS}); пачки уходят не чаще раза в
- * {@link #SEND_SPACING_MS}. Сразу после входа в торговый мир — полный проход, дальше — повторный раз в
- * {@link #RESCAN_MS}, чтобы заметить подгрузившиеся чанки и новые таблички.
  */
 public final class SignScanner {
+    private static final Gson GSON = new Gson();
     private static final long TICK_BUDGET_NANOS = 1_000_000L;
     private static final int MAX_CHUNKS_PER_TICK = 32;
     private static final int MAX_RADIUS_CHUNKS = 16;
     private static final long RESCAN_MS = 30_000L;
     private static final long RESEND_MS = 6 * 60 * 60 * 1000L;
-    private static final long SEND_SPACING_MS = 60_000L;
-    private static final long MIN_BACKOFF_MS = SEND_SPACING_MS;
-    private static final long MAX_BACKOFF_MS = 30 * 60 * 1000L;
-    private static final int MAX_BATCH = 50;
-    /** Сервер принимает тело до 64 КБ. */
-    private static final int MAX_BODY_BYTES = 56 * 1024;
-    private static final int MAX_PENDING = 3000;
     private static final int MAX_REMEMBERED = 50_000;
-    private static final int MAX_SIGN_LINE = 90;
 
-    /** Что уже видели: хэш текста табличек и когда последний раз отправили (0 — не отправляли). */
-    private record Seen(int hash, long sentAt) {
-    }
-
-    /** Бочка в конкретном мире: у миров PepeLand одинаковые измерения, различает их только id. */
-    private record Place(String world, BlockPos pos) {
-    }
+    private record Seen(int hash, long queuedAt) {}
+    private record Area(String world, String dimension, int x, int z) {}
 
     private static ClientLevel level;
     private static String world;
+    private static String dimension;
     private static final ArrayDeque<long[]> chunks = new ArrayDeque<>();
     private static final ArrayDeque<BlockPos> barrels = new ArrayDeque<>();
     private static final Set<BlockPos> queued = new HashSet<>();
-    /** Переживает выход из торгового мира: вернувшись, не отправляем то же самое заново. */
-    private static final Map<Place, Seen> seen = new HashMap<>();
-    /** Готовые к отправке бочки: при новом тексте старая запись заменяется. */
-    private static final LinkedHashMap<BlockPos, JsonObject> pending = new LinkedHashMap<>();
+    private static final Map<Area, Map<BlockPos, Seen>> seen = new HashMap<>();
+    private static int remembered;
     private static long nextPassAt;
-    private static long nextSendAt;
-    private static long backoff = MIN_BACKOFF_MS;
-    private static boolean sending;
-    /** Сервер не знает /v1/sign-scans (старая версия): до перезахода не пытаемся. */
-    private static boolean unsupported;
 
     private SignScanner() {
     }
@@ -97,6 +66,7 @@ public final class SignScanner {
             reset();
             level = mc.level;
             world = currentWorld;
+            dimension = level.dimension().identifier().toString();
         }
         long now = System.currentTimeMillis();
         long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
@@ -114,28 +84,24 @@ public final class SignScanner {
             queued.remove(barrel);
             inspect(barrel, now);
         }
-        if (!pending.isEmpty() && !sending && !unsupported && now >= nextSendAt) {
-            send(mc);
-        }
+        PriceApi.flushSignScans(PepeLand.currentAddress());
     }
 
-    /** Вышли из торгового мира: обход прекращаем, неотправленные бочки пересмотрим в следующий раз. */
+    /** Abandon only the local traversal, not the durable upload queue. */
     public static void reset() {
-        pending.keySet().forEach(pos -> seen.remove(new Place(world, pos)));
         level = null;
         world = null;
+        dimension = null;
         chunks.clear();
         barrels.clear();
         queued.clear();
-        pending.clear();
         nextPassAt = 0;
     }
 
-    /** После отключения от сервера: следующий сервер может уже поддерживать сканирование. */
     public static void onDisconnect() {
         reset();
-        unsupported = false;
-        backoff = MIN_BACKOFF_MS;
+        seen.clear();
+        remembered = 0;
     }
 
     /** Чанки в радиусе прорисовки, от ближних к дальним. */
@@ -158,6 +124,14 @@ public final class SignScanner {
         if (chunk == null) {
             return;
         }
+        var known = seen.get(new Area(world, dimension, (int) cx, (int) cz));
+        if (known != null) {
+            for (BlockPos pos : known.keySet()) {
+                if (queued.add(pos)) {
+                    barrels.add(pos);
+                }
+            }
+        }
         for (BlockEntity be : chunk.getBlockEntities().values()) {
             if (!(be instanceof SignBlockEntity)) {
                 continue;
@@ -175,147 +149,70 @@ public final class SignScanner {
     }
 
     private static void inspect(BlockPos barrel, long now) {
-        if (!level.hasChunkAt(barrel) || !(level.getBlockState(barrel).getBlock() instanceof BarrelBlock)) {
+        if (!level.hasChunkAt(barrel)) {
             return;
         }
-        List<List<String>> signs = readSigns(barrel);
-        if (signs.isEmpty()) {
+        Area area = new Area(world, dimension, barrel.getX() >> 4, barrel.getZ() >> 4);
+        var known = seen.get(area);
+        Seen previous = known == null ? null : known.get(barrel);
+        boolean exists = level.getBlockState(barrel).getBlock() instanceof BarrelBlock;
+        if (exists && !allSignChunksLoaded(barrel, level::hasChunkAt)) {
+            return; // a missing neighbor is not evidence that the seller removed a sign
+        }
+        List<List<String>> signs = exists ? BarrelSigns.read(level, barrel) : List.of();
+        if (signs.isEmpty() && previous == null) {
             return;
         }
         int hash = signs.hashCode();
-        Place place = new Place(world, barrel);
-        Seen before = seen.get(place);
-        if (before != null && before.hash() == hash && (before.sentAt() == 0 || now - before.sentAt() < RESEND_MS)) {
-            return; // уже отправлена или не распознана с этим же текстом
-        }
-        SignScanItems.Guess guess = SignScanItems.identify(signs);
-        if (seen.size() >= MAX_REMEMBERED && before == null) {
-            seen.clear(); // предел памяти: в худшем случае бочки отправятся ещё раз
-        }
-        if (guess == null) {
-            seen.put(place, new Seen(hash, 0));
-            pending.remove(barrel);
+        if (previous != null && previous.hash() == hash && now - previous.queuedAt() < RESEND_MS) {
             return;
         }
-        seen.put(place, new Seen(hash, now));
-        if (pending.size() >= MAX_PENDING && !pending.containsKey(barrel)) {
-            return; // сервер давно не отвечает: новые бочки подождут следующего прохода
-        }
+        var guess = SignScanItems.identify(signs);
         JsonObject scan = new JsonObject();
+        scan.addProperty("world", world);
+        scan.addProperty("dimension", dimension);
         scan.addProperty("x", barrel.getX());
         scan.addProperty("y", barrel.getY());
         scan.addProperty("z", barrel.getZ());
-        scan.addProperty("item", guess.item());
-        if (!guess.variant().isEmpty()) {
-            scan.addProperty("variant", guess.variant());
+        scan.addProperty("observedAtMs", now);
+        if (guess == null) {
+            scan.addProperty("withdrawn", true);
+        } else {
+            scan.addProperty("item", guess.item());
+            if (!guess.variant().isEmpty()) {
+                scan.addProperty("variant", guess.variant());
+            }
+            scan.addProperty("maxStack", guess.maxStack());
         }
-        scan.addProperty("maxStack", guess.maxStack());
-        JsonArray signArray = new JsonArray();
-        for (List<String> lines : signs) {
-            JsonArray array = new JsonArray();
-            lines.forEach(array::add);
-            signArray.add(array);
+        scan.add("signs", GSON.toJsonTree(signs));
+        if (!PriceApi.enqueueSignScan(scan)) {
+            return; // still unseen: retry the loaded position on the next pass
         }
-        scan.add("signs", signArray);
-        pending.put(barrel, scan);
-    }
-
-    /** Непустые таблички на боковых гранях бочки — как в отчёте об открытой бочке (тот же порядок сторон). */
-    private static List<List<String>> readSigns(BlockPos barrel) {
-        List<List<String>> out = new ArrayList<>(4);
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            BlockPos pos = barrel.relative(dir);
-            if (!level.hasChunkAt(pos)) {
-                continue;
+        if (signs.isEmpty()) {
+            // No offer remains to refresh. A sign added later is discovered in the normal sweep.
+            if (known != null && known.remove(barrel) != null) {
+                remembered--;
+                if (known.isEmpty()) {
+                    seen.remove(area);
+                }
             }
-            BlockState state = level.getBlockState(pos);
-            if (!(state.getBlock() instanceof WallSignBlock) || state.getValue(WallSignBlock.FACING) != dir
-                    || !(level.getBlockEntity(pos) instanceof SignBlockEntity sign)) {
-                continue;
-            }
-            List<String> lines = lines(sign.getText(SignTextSlot.FRONT));
-            if (lines == null) {
-                lines = lines(sign.getText(SignTextSlot.BACK));
-            }
-            if (lines != null) {
-                out.add(lines);
-            }
-        }
-        return out;
-    }
-
-    /** Строки стороны таблички или null, если она пустая. */
-    private static List<String> lines(SignText text) {
-        List<String> lines = new ArrayList<>(4);
-        boolean empty = true;
-        for (Component message : text.getMessages(false)) {
-            String line = message.getString();
-            if (line.length() > MAX_SIGN_LINE) {
-                line = line.substring(0, MAX_SIGN_LINE);
-            }
-            empty &= line.isBlank();
-            lines.add(line);
-        }
-        return empty ? null : lines;
-    }
-
-    private static void send(Minecraft mc) {
-        String server = PepeLand.currentAddress();
-        if (server == null || world == null || level == null) {
             return;
         }
-        JsonObject body = new JsonObject();
-        body.addProperty("modVersion", FabricLoader.getInstance().getModContainer(Ppltrades.MOD_ID)
-                .map(c -> c.getMetadata().getVersion().getFriendlyString()).orElse("dev"));
-        body.addProperty("server", server);
-        body.addProperty("world", world);
-        body.addProperty("dimension", level.dimension().identifier().toString());
-        JsonArray scans = new JsonArray();
-        Map<BlockPos, JsonObject> batch = new LinkedHashMap<>();
-        int size = body.toString().length() + 16;
-        for (Iterator<Map.Entry<BlockPos, JsonObject>> it = pending.entrySet().iterator();
-             it.hasNext() && batch.size() < MAX_BATCH; ) {
-            Map.Entry<BlockPos, JsonObject> e = it.next();
-            int bytes = e.getValue().toString().getBytes(StandardCharsets.UTF_8).length + 1;
-            if (size + bytes > MAX_BODY_BYTES && !batch.isEmpty()) {
-                break;
-            }
-            size += bytes;
-            scans.add(e.getValue());
-            batch.put(e.getKey(), e.getValue());
-            it.remove();
+        if (remembered >= MAX_REMEMBERED && previous == null) {
+            seen.clear();
+            remembered = 0;
         }
-        body.add("scans", scans);
-        sending = true;
-        ClientLevel sentFrom = level;
-        String sentWorld = world;
-        PriceApi.shopRequest("/v1/sign-scans", body, (status, json) -> {
-            sending = false;
-            long now = System.currentTimeMillis();
-            if (status == 200) {
-                backoff = MIN_BACKOFF_MS;
-                nextSendAt = now + SEND_SPACING_MS;
-                return;
+        if (seen.computeIfAbsent(area, key -> new HashMap<>()).put(barrel, new Seen(hash, now)) == null) {
+            remembered++;
+        }
+    }
+
+    static boolean allSignChunksLoaded(BlockPos barrel, java.util.function.Predicate<BlockPos> loaded) {
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            if (!loaded.test(barrel.relative(side))) {
+                return false;
             }
-            if (status == 404 || status == 405) {
-                unsupported = true;
-                seen.clear();
-                pending.clear();
-                Ppltrades.LOGGER.info("Сервер цен не принимает таблички без открытия бочки");
-                return;
-            }
-            if (status == 400 || status == 422) {
-                nextSendAt = now + SEND_SPACING_MS; // пачку не примут и в следующий раз
-                return;
-            }
-            // 0 (сеть), 401, 429, 5xx: вернём пачку и подождём
-            if (sentFrom == level) {
-                batch.forEach(pending::putIfAbsent);
-            } else {
-                batch.keySet().forEach(pos -> seen.remove(new Place(sentWorld, pos)));
-            }
-            nextSendAt = now + backoff;
-            backoff = Math.min(MAX_BACKOFF_MS, backoff * 2);
-        });
+        }
+        return true;
     }
 }

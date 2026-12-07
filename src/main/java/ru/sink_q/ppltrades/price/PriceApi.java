@@ -32,7 +32,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -44,9 +43,8 @@ import java.util.regex.Pattern;
  */
 public final class PriceApi {
     private static final Gson GSON = new Gson();
-    private static final int MAX_QUEUE = 2000;
+    private static final int MAX_LEGACY_QUEUE = 2000;
     private static final int MAX_BATCH = 50;
-    private static final int MAX_REPORT_BODY_BYTES = 65_536;
     private static final long AUTH_RETRY_DELAY_MS = 3 * 60 * 1000L;
     private static final Pattern BEARER_TOKEN = Pattern.compile("[A-Za-z0-9._~+/-]++=*");
     private static final Pattern SITE_LOGIN_CODE = Pattern.compile("[A-HJ-NP-Z2-9]{12}");
@@ -55,7 +53,10 @@ public final class PriceApi {
         /** Токен переживает перезапуск игры, чтобы не дёргать сессионный сервер Mojang. */
         private static final Path TOKEN = FabricLoader.getInstance().getConfigDir().resolve("ppltrades-token.json");
         /** Неотправленные наблюдения сохраняются при выходе и отправляются при следующем запуске. */
-        private static final Path QUEUE = FabricLoader.getInstance().getConfigDir().resolve("ppltrades-queue.json");
+        private static final ReportOutbox REPORTS = new ReportOutbox(
+                FabricLoader.getInstance().getConfigDir().resolve("ppltrades-queue.json"), "ppltrades-outbox");
+        private static final ReportOutbox SCANS = new ReportOutbox(
+                FabricLoader.getInstance().getConfigDir().resolve("ppltrades-scans-legacy.json"), "ppltrades-sign-outbox");
     }
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -64,7 +65,16 @@ public final class PriceApi {
         return t;
     });
 
-    private static final ConcurrentLinkedQueue<JsonObject> QUEUE = new ConcurrentLinkedQueue<>();
+    private static final ExecutorService OUTBOX_IO = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PPLTrades-Outbox");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final CollectionGate COLLECTION = new CollectionGate();
+    private static final AtomicBoolean SIGN_FLUSHING = new AtomicBoolean();
+    private static final FlushBackoff SIGN_BACKOFF = new FlushBackoff();
+    private static volatile long nextSignAtMs;
+    private static volatile java.util.concurrent.Future<?> outboxRecovery;
     private static final AtomicBoolean FLUSHING = new AtomicBoolean();
     private static final AtomicBoolean FETCHING = new AtomicBoolean();
     private static final FlushBackoff FLUSH_BACKOFF = new FlushBackoff();
@@ -106,86 +116,253 @@ public final class PriceApi {
         prices = Map.of();
     }
 
-    /** Сохранить неотправленные наблюдения на диск (при выходе с сервера / из игры). */
-    public static synchronized void saveQueue() {
-        try {
-            if (QUEUE.isEmpty()) {
-                PrivateJsonFiles.delete(LocalFiles.QUEUE);
-                return;
+    /** Scheduled work from a previous play connection or consent epoch cannot dispatch. */
+    public static void collectionContext(Object connection, String world) {
+        COLLECTION.update(connection, world);
+    }
+
+    public static void invalidateCollection() {
+        COLLECTION.invalidate();
+    }
+
+    public static void saveQueue() {
+        scheduleSync(LocalFiles.REPORTS);
+        scheduleSync(LocalFiles.SCANS);
+    }
+
+    /** Shutdown waits for early captures staged during asynchronous recovery. */
+    public static void finishQueue() {
+        var recovery = outboxRecovery;
+        if (recovery != null) {
+            try {
+                recovery.get();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException failure) {
+                Ppltrades.LOGGER.warn("Не удалось восстановить очередь наблюдений PPLTrades");
             }
-            QueueJson.write(LocalFiles.QUEUE, QUEUE, MAX_QUEUE);
-        } catch (Exception e) {
-            Ppltrades.LOGGER.warn("Не удалось сохранить очередь цен");
+        }
+        syncOutbox(LocalFiles.REPORTS);
+        syncOutbox(LocalFiles.SCANS);
+    }
+
+    private static void syncOutbox(ReportOutbox outbox) {
+        try {
+            outbox.sync();
+        } catch (IOException e) {
+            Ppltrades.LOGGER.warn("Не удалось сохранить очередь наблюдений PPLTrades");
         }
     }
 
-    /** Загрузить сохранённые с прошлого раза наблюдения в очередь. */
-    public static synchronized void loadQueue() {
-        try {
-            List<JsonObject> saved = QueueJson.read(LocalFiles.QUEUE, Math.max(0, MAX_QUEUE - QUEUE.size()));
-            if (saved == null) {
-                return;
-            }
-            requeue(saved);
-            PrivateJsonFiles.delete(LocalFiles.QUEUE);
-            Ppltrades.LOGGER.info("Загружено {} неотправленных наблюдений цен", QUEUE.size());
-        } catch (Exception e) {
-            Ppltrades.LOGGER.warn("Не удалось загрузить очередь цен");
+    private static void scheduleSync(ReportOutbox outbox) {
+        if (outbox.syncScheduled.compareAndSet(false, true)) {
+            OUTBOX_IO.execute(() -> {
+                boolean synced = false;
+                try {
+                    outbox.sync();
+                    synced = true;
+                } catch (IOException e) {
+                    Ppltrades.LOGGER.warn("Не удалось сохранить очередь наблюдений PPLTrades");
+                } finally {
+                    warnOverflow(outbox);
+                    outbox.syncScheduled.set(false);
+                    if (synced && !outbox.recovering() && outbox.needsSync()) {
+                        scheduleSync(outbox);
+                    }
+                }
+            });
         }
     }
 
-    /** Поставить наблюдение в очередь на отправку. */
+    public static void loadQueue() {
+        var boxes = List.of(LocalFiles.REPORTS, LocalFiles.SCANS);
+        boxes.forEach(ReportOutbox::beginRecovery);
+        outboxRecovery = OUTBOX_IO.submit(() -> {
+            for (ReportOutbox outbox : boxes) {
+                try {
+                    outbox.load(MAX_LEGACY_QUEUE);
+                } catch (IOException | RuntimeException e) {
+                    Ppltrades.LOGGER.warn("Не удалось полностью загрузить очередь наблюдений PPLTrades");
+                } finally {
+                    warnOverflow(outbox);
+                    if (outbox.needsSync()) scheduleSync(outbox);
+                }
+            }
+        });
+    }
+
+    private static void warnOverflow(ReportOutbox outbox) {
+        long refused = outbox.drainOverflow();
+        if (refused > 0) {
+            Ppltrades.LOGGER.warn("Очередь наблюдений PPLTrades: {} новых или восстановленных записей не поместились; "
+                    + "ранее принятые наблюдения имеют приоритет", refused);
+        }
+    }
+
     public static void enqueue(JsonObject report) {
-        if (QUEUE.size() >= MAX_QUEUE) {
-            QUEUE.poll();
-        }
-        QUEUE.add(report);
+        enqueue(LocalFiles.REPORTS, report);
+    }
+
+    static boolean enqueueSignScan(JsonObject scan) {
+        return enqueue(LocalFiles.SCANS, scan);
+    }
+
+    private static boolean enqueue(ReportOutbox outbox, JsonObject report) {
+        String server = ru.sink_q.ppltrades.PepeLand.currentAddress();
+        if (server == null) return false;
+        var result = outbox.add(server, Minecraft.getInstance().getUser().getProfileId().toString(), report);
+        scheduleSync(outbox);
+        return result == ReportOutbox.Admission.STORED || result == ReportOutbox.Admission.COALESCED;
     }
 
     public static boolean hasQueued() {
-        return !QUEUE.isEmpty();
+        return LocalFiles.REPORTS.size() != 0;
     }
 
-    /** Накопилась полная пачка — можно отправить, не дожидаясь таймера. */
     public static boolean hasFullBatch() {
-        return QUEUE.size() >= MAX_BATCH;
+        return LocalFiles.REPORTS.size() >= MAX_BATCH;
     }
 
-    /** Отправить накопленные наблюдения (асинхронно). После 429/5xx/сбоя связи — не раньше конца паузы. */
+    private static boolean allowed(CollectionGate.Ticket ticket, boolean scans) {
+        var config = PpltradesConfig.get();
+        return COLLECTION.allows(ticket, config.collectPrices && (!scans || config.scanSigns)
+                && !PpltradesConfig.activeApiUrl().isEmpty());
+    }
+
     public static void flush(String serverAddress) {
-        if (QUEUE.isEmpty() || !FLUSH_BACKOFF.ready(System.currentTimeMillis())
-                || !FLUSHING.compareAndSet(false, true)) {
+        flush(serverAddress, false);
+    }
+
+    static void flushSignScans(String serverAddress) {
+        if (System.currentTimeMillis() >= nextSignAtMs) {
+            flush(serverAddress, true);
+        }
+    }
+
+    // Used only on the network worker; refresh using elapsed time, not the client wall clock.
+    private record DeliveryWindow(String base, String token, String value, long refreshAtNs) {}
+    private static DeliveryWindow deliveryWindow;
+
+    private static String obtainWindow(CollectionGate.Ticket ticket, boolean scans) throws Exception {
+        Session current = session;
+        if (deliveryWindow != null && deliveryWindow.base().equals(current.base())
+                && deliveryWindow.token().equals(current.token()) && System.nanoTime() - deliveryWindow.refreshAtNs() < 0) {
+            return deliveryWindow.value();
+        }
+        var response = send(current.base(), base -> {
+            if (!allowed(ticket, scans)) throw new CollectionCancelled();
+            return request(base, "/v2/observation-window").header("Authorization", "Bearer " + current.token()).GET().build();
+        }).http();
+        if (response.statusCode() == 401) forgetToken();
+        var json = response.statusCode() == 200 ? parseObject(response.body()) : null;
+        String value = Json.stringOrEmpty(json, "window");
+        if (json == null || !(json.get("ackVersion") instanceof com.google.gson.JsonPrimitive v)
+                || !v.isNumber() || !"1".equals(v.getAsString()) || !ObservationId.validWindow(value)) {
+            throw new IOException("observation delivery protocol unavailable (HTTP " + response.statusCode() + ")");
+        }
+        deliveryWindow = new DeliveryWindow(current.base(), current.token(), value,
+                System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(15));
+        return value;
+    }
+
+    private static String observationId(ReportOutbox.Entry entry) {
+        return entry.report().get("observationId").getAsString();
+    }
+
+    private static void flush(String serverAddress, boolean scans) {
+        var outbox = scans ? LocalFiles.SCANS : LocalFiles.REPORTS;
+        var backoff = scans ? SIGN_BACKOFF : FLUSH_BACKOFF;
+        var flushing = scans ? SIGN_FLUSHING : FLUSHING;
+        var ticket = COLLECTION.ticket();
+        if (outbox.recovering() || serverAddress == null || !allowed(ticket, scans) || outbox.size() == 0
+                || !backoff.ready(System.currentTimeMillis()) || !flushing.compareAndSet(false, true)) {
             return;
         }
+        String account = Minecraft.getInstance().getUser().getProfileId().toString();
         EXECUTOR.execute(() -> {
             try {
-                while (PpltradesConfig.get().collectPrices && tradingWorlds != null && !QUEUE.isEmpty()) {
-                    List<JsonObject> batch = new ArrayList<>();
-                    JsonObject item;
-                    while (batch.size() < MAX_BATCH && (item = QUEUE.poll()) != null) {
-                        JsonElement world = item.get("world");
-                        if (world != null && world.isJsonPrimitive() && isTradingWorld(world.getAsString())) {
-                            batch.add(item);
-                        }
-                    }
-                    if (!batch.isEmpty()) {
-                        try {
-                            if (!sendBatch(serverAddress, batch)) {
-                                break;
-                            }
-                        } catch (Exception e) {
-                            requeue(batch);
-                            FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), null);
-                            throw e;
+                if (!allowed(ticket, scans)) {
+                    return;
+                }
+                var batch = outbox.prefix(serverAddress, account, PriceApi::isTradingWorld, MAX_BATCH);
+                if (batch.isEmpty()) {
+                    // A persisted backlog can include other server/account/world combinations.
+                    // Do not repeatedly scan it on every tick while none are eligible.
+                    backoff.onFailure(System.currentTimeMillis(), 15_000L);
+                    return;
+                }
+                // A sign batch has one world/dimension; stop at the first other prefix member.
+                if (scans) {
+                    JsonObject first = batch.getFirst().report();
+                    for (int i = 1; i < batch.size(); i++) {
+                        JsonObject next = batch.get(i).report();
+                        if (!first.get("world").equals(next.get("world"))
+                                || !first.get("dimension").equals(next.get("dimension"))) {
+                            batch = batch.subList(0, i);
+                            break;
                         }
                     }
                 }
+                if (!allowed(ticket, scans) || !ensureToken()) {
+                    return;
+                }
+                if (batch.stream().anyMatch(entry -> ObservationId.draft(observationId(entry)))) {
+                    batch = outbox.bind(batch, obtainWindow(ticket, scans));
+                }
+                outbox.sync(); // do not send until every wire ID is durable
+                boolean sent = ReportBatch.sendVersioned(batch, PriceApi::observationId, scans ? "scans" : "reports",
+                        entries -> encodeBatch(serverAddress, scans, entries, false),
+                        scans ? null : entries -> encodeBatch(serverAddress, false, entries, true),
+                        body -> sendBatch(ticket, scans, body, backoff),
+                        entries -> {
+                            outbox.acknowledge(entries);
+                            scheduleSync(outbox);
+                        }, (entry, rejection) -> {
+                            outbox.reject(entry, rejection);
+                            scheduleSync(outbox);
+                            Ppltrades.LOGGER.warn("Наблюдение PPLTrades изолировано: {}", rejection);
+                        });
+                if (sent) {
+                    backoff.onSuccess();
+                } else if (allowed(ticket, scans) && backoff.ready(System.currentTimeMillis())) {
+                    Ppltrades.LOGGER.warn("Не все наблюдения подтверждены сервером цен; очередь сохранена");
+                    backoff.onFailure(System.currentTimeMillis(), null);
+                }
+                if (scans) {
+                    nextSignAtMs = System.currentTimeMillis() + 60_000L;
+                }
+            } catch (CollectionCancelled ignored) {
+                // Keep the prefix intact for a new, authorized dispatch.
             } catch (Exception e) {
-                Ppltrades.LOGGER.warn("Не удалось отправить цены: {}", e.toString());
+                backoff.onFailure(System.currentTimeMillis(), null);
+                Ppltrades.LOGGER.warn("Не удалось отправить наблюдения: {}", e.toString());
             } finally {
-                FLUSHING.set(false);
+                flushing.set(false);
             }
         });
+    }
+
+    private static String encodeBatch(String server, boolean scans, List<ReportOutbox.Entry> entries, boolean compact) {
+        var records = entries.stream().map(ReportOutbox.Entry::report).toList();
+        if (!scans) {
+            return serializeBatchBody(modVersion(), server, records, compact);
+        }
+        JsonObject first = records.getFirst();
+        JsonObject body = new JsonObject();
+        body.addProperty("modVersion", modVersion());
+        body.addProperty("server", server);
+        body.add("world", first.get("world"));
+        body.add("dimension", first.get("dimension"));
+        JsonArray array = new JsonArray();
+        for (JsonObject record : records) {
+            JsonObject copy = record.deepCopy();
+            copy.remove("world");
+            copy.remove("dimension");
+            ObservationId.encodeAge(copy, System.currentTimeMillis());
+            array.add(copy);
+        }
+        body.add("scans", array);
+        return GSON.toJson(body);
     }
 
     /** Пока список не получен (или если он пуст), никакие миры не разрешены. */
@@ -376,59 +553,55 @@ public final class PriceApi {
     }
 
     /** @return false, если отправку стоит прекратить до следующей попытки */
-    private static boolean sendBatch(String serverAddress, List<JsonObject> batch) throws Exception {
-        if (!PpltradesConfig.get().collectPrices || !ensureToken()) {
-            requeue(batch);
-            return false;
-        }
+    private static final class CollectionCancelled extends RuntimeException {}
 
-        if (!PpltradesConfig.get().collectPrices) {
-            requeue(batch);
-            return false;
-        }
-        String body = serializeBatchBody(modVersion(), serverAddress, batch);
+    private static ReportBatch.Response sendBatch(CollectionGate.Ticket ticket, boolean scans, String body,
+                                                 FlushBackoff backoff) throws Exception {
+        Session current = session;
+        var request = jsonPost(scans ? "/v2/sign-scans" : "/v2/reports", body, current.token());
         HttpResponse<String> response;
         try {
-            response = post(session.base(), "/v1/reports", body, session.token());
-        } catch (java.io.IOException e) {
-            forgetToken(); // следующее подключение может выбрать другое зеркало, но получит новый токен
+            response = send(current.base(), base -> {
+                // The transport can try another route; check before every actual attempt.
+                if (!allowed(ticket, scans)) {
+                    throw new CollectionCancelled();
+                }
+                return request.apply(base);
+            }).http();
+        } catch (IOException e) {
+            forgetToken();
             throw e;
         }
-        if (response.statusCode() >= 500 || response.statusCode() == 429) {
-            requeue(batch);
-            // Без паузы полная пачка в очереди отправлялась бы снова каждый тик.
-            Long retryAfter = FlushBackoff.parseRetryAfter(
-                    response.headers().firstValue("Retry-After").orElse(null), System.currentTimeMillis());
-            long delay = FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), retryAfter);
-            Ppltrades.LOGGER.warn("Сервер цен ответил HTTP {} на отчёт, повтор через {} с",
-                    response.statusCode(), delay / 1000);
-            return false;
+        int status = response.statusCode();
+        if (status == 200) {
+            if (!scans && allowed(ticket, false)) {
+                deliverShopState(ticket, response.body());
+            }
+            return new ReportBatch.Response(status, response.body());
         }
-        switch (response.statusCode()) {
-            case 200 -> {
-                FLUSH_BACKOFF.onSuccess();
-                deliverShopState(response.body());
-                return true;
-            }
-            case 401 -> {
-                forgetToken(); // токен истёк или ключ сервера сменился, получим новый в следующий раз
-                requeue(batch);
-                FLUSH_BACKOFF.onFailure(System.currentTimeMillis(), null);
-                return false;
-            }
-            default -> {
-                // 400/403 и т.п.: повторять бессмысленно, отбрасываем пачку
-                Ppltrades.LOGGER.warn("Сервер цен отклонил отчёт: HTTP {}", response.statusCode());
-                return true;
-            }
+        var outcome = ReportBatch.classify(status, response.body(), scans ? "scans" : "reports");
+        if (outcome != ReportBatch.Outcome.STOP) {
+            return new ReportBatch.Response(status, response.body());
         }
+        if (status == 401) {
+            forgetToken();
+        }
+        Long retryAfter = FlushBackoff.parseRetryAfter(response.headers().firstValue("Retry-After").orElse(null),
+                System.currentTimeMillis());
+        backoff.onFailure(System.currentTimeMillis(), retryAfter);
+        Ppltrades.LOGGER.warn("Сервер цен ответил HTTP {} на наблюдения; очередь сохранена", status);
+        return new ReportBatch.Response(status, response.body());
     }
 
     /** Новые серверы добавляют к ответу на отчёты {@code shop: {tracked, unread}} — сколько бочек и событий у игрока. */
-    private static void deliverShopState(String body) {
+    private static void deliverShopState(CollectionGate.Ticket ticket, String body) {
         int[] state = shopState(parseObject(body));
         if (state != null) {
-            Minecraft.getInstance().execute(() -> ru.sink_q.ppltrades.shop.ShopNotifier.onReportState(state[0], state[1]));
+            Minecraft.getInstance().execute(() -> {
+                if (allowed(ticket, false)) {
+                    ru.sink_q.ppltrades.shop.ShopNotifier.onReportState(state[0], state[1]);
+                }
+            });
         }
     }
 
@@ -448,8 +621,13 @@ public final class PriceApi {
      * for a later attempt. Older servers can continue to ignore the optional field.
      */
     static String serializeBatchBody(String version, String serverAddress, List<JsonObject> batch) {
+        return serializeBatchBody(version, serverAddress, batch, false);
+    }
+
+    private static String serializeBatchBody(String version, String serverAddress, List<JsonObject> batch,
+                                             boolean compact) {
         PpltradesConfig config = PpltradesConfig.get();
-        boolean includeMapPreviews = config.collectPrices && config.uploadMapPreviews;
+        boolean includeMapPreviews = !compact && config.collectPrices && config.uploadMapPreviews;
         List<JsonObject> reports = new ArrayList<>(batch.size());
         long now = System.currentTimeMillis();
         for (JsonObject report : batch) {
@@ -457,16 +635,15 @@ public final class PriceApi {
             if (!includeMapPreviews) {
                 copy.remove("mapPreview");
             }
-            // Время наблюдения уходит как «сколько секунд назад»: часы клиента и сервера не сравниваются.
-            JsonElement observed = copy.remove("observedAtMs");
-            if (observed != null && observed.isJsonPrimitive() && observed.getAsJsonPrimitive().isNumber()) {
-                long age = (now - observed.getAsLong()) / 1000L;
-                copy.addProperty("age", Math.clamp(age, 0L, 60L * 86400L));
+            if (compact) {
+                copy.remove("slots");
             }
+            // Время наблюдения уходит как «сколько секунд назад»: часы клиента и сервера не сравниваются.
+            ObservationId.encodeAge(copy, now);
             reports.add(copy);
         }
         String body = reportsBody(version, serverAddress, reports);
-        while (body.getBytes(StandardCharsets.UTF_8).length > MAX_REPORT_BODY_BYTES) {
+        while (body.getBytes(StandardCharsets.UTF_8).length > ReportBatch.MAX_BYTES) {
             JsonObject largestPreviewReport = null;
             int largestPreviewSize = -1;
             for (JsonObject report : reports) {
@@ -505,14 +682,6 @@ public final class PriceApi {
         reports.forEach(reportArray::add);
         body.add("reports", reportArray);
         return GSON.toJson(body);
-    }
-
-    private static void requeue(List<JsonObject> batch) {
-        for (JsonObject report : batch) {
-            if (QUEUE.size() < MAX_QUEUE) {
-                QUEUE.add(report);
-            }
-        }
     }
 
     /**
@@ -615,8 +784,11 @@ public final class PriceApi {
             throw new LoginProofFailure(verify.statusCode(), "verify HTTP " + verify.statusCode());
         }
         JsonObject result = JsonParser.parseString(verify.body()).getAsJsonObject();
-        return new Session(answered.base(), result.get("token").getAsString(),
-                Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L));
+        long expiresAt = Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L);
+        if (result.get("expiresIn") instanceof com.google.gson.JsonPrimitive ttl && ttl.isNumber()) {
+            expiresAt = Math.addExact(System.currentTimeMillis(), Math.multiplyExact(ttl.getAsLong(), 1000L));
+        }
+        return new Session(answered.base(), result.get("token").getAsString(), expiresAt);
     }
 
     private static final class LoginProofFailure extends Exception {

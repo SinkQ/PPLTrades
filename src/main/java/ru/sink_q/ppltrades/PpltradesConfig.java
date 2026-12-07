@@ -54,7 +54,7 @@ public final class PpltradesConfig {
     /** Если товар выкупили, пока бочка была открыта, при закрытии сообщить, что она распродана. */
     public boolean reportSoldOutOnClose = true;
     /** В торговом мире читать таблички всех бочек вокруг и отправлять их цены (без остатка). */
-    public boolean scanSigns = false;
+    public volatile boolean scanSigns = false;
     /** Upload locked map images with filled-map shop reports. */
     @SerializedName("uploadPublicMapPreviews") // The release default did not record explicit consent.
     public boolean uploadMapPreviews = false;
@@ -351,7 +351,18 @@ public final class PpltradesConfig {
 
     /** Apply editor changes to the latest configuration and publish only after an atomic write. */
     public static synchronized PpltradesConfig applyChanges(Consumer<PpltradesConfig> edits) throws IOException {
-        instance = writeChanges(configPath(), instance, edits);
+        PpltradesConfig previous = instance;
+        PpltradesConfig next = writeChanges(configPath(), previous, edits);
+        if (previous.collectPrices != next.collectPrices || previous.scanSigns != next.scanSigns
+                || previous.uploadMapPreviews != next.uploadMapPreviews
+                || !java.util.Objects.equals(previous.apiUrl, next.apiUrl)
+                || !java.util.Objects.equals(previous.mirrorUrls, next.mirrorUrls)) {
+            ru.sink_q.ppltrades.price.PriceApi.invalidateCollection();
+        }
+        if (previous.collectPrices != next.collectPrices) {
+            ru.sink_q.ppltrades.price.BarrelCollector.reset();
+        }
+        instance = next;
         return instance;
     }
 
