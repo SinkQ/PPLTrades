@@ -208,6 +208,11 @@ public final class PriceApi {
         return "/v1/listings?key=" + query(key);
     }
 
+    /** Запас и оборот предмета: {@code /v1/analysis?key=...}. */
+    public static String analysisPath(String key) {
+        return "/v1/analysis?key=" + query(key);
+    }
+
     /** История цены предмета; range — {@code day}, {@code week}, {@code month} и т. п. */
     public static String historyPath(String range, String key) {
         return "/v1/history?range=" + query(range) + "&key=" + query(key);

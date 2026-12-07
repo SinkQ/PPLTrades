@@ -49,6 +49,7 @@ final class ItemInfoTest {
             layout(font);
             prices(font);
         }
+        market();
         listingViewport();
         listingSign();
         commentsAndFocus(font);
@@ -205,6 +206,47 @@ final class ItemInfoTest {
         for (Data state : List.of(Data.EMPTY, Data.FAILED, Data.LOADING, Data.UNSUPPORTED)) {
             check(state.height(line, 72) == line, "A chart placeholder consumed plot height");
         }
+    }
+
+    private static void market() {
+        long now = 2_000_000_000L;
+        long day = ItemInfoMarket.DAY;
+        check(ItemInfoMarket.parse(null) == null, "no analysis without a response");
+        check(ItemInfoMarket.parse(JsonParser.parseString("{\"stock\":-1}").getAsJsonObject()) == null,
+                "negative stock is rejected");
+
+        // older backend: no raw lists, revenue estimated from the median
+        var old = ItemInfoMarket.parse(JsonParser.parseString(
+                "{\"stock\":12345,\"soldPerDay\":3.25,\"sellers\":4}").getAsJsonObject());
+        check(old != null && !old.raw() && old.stock() == 12345, "older analysis is parsed");
+        var estimate = ItemInfoMarket.figures(old, now, 2.0);
+        check(!estimate.exact() && estimate.revenuePerDay() == 6.5 && estimate.revenuePerSellerDay() == 1.625,
+                "estimate: sales per day times the median, split between current sellers");
+        check(ItemInfoMarket.figures(old, now, null).revenuePerDay() == null, "no estimate without a median");
+
+        // raw lists: four days of data, one sale outside the 14-day window, a seller that sold nothing
+        String json = "{\"stock\":10,\"soldPerDay\":99,\"sellers\":1,\"observedSince\":" + (now - 4 * day) + ","
+                + "\"sales\":[{\"t\":" + (now - 20 * day) + ",\"seller\":\"Old\",\"items\":100,\"price\":9},"
+                + "{\"t\":" + (now - 3 * day) + ",\"seller\":\"A\",\"items\":10,\"price\":2},"
+                + "{\"t\":" + (now - day) + ",\"seller\":null,\"items\":10,\"price\":3},"
+                + "{\"t\":\"bad\"}],"
+                + "\"sellerActivity\":[{\"seller\":\"A\",\"first\":" + (now - 4 * day) + ",\"last\":" + (now - day) + "},"
+                + "{\"seller\":\"B\",\"first\":" + (now - 2 * day) + ",\"last\":" + now + "},"
+                + "{\"seller\":\"Old\",\"first\":" + (now - 30 * day) + ",\"last\":" + (now - 20 * day) + "}]}";
+        var raw = ItemInfoMarket.parse(JsonParser.parseString(json).getAsJsonObject());
+        check(raw.raw() && raw.sales().size() == 3 && raw.activity().size() == 3, "raw lists are parsed, bad sale skipped");
+        var f = ItemInfoMarket.figures(raw, now, 1000.0);
+        check(f.exact() && f.soldPerDay() == 5.0, "20 items over 4 days: " + f.soldPerDay());
+        check(f.revenuePerDay() == 12.5 && f.sellers() == 2 && f.revenuePerSellerDay() == 6.25,
+                "50 diamonds over 4 days split between A and B: " + f);
+
+        var rows = ItemInfoMarket.rows(estimate, PriceCurrency.DIAMONDS);
+        check(rows.size() == 4, "four market figures");
+        check(rows.get(0).value().getString().startsWith("12 345"), "stock is grouped: " + rows.get(0).value().getString());
+        check(ItemInfoMarket.rows(ItemInfoMarket.figures(old, now, null), PriceCurrency.DIAMONDS)
+                .get(3).value().getString().equals("—"), "unknown revenue is a dash");
+        check(ItemInfoMarket.count(0.4).equals("0.4") && ItemInfoMarket.count(5).equals("5")
+                && ItemInfoMarket.count(1250.4).equals("1 250"), "counts drop needless fractions");
     }
 
     private static void listingViewport() {
