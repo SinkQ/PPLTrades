@@ -199,8 +199,15 @@ def test_key_analysis() -> None:
     assert a["spread"] == pytest.approx(33.3, abs=0.1)  # median 0.75, min 0.5
     assert a["top3"] == 100.0
     assert a["soldPerDay"] is not None and a["supplyDays"] is not None
+    # raw sales: 10 items a day, each at the price the barrel had before the sale
+    assert [(s["items"], s["price"]) for s in a["sales"]] == [(10, 1.0), (10, 1.0), (10, 2.0), (10, 1.0)]
+    assert all(s["seller"] == "MrGrand434" for s in a["sales"]) and not a["salesTruncated"]
+    assert a["observedSince"] == rows[0].ts
+    assert [(x["seller"], x["first"], x["last"]) for x in a["sellerActivity"]] == [
+        ("Kiozort", now - 30, now - 30), ("MrGrand434", rows[0].ts, rows[4].ts)]
     empty = key_analysis([], key="nothing", now=now)
-    assert empty == {"key": "nothing", "vsAvg": None, "spread": None, "volatility": None, "stock": 0,
+    assert empty == {"key": "nothing", "observedSince": None, "sales": [], "salesTruncated": False,
+                     "sellerActivity": [], "vsAvg": None, "spread": None, "volatility": None, "stock": 0,
                      "soldPerDay": None, "supplyDays": None, "sellers": 0, "top3": None, "days": 0}
 
 
@@ -241,9 +248,10 @@ def test_analysis_endpoint(client: TestClient) -> None:
     client.post("/v1/reports", headers=token(), json=body(report(x=1), report(x=2, sign=SIGN[:3] + ["Kiozort"])))
     a = client.get("/v1/analysis", params={"key": "redstone"}).json()
     assert set(a) == {"key", "vsAvg", "spread", "volatility", "stock", "soldPerDay", "supplyDays",
-                      "sellers", "top3", "days"}
+                      "sellers", "top3", "days", "observedSince", "sales", "salesTruncated", "sellerActivity"}
     assert a["key"] == "redstone" and a["stock"] == 2560 and a["sellers"] == 2 and a["days"] == 1
     assert a["spread"] == 0.0 and a["soldPerDay"] is None
+    assert a["sales"] == [] and {x["seller"] for x in a["sellerActivity"]} == {"MrGrand434", "Kiozort"}
     assert client.get("/v1/analysis", params={"key": "redstone"}).json() == a
 
     unknown = client.get("/v1/analysis", params={"key": "enchanted_book@mending=1"})
