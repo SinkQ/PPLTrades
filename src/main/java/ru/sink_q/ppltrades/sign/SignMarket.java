@@ -21,7 +21,7 @@ final class SignMarket {
     private static final long TTL_MS = 5 * 60 * 1000L;
     private static final long FAILED_TTL_MS = 20 * 1000L;
     private static final int MAX_ENTRIES = 64;
-    private static final int MAX_LISTINGS = 2000;
+    private static final int MAX_LISTINGS = 600;
     private static final int MAX_POINTS = 200;
 
     record Listing(double unitPrice, int count, long lastSeen, String seller, String world, String dimension,
@@ -35,6 +35,7 @@ final class SignMarket {
         List<Listing> listings;
         List<Point> history;
         boolean listingsFailed;
+        boolean listingsComplete;
         boolean historyFailed;
         long listingsAt;
         long historyAt;
@@ -70,13 +71,14 @@ final class SignMarket {
         if (!e.listingsLoading && (e.listings == null && !e.listingsFailed
                 || now - e.listingsAt > (e.listingsFailed ? FAILED_TTL_MS : TTL_MS))) {
             e.listingsLoading = true;
-            PriceApi.fetchJson(PriceApi.listingsPath(key), json -> {
+            PriceApi.fetchListings(key, MAX_LISTINGS, json -> {
                 e.listingsLoading = false;
                 e.listingsAt = System.currentTimeMillis();
                 List<Listing> parsed = parseListings(json);
                 e.listingsFailed = parsed == null;
                 if (parsed != null) {
                     e.listings = parsed;
+                    e.listingsComplete = PriceApi.listingsComplete(json);
                 }
                 version++;
             });
@@ -122,7 +124,7 @@ final class SignMarket {
         List<DealMath.Lot> out = new ArrayList<>(e.listings.size());
         for (Listing l : e.listings) {
             out.add(new DealMath.Lot(l.unitPrice(), l.count(), l.packSize(), l.seller(), Math.max(0, now - l.lastSeen()),
-                    l.x(), l.y(), l.z()));
+                    l.x(), l.y(), l.z(), l.world(), l.dimension()));
         }
         return out;
     }

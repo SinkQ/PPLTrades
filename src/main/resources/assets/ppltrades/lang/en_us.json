@@ -1,4 +1,5 @@
 {
+  "ppltrades.market.partial": "Partial market data",
   "key.category.ppltrades.main": "PPLTrades",
   "key.ppltrades.open_settings": "Open PPLTrades settings",
   "key.ppltrades.sign_search": "Search item on signs",

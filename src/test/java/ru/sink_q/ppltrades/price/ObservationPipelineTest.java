@@ -22,6 +22,7 @@ public final class ObservationPipelineTest {
         versionedAcknowledgements();
         largeOutboxAndLegacyImport();
         staleDispatchIsDenied();
+        listingPageBounds();
         adjacentChunksMustBeLoaded();
         System.out.println("ObservationPipelineTest: OK");
     }
@@ -304,10 +305,38 @@ public final class ObservationPipelineTest {
                 null, body -> new ReportBatch.Response(200, response), box::acknowledge, box::reject);
     }
 
+    private static void listingPageBounds() {
+        var seen = new ArrayList<String>();
+        JsonObject first = page("next");
+        first.add("signListings", new JsonArray());
+        JsonObject full = ListingPages.load("redstone", 2, 600, cursor -> {
+            seen.add(cursor == null ? "first" : cursor);
+            return cursor == null ? first : page(null);
+        });
+        check(seen.equals(List.of("first", "next")) && PriceApi.listingsComplete(full)
+                && full.getAsJsonArray("listings").size() == 2, "Cursor was not followed");
+        var capped = ListingPages.load("redstone", 1, 200, cursor -> first);
+        check(!PriceApi.listingsComplete(capped) && capped.getAsJsonArray("listings").size() == 1,
+                "A page limit cannot imply complete stock");
+        var failed = ListingPages.load("redstone", 3, 600, cursor -> cursor == null ? first : null);
+        check(!PriceApi.listingsComplete(failed), "A later network failure cannot imply complete stock");
+        var loop = ListingPages.load("redstone", 3, 600, cursor -> first);
+        check(!PriceApi.listingsComplete(loop), "A repeated cursor cannot imply complete stock");
+    }
+
     private static void adjacentChunksMustBeLoaded() {
         BlockPos atEdge = new BlockPos(15, 64, 15);
         check(!SignScanner.allSignChunksLoaded(atEdge, p -> p.getX() < 16), "Unloaded signs must not be invalidated");
         check(SignScanner.allSignChunksLoaded(atEdge, p -> true), "All sides are loaded");
+    }
+
+    private static JsonObject page(String next) {
+        JsonObject page = new JsonObject();
+        var lots = new JsonArray();
+        lots.add(new JsonObject());
+        page.add("listings", lots);
+        if (next != null) page.addProperty("nextCursor", next);
+        return page;
     }
 
     private static ReportOutbox outbox(Path dir) {

@@ -219,7 +219,7 @@ public final class RawMaterialsPurchases {
                 unknown++;
                 continue;
             }
-            if (snapshot.unknownTerms()) {
+            if (snapshot.unknownTerms() || !snapshot.complete()) {
                 unknown++;
             }
             RawPurchaseModel.Unit unit = job.input.unit(key);

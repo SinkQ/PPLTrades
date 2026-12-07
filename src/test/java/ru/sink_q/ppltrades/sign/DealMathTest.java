@@ -15,12 +15,24 @@ public final class DealMathTest {
         cheapestIsAtLeastA();
         tieForCheapestIsA();
         ignoresStaleOwnAndEmpty();
+        locationsIncludeWorldAndDimension();
         weekMedianFallback();
         fillWalksTheBook();
         histogramAndStats();
         briefShownOnlyWhenOverpriced();
         briefHiddenWhenCheapest();
         System.out.println("DealMathTest: OK");
+    }
+
+    private static void locationsIncludeWorldAndDimension() {
+        var here = new Here(5, 1, 10, 4, 64, 8, "abc", "minecraft:overworld");
+        var same = new Lot(1, 10, 1, "Seller", 0, 4, 64, 8, "abc", "minecraft:overworld");
+        var otherWorld = new Lot(2, 10, 1, "Seller", 0, 4, 64, 8, "def", "minecraft:overworld");
+        var otherDimension = new Lot(3, 10, 1, "Seller", 0, 4, 64, 8, "abc", "minecraft:the_nether");
+        equal(List.of(otherWorld, otherDimension), DealMath.competitors(List.of(same, otherWorld, otherDimension), here, null),
+                "Only the identical barrel should be excluded by position");
+        check(!otherWorld.in(here.world(), here.dimension()) && !otherDimension.in(here.world(), here.dimension()),
+                "Neither remote barrel can be highlighted in the current world and dimension");
     }
 
     private static Lot lot(double unit, int count, String seller, int x) {

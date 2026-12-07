@@ -140,7 +140,7 @@ public final class ItemInfoScreen extends Screen {
     private final Map<Range, TradeScreenButton> rangeButtons = new EnumMap<>(Range.class);
     private final Map<Section, TradeScreenButton> tabButtons = new EnumMap<>(Section.class);
     private List<Listing> listings;
-    private boolean listingsRequested, listingsFailed;
+    private boolean listingsRequested, listingsFailed, listingsPartial;
     private ItemInfoMarket.Stats market;
     private boolean marketRequested, marketFailed;
     private int lotOffset, priceOffset, sellOffset;
@@ -393,7 +393,7 @@ public final class ItemInfoScreen extends Screen {
 
     private void loadListings() {
         listingsFailed = false;
-        PriceApi.fetchJson(PriceApi.listingsPath(key), json -> {
+        PriceApi.fetchListings(key, MAX_LISTINGS, json -> {
             if (json == null) {
                 listingsFailed = true;
                 return;
@@ -430,7 +430,11 @@ public final class ItemInfoScreen extends Screen {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
             }
+            listingsPartial = !PriceApi.listingsComplete(json) || Json.bool(json, "signListingsPartial");
             out.addAll(signOnlyListings(json, now));
+            // Live pagination may repeat a barrel if its price changes while we page.
+            var places = new java.util.HashSet<List<Object>>();
+            out.removeIf(l -> !places.add(List.of(l.world(), l.dimension(), l.pos())));
             out.sort(java.util.Comparator.comparingDouble(Listing::price));
             listings = List.copyOf(out);
         });
@@ -790,15 +794,19 @@ public final class ItemInfoScreen extends Screen {
         try {
             if (lots.title() && !listingsFailed) {
                 Component count = visibleListings.isEmpty() ? Component.empty()
-                        : Component.literal(Integer.toString(visibleListings.size()));
+                        : Component.literal(Integer.toString(visibleListings.size()) + (listingsPartial ? "+" : ""));
                 int countWidth = font.width(count);
-                g.text(font, TextFit.plain(font, text("listings"), pane.width() - countWidth - GAP),
+                g.text(font, TextFit.plain(font, listingsPartial ? Component.translatable("ppltrades.market.partial") : text("listings"),
+                                pane.width() - countWidth - GAP),
                         pane.x(), pane.y(), TEXT, false);
                 g.text(font, count, pane.right() - countWidth, pane.y(), MUTED, false);
             }
             if (visibleListings.isEmpty()) {
                 Component status = text(key == null ? "key_unavailable" : listingsFailed ? "load_failed"
                         : listings == null ? "loading" : "lots_empty");
+                if (listingsPartial) {
+                    status = Component.translatable("ppltrades.market.partial");
+                }
                 int y = listingsFailed ? retryLotsButton.getBottom() + GAP : pane.y() + font.lineHeight + 6;
                 g.text(font, TextFit.plain(font, status, pane.width()),
                         pane.x(), y, MUTED, false);
@@ -926,6 +934,9 @@ public final class ItemInfoScreen extends Screen {
         int maxStack = stack.getMaxStackSize();
         List<SellText> lines = new ArrayList<>();
         int y = wrapSellText(lines, text("sell.title"), 0, 0, w, TEXT);
+        if (listingsPartial) {
+            y = wrapSellText(lines, Component.translatable("ppltrades.market.partial"), 0, y + GAP, w, MUTED);
+        }
         var anchors = sellAnchors();
         var quote = PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
         if (quote == null) {

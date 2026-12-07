@@ -31,7 +31,16 @@ public final class DealMath {
      * @param pack       партия с таблички или 0, если неизвестна
      * @param ageSeconds сколько секунд назад бочку видели
      */
-    public record Lot(double unit, int count, int pack, String seller, long ageSeconds, int x, int y, int z) {
+    public record Lot(double unit, int count, int pack, String seller, long ageSeconds, int x, int y, int z,
+                      String world, String dimension) {
+        public Lot(double unit, int count, int pack, String seller, long ageSeconds, int x, int y, int z) {
+            this(unit, count, pack, seller, ageSeconds, x, y, z, "", "");
+        }
+
+        boolean in(String world, String dimension) {
+            return this.world.equals(world) && this.dimension.equals(dimension);
+        }
+
         /** Цена партии, которую реально придётся заплатить. */
         public double packPrice() {
             return unit * Math.max(1, pack);
@@ -45,7 +54,11 @@ public final class DealMath {
      * @param pack  партия с таблички
      * @param stock сколько товара лежит
      */
-    public record Here(double unit, int pack, int stock, int x, int y, int z) {
+    public record Here(double unit, int pack, int stock, int x, int y, int z, String world, String dimension) {
+        public Here(double unit, int pack, int stock, int x, int y, int z) {
+            this(unit, pack, stock, x, y, z, "", "");
+        }
+
         public double packPrice() {
             return unit * pack;
         }
@@ -124,7 +137,7 @@ public final class DealMath {
                     || lot.count() <= 0 || lot.count() < Math.max(1, lot.pack())) {
                 continue;
             }
-            if (here != null && lot.x() == here.x() && lot.y() == here.y() && lot.z() == here.z()) {
+            if (here != null && lot.in(here.world(), here.dimension()) && lot.x() == here.x() && lot.y() == here.y() && lot.z() == here.z()) {
                 continue;
             }
             if (playerName != null && SignNicks.includes(lot.seller(), playerName)) {

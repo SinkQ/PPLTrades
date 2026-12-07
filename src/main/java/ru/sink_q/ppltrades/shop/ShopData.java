@@ -37,7 +37,10 @@ public final class ShopData {
      * @param undercutSince с какого времени кто-то дешевле (null — никто)
      */
     public record Competition(int offers, int cheaper, Integer rank, Double median, Cheapest cheapest,
-                              Long undercutSince) {
+                              Long undercutSince, boolean partial) {
+        public Competition(int offers, int cheaper, Integer rank, Double median, Cheapest cheapest, Long undercutSince) {
+            this(offers, cheaper, rank, median, cheapest, undercutSince, false);
+        }
         static final Competition NONE = new Competition(0, 0, null, null, null, null);
     }
 
@@ -172,7 +175,7 @@ public final class ShopData {
         }
         return new Competition((int) Json.numberOr(o, "offers", 0), (int) Json.numberOr(o, "cheaper", 0),
                 Json.optInt(o, "rank"), Json.number(o, "median"),
-                cheapest, Json.optLong(o, "undercutSince"));
+                cheapest, Json.optLong(o, "undercutSince"), Json.bool(o, "partial"));
     }
 
     private static Event event(JsonObject o) {

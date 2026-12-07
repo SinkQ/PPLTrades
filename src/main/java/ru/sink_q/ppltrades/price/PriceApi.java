@@ -424,6 +424,39 @@ public final class PriceApi {
         });
     }
 
+    /** Follow a bounded number of pages, pinning their opaque cursors to the answering backend. */
+    public static void fetchListings(String key, int maxLots, java.util.function.Consumer<JsonObject> onDone) {
+        if (PpltradesConfig.activeApiUrl().isEmpty()) {
+            Minecraft.getInstance().execute(() -> onDone.accept(null));
+            return;
+        }
+        EXECUTOR.execute(() -> {
+            String basePath = listingsPath(key);
+            String[] pinned = {null};
+            JsonObject result = ListingPages.load(key, 3, maxLots, cursor -> {
+                String path = cursor == null ? basePath : basePath + "&cursor=" + query(cursor);
+                var response = send(pinned[0], base -> request(base, path).GET().build());
+                if (response.http().statusCode() != 200) {
+                    return null;
+                }
+                pinned[0] = response.base();
+                return parseObject(response.http().body());
+            });
+            Minecraft.getInstance().execute(() -> onDone.accept(result));
+        });
+    }
+
+    public static boolean listingsComplete(JsonObject response) {
+        if (response == null) {
+            return false;
+        }
+        JsonElement complete = response.get("complete");
+        if (complete != null) {
+            return complete.isJsonPrimitive() && complete.getAsJsonPrimitive().isBoolean() && complete.getAsBoolean();
+        }
+        return !response.has("nextCursor") || response.get("nextCursor").isJsonNull();
+    }
+
     /** Загрузить настройки сбора с сервера (список торговых миров), асинхронно. */
     public static void refreshConfig() {
         if (!CONFIG_FETCHING.compareAndSet(false, true)) {
