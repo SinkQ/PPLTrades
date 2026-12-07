@@ -153,7 +153,8 @@ public final class PpltradesConfig {
         }
     }
 
-    public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED }
+    /** EXACT: целые блоки, когда сумма делится на 9 без остатка, иначе алмазы. */
+    public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED, EXACT }
 
     public enum LitematicaHighlightMode { WHITE, RAINBOW }
 

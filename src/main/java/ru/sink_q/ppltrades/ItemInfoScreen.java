@@ -231,7 +231,8 @@ public final class ItemInfoScreen extends Screen {
                 view.currency = switch (view.currency) {
                     case DIAMONDS -> PriceCurrency.BLOCKS;
                     case BLOCKS -> PriceCurrency.MIXED;
-                    case MIXED -> PriceCurrency.DIAMONDS;
+                    case MIXED -> PriceCurrency.EXACT;
+                    case EXACT -> PriceCurrency.DIAMONDS;
                 });
         for (Range range : Range.values()) {
             rangeButtons.put(range, addButton(range.label(), null, ButtonStyle.STANDARD, () -> {
