@@ -499,15 +499,16 @@ public final class ItemInfoScreen extends Screen {
             tableCurrency = view.currency;
             priceTable = ItemInfoPrices.table(stats, tableUnit, tableCurrency, width, line, font::width);
         }
-        int marketY = tableY + priceTable.height() + 9;
-        int marketHeight = key == null ? 0 : marketHeight(line);
-        Toolbar ranges = Toolbar.fit(marketY + marketHeight, width, line, font.width(HISTORY), rangeWidths);
+        Toolbar ranges = Toolbar.fit(tableY + priceTable.height() + 9, width, line, font.width(HISTORY), rangeWidths);
         int chartY = ranges.bottom() + 5;
         History history = histories.get(view.range);
         List<Point> points = history == null ? null : history.points();
         Data data = Data.history(key != null, history != null && history.failed(), points == null ? -1 : points.size());
         int chartHeight = data.height(line, CHART_HEIGHT);
-        return new PricePane(new Scroll(clip, chartY + chartHeight, priceOffset), controls, priceTable,
+        // the market figures sit under the chart, separated by the same 9px as the table above it
+        int marketY = chartY + chartHeight + 9;
+        int contentHeight = key == null ? chartY + chartHeight : marketY + marketHeight(line);
+        return new PricePane(new Scroll(clip, contentHeight, priceOffset), controls, priceTable,
                 tableY, marketY, ranges, chartY, data, points);
     }
 
@@ -614,9 +615,9 @@ public final class ItemInfoScreen extends Screen {
         drawThumb(g, scroll);
     }
 
-    /** Title line plus one row per figure, separated from the history below by the same 9px as the table. */
+    /** Title line plus one row per figure. */
     private static int marketHeight(int line) {
-        return line + 4 + MARKET_ROWS * (line + 3) + 9;
+        return line + 4 + MARKET_ROWS * (line + 3);
     }
 
     private void drawMarket(GuiGraphicsExtractor g, int mouseX, int mouseY) {

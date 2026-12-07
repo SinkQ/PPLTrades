@@ -220,9 +220,9 @@ final class ItemInfoTest {
                 "{\"stock\":12345,\"soldPerDay\":3.25,\"sellers\":4}").getAsJsonObject());
         check(old != null && !old.raw() && old.stock() == 12345, "older analysis is parsed");
         var estimate = ItemInfoMarket.figures(old, now, 2.0);
-        check(!estimate.exact() && estimate.revenuePerDay() == 6.5 && estimate.revenuePerSellerDay() == 1.625,
+        check(!estimate.exact() && estimate.turnoverPerDay() == 6.5 && estimate.turnoverPerSellerDay() == 1.625,
                 "estimate: sales per day times the median, split between current sellers");
-        check(ItemInfoMarket.figures(old, now, null).revenuePerDay() == null, "no estimate without a median");
+        check(ItemInfoMarket.figures(old, now, null).turnoverPerDay() == null, "no estimate without a median");
 
         // raw lists: four days of data, one sale outside the 14-day window, a seller that sold nothing
         String json = "{\"stock\":10,\"soldPerDay\":99,\"sellers\":1,\"observedSince\":" + (now - 4 * day) + ","
@@ -237,7 +237,7 @@ final class ItemInfoTest {
         check(raw.raw() && raw.sales().size() == 3 && raw.activity().size() == 3, "raw lists are parsed, bad sale skipped");
         var f = ItemInfoMarket.figures(raw, now, 1000.0);
         check(f.exact() && f.soldPerDay() == 5.0, "20 items over 4 days: " + f.soldPerDay());
-        check(f.revenuePerDay() == 12.5 && f.sellers() == 2 && f.revenuePerSellerDay() == 6.25,
+        check(f.turnoverPerDay() == 12.5 && f.sellers() == 2 && f.turnoverPerSellerDay() == 6.25,
                 "50 diamonds over 4 days split between A and B: " + f);
 
         var rows = ItemInfoMarket.rows(estimate, PriceCurrency.DIAMONDS);

@@ -14,7 +14,7 @@ import java.util.Locale;
 /**
  * Supply and turnover of one key from {@code /v1/analysis}. The backend sends raw material (every estimated sale
  * and when each seller listed the key); every figure is derived here, so new ones need no backend update. Against
- * an older backend without the raw lists, sales come from its {@code soldPerDay} and revenue from the week median.
+ * an older backend without the raw lists, sales come from its {@code soldPerDay} and turnover from the week median.
  */
 final class ItemInfoMarket {
     static final long DAY = 86_400;
@@ -50,7 +50,7 @@ final class ItemInfoMarket {
     }
 
     /** What the screen shows, derived at {@code now}. */
-    record Figures(long stock, Double soldPerDay, Double revenuePerDay, Double revenuePerSellerDay, int sellers,
+    record Figures(long stock, Double soldPerDay, Double turnoverPerDay, Double turnoverPerSellerDay, int sellers,
                    boolean exact) {
     }
 
@@ -115,25 +115,25 @@ final class ItemInfoMarket {
 
     /**
      * Averages over the last {@link #WINDOW_DAYS} days (or since the first observation, if more recent).
-     * Revenue per seller splits the total between everyone who listed the key in that window.
+     * Turnover per seller splits the total between everyone who listed the key in that window.
      */
     static Figures figures(Stats stats, long now, Double medianPerItem) {
         if (!stats.raw()) {
-            Double revenue = stats.soldPerDay() == null || medianPerItem == null || !(medianPerItem >= 0)
+            Double turnover = stats.soldPerDay() == null || medianPerItem == null || !(medianPerItem >= 0)
                     ? null : stats.soldPerDay() * medianPerItem;
-            return new Figures(stats.stock(), stats.soldPerDay(), revenue,
-                    revenue == null || stats.sellers() <= 0 ? null : revenue / stats.sellers(), stats.sellers(), false);
+            return new Figures(stats.stock(), stats.soldPerDay(), turnover,
+                    turnover == null || stats.sellers() <= 0 ? null : turnover / stats.sellers(), stats.sellers(), false);
         }
         long start = now - WINDOW_DAYS * DAY;
         double days = stats.since() == null ? WINDOW_DAYS
                 : Math.clamp((now - stats.since()) / (double) DAY, 1.0, WINDOW_DAYS);
         long items = 0;
-        double revenue = 0;
+        double turnover = 0;
         java.util.Set<String> sellers = new java.util.HashSet<>();
         for (Sale sale : stats.sales()) {
             if (sale.t() >= start && sale.t() <= now) {
                 items += sale.items();
-                revenue += sale.items() * sale.price();
+                turnover += sale.items() * sale.price();
                 if (sale.seller() != null) {
                     sellers.add(sale.seller());
                 }
@@ -144,7 +144,7 @@ final class ItemInfoMarket {
                 sellers.add(seen.seller());
             }
         }
-        Double perDay = revenue > 0 ? revenue / days : null;
+        Double perDay = turnover > 0 ? turnover / days : null;
         return new Figures(stats.stock(), items > 0 ? items / days : null, perDay,
                 perDay == null || sellers.isEmpty() ? null : perDay / sellers.size(), sellers.size(), true);
     }
@@ -153,8 +153,8 @@ final class ItemInfoMarket {
         return List.of(
                 new Row(label("stock"), pieces(Component.literal(group(f.stock())))),
                 new Row(label("sold"), f.soldPerDay() == null ? dash() : pieces(Component.literal(count(f.soldPerDay())))),
-                new Row(label("revenue"), money(f.revenuePerDay(), currency)),
-                new Row(label("revenue_seller"), money(f.revenuePerSellerDay(), currency)));
+                new Row(label("turnover"), money(f.turnoverPerDay(), currency)),
+                new Row(label("turnover_seller"), money(f.turnoverPerSellerDay(), currency)));
     }
 
     static Component tooltip(Figures f) {
