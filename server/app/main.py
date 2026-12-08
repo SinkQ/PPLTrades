@@ -52,7 +52,7 @@ from .observations import (ACK_VERSION, RETRY_SECONDS, LegacyDeliveryError, capt
                            record_outcome, window_for)
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
 from .ratelimit import RateLimiter
-from .shop import ShopStore
+from .shop import ShopStore, shulker_blind
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
 from .stats import (HISTORY_RANGES, MAX_UPDATE_ROWS, WINDOWS, HistoryLimit, compute_stats, history,
@@ -73,6 +73,9 @@ SERVER_ID_RE = re.compile(r"^[0-9a-f]{40}$")
 CLIENT_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_MAP_PREVIEW_CHARS = 32_768
 MAX_MAP_PREVIEW_BYTES = MAX_MAP_PREVIEW_CHARS // 4 * 3
+# Shulker contents in a barrel slot preview: a few distinct goods, at most 27 stacks of 99.
+MAX_SLOT_CONTENTS = 8
+MAX_SHULKER_ITEMS = 27 * 99
 
 
 # --- request models --------------------------------------------------------------
@@ -114,6 +117,10 @@ class SlotIn(BaseModel):
     slot: int = Field(ge=0, le=53)
     item: str
     count: int = Field(ge=1, le=99)
+    # Newer mods, shulker boxes only: what is inside ([] = an empty box). Missing = unknown (old mods).
+    # Purely a preview: malformed entries are dropped instead of rejecting the whole report.
+    contents: list[dict] | None = None
+    contentsMore: int | None = None
 
     @field_validator("item")
     @classmethod
@@ -122,6 +129,33 @@ class SlotIn(BaseModel):
         if not ITEM_RE.match(v):
             raise ValueError("invalid item")
         return v
+
+    @field_validator("contents", mode="before")
+    @classmethod
+    def _contents(cls, v: Any) -> list[dict] | None:
+        if not isinstance(v, list):
+            return None
+        out: list[dict] = []
+        for entry in v[:MAX_SLOT_CONTENTS]:
+            if not isinstance(entry, dict):
+                continue
+            item, variant, count = entry.get("item"), entry.get("variant", ""), entry.get("count")
+            if not isinstance(item, str) or not isinstance(variant, str) or isinstance(count, bool) \
+                    or not isinstance(count, int) or not 1 <= count <= MAX_SHULKER_ITEMS:
+                continue
+            item = item.removeprefix("minecraft:")
+            if not ITEM_RE.match(item) or len(variant) > 160 or (variant and not VARIANT_RE.match(variant)):
+                continue
+            out.append({"item": item, "variant": variant, "count": count} if variant
+                       else {"item": item, "count": count})
+        return out
+
+    @field_validator("contentsMore", mode="before")
+    @classmethod
+    def _contents_more(cls, v: Any) -> int | None:
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            return None
+        return min(v, MAX_SHULKER_ITEMS)
 
 
 class CaptureIn(BaseModel):
@@ -1139,8 +1173,12 @@ def create_app(
                 **capture, "payment": r.payment, "phase": r.phase,
                 "observation_id": r.observationId, "open_observation_id": r.openObservationId,
                 "buyer": buyer_hash,
-                "slots_json": json.dumps([s.model_dump() for s in r.slots], separators=(",", ":"))
+                "slots_json": json.dumps([s.model_dump(exclude_none=True) for s in r.slots], separators=(",", ":"))
                 if r.slots is not None else None,
+                # Mods before 1.0.6.2 count a shulker box as itself, not its goods: their reading of
+                # a barrel with shulkers says nothing about the stock kept inside them.
+                "shulker_blind": shulker_blind(
+                    body.modVersion, [c["item"] for c in candidates] + [s.item for s in r.slots or []], item),
             })
         changed_keys: set[tuple[str, str]] = set()
         accepted, duplicates, unparsed = shop_store.ingest(

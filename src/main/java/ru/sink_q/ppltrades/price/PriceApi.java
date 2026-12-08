@@ -753,6 +753,11 @@ public final class PriceApi {
                 }
             }
             if (largestPreviewReport == null) {
+                // Сначала жертвуем содержимым шалкеров в раскладках, потом самими раскладками.
+                if (stripShulkerContents(reports)) {
+                    body = reportsBody(version, serverAddress, reports);
+                    continue;
+                }
                 // Превью бочки для продавца необязательно: убираем раскладки, но не сами наблюдения.
                 boolean removed = false;
                 for (JsonObject report : reports) {
@@ -767,6 +772,24 @@ public final class PriceApi {
             body = reportsBody(version, serverAddress, reports);
         }
         return body;
+    }
+
+    /** Убирает содержимое шалкеров из раскладок (поле необязательно: без него оно «неизвестно»). */
+    private static boolean stripShulkerContents(List<JsonObject> reports) {
+        boolean removed = false;
+        for (JsonObject report : reports) {
+            JsonElement slots = report.get("slots");
+            if (slots == null || !slots.isJsonArray()) {
+                continue;
+            }
+            for (JsonElement slot : slots.getAsJsonArray()) {
+                if (slot.isJsonObject()) {
+                    removed |= slot.getAsJsonObject().remove("contents") != null;
+                    removed |= slot.getAsJsonObject().remove("contentsMore") != null;
+                }
+            }
+        }
+        return removed;
     }
 
     private static String reportsBody(String version, String serverAddress, List<JsonObject> reports) {
