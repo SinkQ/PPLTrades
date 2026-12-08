@@ -782,7 +782,11 @@ public final class ShopScreen extends Screen {
         // Конкуренция
         ShopData.Competition c = b.competition();
         y = sectionTitle(g, x, y, w, tr("detail.competition"));
-        if (c.offers() == 0) {
+        if (c.partial()) {
+            g.text(font, clip(Component.translatable("ppltrades.market.partial"), w), x, y, WARN, false);
+            y += line;
+        }
+        if (c.offers() == 0 && !c.partial()) {
             g.text(font, clip(tr("detail.no_competitors"), w), x, y, GOOD, false);
             y += line;
         } else {

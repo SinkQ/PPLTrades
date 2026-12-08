@@ -107,6 +107,7 @@ final class SignHintPanel extends AbstractWidget {
     private Integer weekLots;
     private List<SignMarket.Point> history = List.of();
     private boolean loading;
+    private boolean marketPartial;
     private Double ownUnit;
     private Integer ownPack;
     private Integer packHint;
@@ -201,6 +202,7 @@ final class SignHintPanel extends AbstractWidget {
         weekLots = null;
         history = List.of();
         loading = false;
+        marketPartial = false;
         if (key != null && confident) {
             if (lastStats != null && lastStats.get(PriceStats.Window.WEEK) != null) {
                 PriceStats.Trend week = lastStats.get(PriceStats.Window.WEEK);
@@ -215,6 +217,7 @@ final class SignHintPanel extends AbstractWidget {
             if (marketReady()) {
                 SignMarket.Data entry = SignMarket.get(key);
                 loading = entry.listings == null && !entry.listingsFailed;
+                marketPartial = !entry.listingsComplete && !loading;
                 if (entry.history != null) {
                     history = entry.history;
                 }
@@ -691,6 +694,10 @@ final class SignHintPanel extends AbstractWidget {
             drawHeader(p, inner - bw - (bw > 0 ? 4 : 0));
         }));
         rows.add(new Row(PanelKit.DIVIDER_H, p -> PanelKit.divider(current, p[0], p[1], inner)));
+        if (marketPartial) {
+            Component status = Component.translatable("ppltrades.market.partial");
+            rows.add(new Row(LINE, p -> text(p, ellipsize(status, inner), C_WARN)));
+        }
         if (key != null && confident) {
             if (m == Mode.FULL && history.size() >= 2) {
                 rows.add(new Row(CHART_H + 3, p -> drawChart(p, inner)));

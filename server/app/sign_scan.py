@@ -2,9 +2,8 @@
 
 The mod reads every barrel sign it has loaded and sends the sign text with the product it recognized by name.
 Such an observation has a price but no stock: nobody looked inside the barrel. It is kept apart from
-``reports`` on purpose. Statistics, the seller dashboard and the "current state" of a barrel use only real
-barrel observations; a sign scan is shown in ``/v1/listings`` (``signListings``) only for barrels that nobody
-opened with the mod since the sign got its current text.
+``reports`` on purpose. Statistics and the seller dashboard never treat a scan as stock or a price witness.
+Scans share public ordering with barrel observations, and can invalidate stock from a prior offer.
 
 One row per barrel (the latest scan). The server re-checks the mod's guess: the price must parse and the
 sign heading must name the product.
@@ -18,30 +17,10 @@ import sqlite3
 from typing import Any
 
 from .db import Database
-from .market import is_hidden_market_item
+from .market import Barrel, is_hidden_market_item
 from .matching import MIN_SCORE, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT, _label, _sign_titles, _words, resolve_offer, score
+from .observations import admit_receipt, advance_public, place_of, record_outcome, reserve_order
 from .parser import parse_actual_offer, shulker_size
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS sign_scans (
-    world TEXT NOT NULL,
-    dimension TEXT NOT NULL,
-    x INTEGER NOT NULL,
-    y INTEGER NOT NULL,
-    z INTEGER NOT NULL,
-    item TEXT NOT NULL,
-    variant TEXT NOT NULL DEFAULT '',
-    max_stack INTEGER NOT NULL,
-    signs_json TEXT NOT NULL,
-    price_per_item REAL NOT NULL,
-    ts INTEGER NOT NULL,
-    uuid TEXT NOT NULL,
-    PRIMARY KEY (dimension, world, x, y, z)
-);
-CREATE INDEX IF NOT EXISTS idx_sign_scans_key ON sign_scans(item, variant, ts);
-CREATE INDEX IF NOT EXISTS idx_sign_scans_ts ON sign_scans(ts);
-CREATE INDEX IF NOT EXISTS idx_reports_place_ts ON reports(dimension, world, x, y, z, ts);
-"""
 
 # A trading zone holds a few thousand barrels; a scan resends a barrel only when its text changes
 # (or after several hours), so these limits leave a wide margin and stay apart from /v1/reports.
@@ -72,42 +51,59 @@ def resolve_scan(item: str, variant: str, max_stack: int, signs: list[list[str]]
 class SignScanStore:
     def __init__(self, db: Database) -> None:
         self.db = db
-        with db._lock:
-            db._conn.executescript(SCHEMA)
 
-    def upsert(self, rows: list[dict[str, Any]]) -> int:
-        """Store the latest scan of each barrel. Returns how many rows changed (new barrel or new text)."""
+    def upsert(self, rows: list[dict[str, Any]], *, changed_keys: set[tuple[str, str]] | None = None,
+               outcomes: dict | None = None, secret: str | None = None) -> tuple[int, int]:
+        """Store the latest scan at each barrel. Return counts of admissible scans and changed rows."""
 
-        def run(conn: sqlite3.Connection) -> int:
-            changed = 0
-            for r in rows:
+        def run(conn: sqlite3.Connection) -> tuple[int, int]:
+            accepted = changed = 0
+            for received in rows:
+                r = dict(received)
+                observation_id = r.get("observation_id")
+                if observation_id is not None:
+                    status, reason = admit_receipt(conn, r["uuid"], observation_id, r.get("received_at", r["ts"]),
+                                                  scan=True, secret=secret)
+                    record_outcome(outcomes, observation_id, status, reason)
+                    if status != "processed":
+                        continue
+                place = place_of(r)
                 old = conn.execute(
-                    "SELECT signs_json, item, variant FROM sign_scans "
-                    "WHERE dimension=? AND world=? AND x=? AND y=? AND z=?",
-                    (r["dimension"], r["world"], r["x"], r["y"], r["z"]),
+                    "SELECT signs_json,item,variant,max_stack,price_per_item,generation FROM sign_scans "
+                    "WHERE dimension=? AND world=? AND x=? AND y=? AND z=?", place,
                 ).fetchone()
-                if old is None or tuple(old) != (r["signs_json"], r["item"], r["variant"]):
+                if old is None and r.get("only_known") and conn.execute(
+                    "SELECT 1 FROM reports WHERE dimension=? AND world=? AND x=? AND y=? AND z=? LIMIT 1",
+                    (r["dimension"], r["world"], r["x"], r["y"], r["z"]),
+                ).fetchone() is None:
+                    continue
+                order = r["observation_order"] = reserve_order(conn)
+                generation = advance_public(conn, r, scan=True)
+                if generation is None:
+                    continue
+                accepted += not r.get("only_known", False)
+                if old is None or tuple(old) != (r["signs_json"], r["item"], r["variant"],
+                                                 r["max_stack"], r["price_per_item"], generation):
                     changed += 1
+                if changed_keys is not None:
+                    self.db.add_listing_keys(conn, place, changed_keys)
+                    changed_keys.add((r["item"], r["variant"]))
                 conn.execute(
                     "INSERT INTO sign_scans (world, dimension, x, y, z, item, variant, max_stack, signs_json, "
-                    "price_per_item, ts, uuid) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "price_per_item, ts, uuid, observation_order,capture_ms,generation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(dimension, world, x, y, z) DO UPDATE SET item=excluded.item, "
                     "variant=excluded.variant, max_stack=excluded.max_stack, signs_json=excluded.signs_json, "
-                    "price_per_item=excluded.price_per_item, ts=excluded.ts, uuid=excluded.uuid",
+                    "price_per_item=excluded.price_per_item, ts=excluded.ts, uuid=excluded.uuid, "
+                    "observation_order=excluded.observation_order,capture_ms=excluded.capture_ms,generation=excluded.generation",
                     (r["world"], r["dimension"], r["x"], r["y"], r["z"], r["item"], r["variant"], r["max_stack"],
-                     r["signs_json"], r["price_per_item"], r["ts"], r["uuid"]),
+                     r["signs_json"], r["price_per_item"], r["ts"], r["uuid"], order, r.get("capture_ms"), generation),
                 )
-            return changed
+            return accepted, changed
 
         return self.db._tx(run, immediate=True)
 
     def listings(self, item: str, variant: str, since: int, limit: int = MAX_SIGN_LISTINGS) -> list[dict]:
-        """Barrels known only by their sign: no real observation since the sign got this text.
-
-        A barrel opened with the mod is shown by the regular listing (with stock, or not at all when it is
-        sold out or sells something else). The scan wins only when it is newer and the text differs: the
-        seller has put up a new sign since then.
-        """
+        """Show a scan only if no relevant inventory observation is available for its offer."""
         if is_hidden_market_item(item, variant):
             return []
         where, params = self.db._world_filter("s")
@@ -115,10 +111,13 @@ class SignScanStore:
             rows = self.db._conn.execute(
                 "SELECT s.dimension, s.world, s.x, s.y, s.z, s.price_per_item, s.max_stack, s.signs_json, s.ts "
                 "FROM sign_scans s "
-                f"WHERE s.item=? AND s.variant=? AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans){where} "
-                "AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.dimension=s.dimension AND r.world=s.world "
+                f"WHERE s.item=? AND s.variant=? AND s.ts>=? AND s.price_per_item>0 "
+                f"AND s.uuid NOT IN (SELECT uuid FROM bans){where} "
+                "AND NOT EXISTS (SELECT 1 FROM (SELECT r.ts,r.observation_order,r.generation FROM reports r "
+                "WHERE r.dimension=s.dimension AND r.world=s.world "
                 "AND r.x=s.x AND r.y=s.y AND r.z=s.z AND r.ts>=? AND r.uuid NOT IN (SELECT uuid FROM bans) "
-                "AND (r.ts>=s.ts OR r.signs_json=s.signs_json)) "
+                "ORDER BY r.ts DESC,r.observation_order DESC,r.id DESC LIMIT 1) last "
+                "WHERE (last.ts,last.observation_order)>=(s.ts,s.observation_order) OR last.generation=s.generation) "
                 "ORDER BY s.price_per_item, s.dimension, s.world, s.x, s.y, s.z LIMIT ?",
                 (item, variant, since, *params, since, limit),
             ).fetchall()
@@ -139,8 +138,22 @@ class SignScanStore:
             out.append(listing)
         return out
 
+    def current_generations(self, since: int) -> dict[Barrel, tuple[int, int, int]]:
+        """Sign generations can invalidate live stock; they are not sale or price samples."""
+        where, params = self.db._world_filter()
+        with self.db._lock:
+            rows = self.db._conn.execute(
+                "SELECT dimension,world,x,y,z,ts,observation_order,generation FROM sign_scans WHERE ts>=? "
+                f"AND uuid NOT IN (SELECT uuid FROM bans){where}", (since, *params),
+            ).fetchall()
+        return {(f"{dimension}#{world}", x, y, z): (ts, order, generation)
+                for dimension, world, x, y, z, ts, order, generation in rows}
+
     def purge_older_than(self, ts: int) -> int:
         return self.db._tx(lambda c: c.execute("DELETE FROM sign_scans WHERE ts<?", (ts,)).rowcount)
 
     def delete_of(self, uuid: str) -> int:
-        return self.db._tx(lambda c: c.execute("DELETE FROM sign_scans WHERE uuid=?", (uuid,)).rowcount)
+        def delete(conn):
+            conn.execute("DELETE FROM sign_boundaries WHERE uuid=?", (uuid,))
+            return conn.execute("DELETE FROM sign_scans WHERE uuid=?", (uuid,)).rowcount
+        return self.db._tx(delete)

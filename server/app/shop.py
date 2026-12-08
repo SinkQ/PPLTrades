@@ -25,10 +25,11 @@ buyer, and the API returns per-response sequence numbers, which are enough for u
 
 Wire compatibility: reports may include observationId (1-64 ASCII letters, digits, "_" or "-").
 Generate it once per observation, not per attempt. It is scoped to the authenticated reporter and
-retained for a little over two hours, longer than the one-hour live comparison horizon. Legacy
+retained as an ingestion receipt for durable retries (opaque ids for seven days from receipt). Legacy
 reports use a five-second fingerprint tolerance for rounded-age retry drift; without stable ids,
-rapid identical real states and replays cannot always be distinguished. Older queued observations
-can still contribute historical public prices, but do not claim/update live shop stock.
+rapid identical real states and replays cannot always be distinguished. A delayed observation that is
+older than the place's current public state is acknowledged but discarded: it neither updates live shop
+stock nor adds a historical price sample.
 """
 
 from __future__ import annotations
@@ -41,7 +42,9 @@ import time
 from typing import Any, Literal
 
 from .db import Database
+from .market import seller_of
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT
+from .observations import admit_receipt, advance_public, capture_ms, visit_nonce, prune_receipts, record_outcome, reserve_order
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shop_barrels (
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     created_at INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
     history_after INTEGER NOT NULL DEFAULT 0,
+    payment_known INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
@@ -130,6 +134,9 @@ CREATE TABLE IF NOT EXISTS shop_observation_clock (
     z INTEGER NOT NULL,
     observed_at INTEGER NOT NULL,
     received_at INTEGER NOT NULL,
+    observation_order INTEGER NOT NULL DEFAULT 0,
+    reporter_uuid TEXT NULL,
+    capture_ms INTEGER NULL,
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(received_at);
@@ -190,6 +197,14 @@ class ShopStore:
             columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_barrels)")}
             if "history_after" not in columns:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN history_after INTEGER NOT NULL DEFAULT 0")
+            if "payment_known" not in columns:
+                db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN payment_known INTEGER NOT NULL DEFAULT 0")
+            clock_columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_observation_clock)")}
+            for field, declaration in (("observation_order", "INTEGER NOT NULL DEFAULT 0"),
+                                       ("reporter_uuid", "TEXT"), ("capture_ms", "INTEGER")):
+                if field not in clock_columns:
+                    db._conn.execute(f"ALTER TABLE shop_observation_clock ADD COLUMN {field} {declaration}")
+
             columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_undercuts)")}
             if "last_seen" not in columns:
                 db._conn.execute("ALTER TABLE shop_undercuts ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0")
@@ -203,91 +218,118 @@ class ShopStore:
         Returns the number of new events."""
 
         def run(conn: sqlite3.Connection) -> int:
-            created, _, _ = self._process(conn, rows)
+            created = 0
+            for received in rows:
+                row = dict(received, observation_order=reserve_order(conn))
+                if self._receive(conn, row, None, None) == "processed":
+                    legacy = self._legacy_ingestion(conn, row)
+                    added = self._process_one(conn, row, legacy)
+                    created += added
             return created
 
         return self.db._tx(run, immediate=True)
 
-    def ingest(self, rows: list[dict[str, Any]], duplicate_window: int) -> tuple[int, int, int]:
-        """Atomically ingest public and private states; a retry cannot commit only one side."""
+    def ingest(self, rows: list[dict[str, Any]], duplicate_window: int, *,
+               changed_keys: set[tuple[str, str]] | None = None, outcomes: dict | None = None,
+               secret: str | None = None) -> tuple[int, int, int]:
+        """Commit each receipt with both projections; rows in a batch see previous rows."""
         def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
-            _, public_rows, replayed = self._process(conn, rows)
-            accepted, duplicates, unparsed = self.db.insert_reports(public_rows, duplicate_window, connection=conn)
-            return accepted, duplicates + replayed, unparsed
+            accepted = duplicates = unparsed = 0
+            for received in rows:
+                row = dict(received, observation_order=reserve_order(conn))
+                status = self._receive(conn, row, outcomes, secret)
+                if status != "processed":
+                    if status == "duplicate":
+                        duplicates += int(row.get("phase") != "close" or row["item"] == EMPTY_ITEM)
+                    continue
+                ts = row.get("observed_at", row["ts"])
+                legacy = self._legacy_ingestion(conn, row)
+                seen = legacy[1]
+                if seen is not None and row["ts"] - ts > LEGACY_RETRY_DRIFT_SECONDS and seen[0] < row["ts"]:
+                    duplicates += int(row.get("phase") != "close" or row["item"] == EMPTY_ITEM)
+                    continue
+                public = dict(row, ts=ts)
+                generation = advance_public(conn, public)
+                if generation is None:
+                    continue  # processed, but superseded by newer knowledge
+                self._process_one(conn, row, legacy)
+                public.update(generation=generation, verified_close=row.get("verified_close", False))
+                a, d, u = self.db.insert_reports([public], duplicate_window, connection=conn, changed_keys=changed_keys)
+                accepted += a
+                duplicates += d
+                unparsed += u
+            return accepted, duplicates, unparsed
 
         return self.db._tx(run, immediate=True)
 
-    def _process(self, conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> tuple[int, list[dict], int]:
-        created = 0
-        public_rows = []
-        replayed = 0
-        for row in rows:
-            status = self._admit(conn, row)
-            if status == "accepted":
-                created += self._observe_one(conn, row)
-                created += self._competition(conn, row)
-            # Preserve historical price ingestion for older clients/queues, but never let a
-            # known stale state or replay replace a fresher listing. Public observations do not
-            # confer authority to mutate private ownership.
-            public = row.get("phase", "open") == "open" or row["item"] == EMPTY_ITEM
-            if status == "duplicate" and public:
-                replayed += 1
-            if status in {"accepted", "old", "untrusted", "legacy_duplicate"} and public:
-                # Without an id, a rapid real restock can be indistinguishable from a retry.
-                # Keep the existing public state-aware deduplication semantics in that case.
-                public_rows.append(dict(row, ts=row.get("observed_at", row["ts"])))
-        return created, public_rows, replayed
+    @staticmethod
+    def _receive(conn: sqlite3.Connection, row: dict, outcomes: dict | None, secret: str | None) -> str:
+        observation_id = row.get("observation_id")
+        if observation_id is None:
+            return "processed"
+        status, reason = admit_receipt(conn, row["uuid"], observation_id, row["ts"], secret=secret)
+        record_outcome(outcomes, observation_id, status, reason)
+        return status
+
+    def _process_one(self, conn: sqlite3.Connection, row: dict, legacy: tuple[str | None, sqlite3.Row | None]) -> int:
+        if self._admit(conn, row, legacy) != "accepted":
+            return 0
+        row["verified_close"] = self._visit_evidence(conn, row)
+        return self._observe_one(conn, row) + self._competition(conn, row)
+
+    @staticmethod
+    def _legacy_ingestion(conn: sqlite3.Connection, r: dict) -> tuple[str | None, sqlite3.Row | None]:
+        if r.get("observation_id") is not None:
+            return None, None
+        ts = r.get("observed_at", r["ts"])
+        # Do not fingerprint the receipt time, derived age or keyed buyer hash. A retry can
+        # change these without changing the observation; a mod upgrade can change its version.
+        content = {k: v for k, v in r.items()
+                   if k not in {"ts", "observed_at", "observation_id", "buyer", "mod_version",
+                                "observation_order", "capture_ms", "open_observation_id"}}
+        token = "legacy:" + hashlib.sha256(
+            json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
+        ).hexdigest()
+        seen = conn.execute(
+            "SELECT received_at FROM shop_ingestions WHERE reporter_uuid=? AND token=? "
+            "AND observed_at BETWEEN ? AND ? LIMIT 1",
+            (r["uuid"], token, ts - LEGACY_RETRY_DRIFT_SECONDS, ts + LEGACY_RETRY_DRIFT_SECONDS),
+        ).fetchone()
+        return token, seen
 
     @staticmethod
     def _admit(
-        conn: sqlite3.Connection, r: dict[str, Any],
-    ) -> Literal["accepted", "duplicate", "legacy_duplicate", "stale", "old", "untrusted"]:
-        """One shared replay/order/ownership gate for both stock and competition processing."""
+        conn: sqlite3.Connection, r: dict[str, Any], legacy: tuple[str | None, sqlite3.Row | None],
+    ) -> Literal["accepted", "legacy_duplicate", "stale", "old", "untrusted"]:
+        """The private seller gate: ownership, retry heuristics, and live-stock age."""
         ts = r.get("observed_at", r["ts"])
         if ts > r["ts"]:
             return "stale"
-        observation_id = r.get("observation_id")
-        if observation_id is not None:
-            token = "id:" + observation_id
-            seen = conn.execute(
-                "SELECT 1 FROM shop_ingestions WHERE reporter_uuid=? AND token=? LIMIT 1",
-                (r["uuid"], token),
-            ).fetchone()
-        else:
-            # Do not fingerprint the receipt time, derived age or keyed buyer hash. A retry can
-            # change these without changing the observation; a mod upgrade can change its version.
-            content = {k: v for k, v in r.items()
-                       if k not in {"ts", "observed_at", "observation_id", "buyer", "mod_version"}}
-            token = "legacy:" + hashlib.sha256(
-                json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
-            ).hexdigest()
-            seen = conn.execute(
-                "SELECT 1 FROM shop_ingestions WHERE reporter_uuid=? AND token=? "
-                "AND observed_at BETWEEN ? AND ? LIMIT 1",
-                (r["uuid"], token, ts - LEGACY_RETRY_DRIFT_SECONDS, ts + LEGACY_RETRY_DRIFT_SECONDS),
-            ).fetchone()
-        if seen is not None and observation_id is not None:
-            return "duplicate"
+        token, seen = legacy
         place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
+        captured = r.get("capture_ms")
         clock = conn.execute(
-            "SELECT observed_at FROM shop_observation_clock "
+            "SELECT observed_at,observation_order,reporter_uuid,capture_ms FROM shop_observation_clock "
             "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
         prev = conn.execute(
             "SELECT owner_uuid, owner_name, last_seen FROM shop_barrels "
             "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
-        if ((clock is not None and ts < clock["observed_at"])
-                or (prev is not None and ts < prev["last_seen"])):
+        if clock is not None:
+            if (ts, r["observation_order"]) < (clock["observed_at"], clock["observation_order"]):
+                return "stale"
+        if prev is not None and ts < prev["last_seen"]:
             return "stale"
         if seen is not None:
             return "legacy_duplicate"
         if r["ts"] - ts > MAX_OBSERVATION_AGE:
             return "old"
-        conn.execute(
-            "INSERT INTO shop_ingestions (reporter_uuid, token, observed_at, received_at) VALUES (?,?,?,?)",
-            (r["uuid"], token, ts, r["ts"]),
-        )
+        if token is not None:
+            conn.execute(
+                "INSERT INTO shop_ingestions (reporter_uuid, token, observed_at, received_at) VALUES (?,?,?,?)",
+                (r["uuid"], token, ts, r["ts"]),
+            )
         if prev is not None:
             if prev["owner_uuid"] != r["uuid"] and not sign_mentions(
                 json.loads(r["signs_json"]), prev["owner_name"],
@@ -296,12 +338,57 @@ class ShopStore:
                 # Only the authenticated owner's remove endpoint relinquishes it.
                 return "untrusted"
         conn.execute(
-            "INSERT INTO shop_observation_clock (world, dimension, x, y, z, observed_at, received_at) "
-            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
-            "observed_at=excluded.observed_at, received_at=excluded.received_at",
-            (*place, ts, r["ts"]),
+            "INSERT INTO shop_observation_clock (world,dimension,x,y,z,observed_at,received_at,observation_order,reporter_uuid,capture_ms) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "observed_at=excluded.observed_at, received_at=excluded.received_at, observation_order=excluded.observation_order, "
+            "reporter_uuid=excluded.reporter_uuid,capture_ms=excluded.capture_ms",
+            (*place, ts, r["ts"], r["observation_order"], r["uuid"], captured),
         )
         return "accepted"
+
+    @staticmethod
+    def _visit_evidence(conn: sqlite3.Connection, r: dict[str, Any]) -> bool:
+        """Link an empty close to one recent stocked open by the same non-owner.
+
+        Receipts record the link even when that open did not need a public price row.
+        A link is single-use, cannot cross places or signs, and must not contradict
+        both readings when the payment delta is actually known.
+        """
+        captured = r.get("capture_ms")
+        if captured is None or not seller_of(r["signs_json"]) or sign_mentions(json.loads(r["signs_json"]), r["name"]):
+            return False
+        scope = r.get("capture_scope")
+        identity = r["observation_id"] if r.get("phase") == "open" else r.get("open_observation_id")
+        nonce = visit_nonce(identity) if scope is not None else None
+        if scope is not None and nonce is None:
+            return False
+        key = [r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"], r["signs_json"]]
+        if scope is not None:
+            key.extend((scope, nonce))
+        place = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()
+        if r.get("phase") == "open" and r["count"] > 0 and r.get("price_per_item") is not None:
+            conn.execute("UPDATE report_receipts SET opened_place=?,opened_payment=?,opened_capture_ms=? "
+                         "WHERE reporter_uuid=? AND observation_id=?",
+                         (place, r.get("payment"), captured, r["uuid"], r["observation_id"]))
+            return False
+        if r.get("phase") != "close" or not _sold_out(r["item"], r["variant"]):
+            return False
+        if scope is None:
+            opening = conn.execute("SELECT opened_payment,observation_id,opened_capture_ms FROM report_receipts "
+                                   "WHERE reporter_uuid=? AND observation_id=? AND opened_place=?",
+                                   (r["uuid"], identity, place)).fetchone()
+            opened_at = capture_ms(identity)
+        else:
+            opening = conn.execute("SELECT opened_payment,observation_id,opened_capture_ms FROM report_receipts "
+                                   "WHERE reporter_uuid=? AND opened_place=? LIMIT 1", (r["uuid"], place)).fetchone()
+            opened_at = opening[2] if opening is not None else None
+        if opening is None or opened_at is None or not 0 <= captured - opened_at <= 10 * 60 * 1000:
+            return False
+        if opening[1] == r["observation_id"]:
+            return False
+        conn.execute("UPDATE report_receipts SET opened_place=NULL,opened_payment=NULL,opened_capture_ms=NULL "
+                     "WHERE reporter_uuid=? AND observation_id=?", (r["uuid"], opening[1]))
+        return opening[0] is None or r.get("payment") is None or r["payment"] > opening[0]
 
     def _observe_one(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
         place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
@@ -341,7 +428,8 @@ class ShopStore:
             sold = prev["count"] - r["count"]
         if sold > 0:
             price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
-            revenue, estimated = _revenue(sold, price, prev["payment"], r.get("payment"))
+            previous_payment = prev["payment"] if prev["payment_known"] else None
+            revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment"))
             # Close-time changes can be associated with a reporter, but remain observations,
             # not transaction proofs (e.g. another player may have the barrel open too).
             buyer = r.get("buyer") if r.get("phase") == "close" else None
@@ -398,15 +486,16 @@ class ShopStore:
             history_after = existing["history_after"]
         conn.execute(
             "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
-            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
             "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
             "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
             "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
             "slots_json=excluded.slots_json, created_at=excluded.created_at, last_seen=excluded.last_seen, "
-            "history_after=excluded.history_after",
+            "history_after=excluded.history_after, payment_known=excluded.payment_known",
             (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
-             payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after),
+             payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after,
+             int(r.get("payment") is not None)),
         )
 
     def _competition(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
@@ -446,9 +535,9 @@ class ShopStore:
             (*competitor, r["item"], r["variant"], own["owner_uuid"] if own is not None else ""),
         )
         mine = conn.execute(
-            "SELECT * FROM shop_barrels WHERE world=? AND item=? AND variant=? AND count>0 "
+            "SELECT * FROM shop_barrels WHERE world=? AND dimension=? AND item=? AND variant=? AND count>0 "
             "AND price_per_item IS NOT NULL AND owner_uuid<>? AND NOT (dimension=? AND x=? AND y=? AND z=?)",
-            (world, r["item"], r["variant"], own["owner_uuid"] if own is not None else "",
+            (world, r["dimension"], r["item"], r["variant"], own["owner_uuid"] if own is not None else "",
              r["dimension"], r["x"], r["y"], r["z"]),
         ).fetchall()
         events = 0
@@ -579,7 +668,7 @@ class ShopStore:
                 (u["cdimension"], u["cx"], u["cy"], u["cz"])] = u
 
         own_places = set(places)
-        listings_cache: dict[tuple[str, str], list[dict]] = {}
+        listings_cache: dict[tuple[str, str, str, str], tuple[list[dict], bool]] = {}
         barrels = []
         for i, b in enumerate(data["barrels"]):
             place = places[i]
@@ -592,25 +681,27 @@ class ShopStore:
                 "soldOut": b["count"] <= 0, "lastSeen": b["last_seen"], "since": b["created_at"],
                 "sales": window_stats([h for h in history if h["barrel"] == i]),
             }
-            pair = (b["item"], b["variant"])
+            pair = (b["item"], b["variant"], b["world"], b["dimension"])
             if pair not in listings_cache:
-                listings_cache[pair] = self._listings(b["item"], b["variant"], now)
+                listings_cache[pair] = self._listings(*pair, now)
+            listings, complete = listings_cache[pair]
             entry["competition"] = self._competition_summary(
-                b, listings_cache[pair], own_places, undercut_since.get(place, {}))
+                b, listings, own_places, undercut_since.get(place, {}), complete)
             barrels.append(entry)
         return {"generatedAt": now, "barrels": barrels, "totals": window_stats(history), "history": history,
                 "firstSale": data["firstSale"], "unread": data["unread"]}
 
-    def _listings(self, item: str, variant: str, now: int) -> list[dict]:
+    def _listings(self, item: str, variant: str, world: str, dimension: str, now: int) -> tuple[list[dict], bool]:
         try:
-            listings, _ = self.db.latest_listings(item, variant, now - COMPETITION_SECONDS, 200)
+            listings, after = self.db.latest_listings(item, variant, now - COMPETITION_SECONDS, 250,
+                                                       place_scope=(world, dimension))
         except sqlite3.Error:
-            return []
-        return listings
+            return [], False
+        return listings, after is None
 
     @staticmethod
     def _competition_summary(barrel: sqlite3.Row, listings: list[dict], own_places: set,
-                             undercuts: dict[tuple, sqlite3.Row]) -> dict:
+                             undercuts: dict[tuple, sqlite3.Row], complete: bool) -> dict:
         others = [l for l in listings
                   if (l.get("world", ""), l["dimension"], l["x"], l["y"], l["z"]) not in own_places
                   and l.get("price") is not None]
@@ -618,16 +709,19 @@ class ShopStore:
         mine = barrel["price_per_item"]
         result: dict[str, Any] = {"offers": len(others), "cheaper": 0, "rank": None, "cheapest": None,
                                   "median": None, "undercutSince": None}
+        if not complete:
+            result["partial"] = True
         if prices:
-            mid = len(prices) // 2
-            result["median"] = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
+            if complete:
+                mid = len(prices) // 2
+                result["median"] = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
             best = min(others, key=lambda l: l["price"])
             result["cheapest"] = {"price": best["price"], "x": best["x"], "y": best["y"], "z": best["z"],
                                   "count": best.get("count"), "lastSeen": best.get("lastSeen")}
         if mine is not None:
             cheaper = [l for l in others if l["price"] < mine * (1 - PRICE_EPSILON)]
             result["cheaper"] = len(cheaper)
-            result["rank"] = len(cheaper) + 1
+            result["rank"] = len(cheaper) + 1 if complete else None
             since = []
             for l in cheaper:
                 known = undercuts.get((l["dimension"], l["x"], l["y"], l["z"]))
@@ -690,6 +784,7 @@ class ShopStore:
             if self.event_retention_seconds > 0:
                 deleted = conn.execute("DELETE FROM shop_events WHERE ts<?",
                                        (now - self.event_retention_seconds,)).rowcount
+            prune_receipts(conn, now)
             conn.execute("DELETE FROM shop_ingestions WHERE received_at<?", (now - INGESTION_RETENTION_SECONDS,))
             conn.execute("DELETE FROM shop_observation_clock WHERE received_at<?", (now - CLOCK_RETENTION_SECONDS,))
             conn.execute(

@@ -30,6 +30,9 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executors;
 
 public final class LitematicaPrices {
     public static final int FOOTER_HEIGHT = 15;
@@ -39,6 +42,11 @@ public final class LitematicaPrices {
     public static final int MUTED = 0xFFAAAAAA;
     private static final String KEY = "ppltrades.litematica.";
     private static final Component DASH = Component.literal("—");
+    private static final java.util.concurrent.Executor PLANNER = Executors.newSingleThreadExecutor(job -> {
+        Thread thread = new Thread(job, "PPLTrades-MaterialPlan");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private LitematicaPrices() {}
 
@@ -74,12 +82,12 @@ public final class LitematicaPrices {
 
     private record Planned(long needed, MaterialMarket.Snapshot market, PurchasePlan plan) {
         boolean shortage() {
-            return !plan.complete() && (!market.unknownTerms() || market.stock() < needed || plan.quantity() > 0);
+            return market.complete() && !plan.complete() && (!market.unknownTerms() || market.stock() < needed || plan.quantity() > 0);
         }
     }
 
     public record Row(String key, MaterialQuote quote, long demand, Planned chosen,
-                      boolean sharedPrice, boolean byPack, Component label) {
+                      boolean sharedPrice, boolean byPack, boolean marketPartial, Component label) {
         public boolean shortOnStock() {
             return byPack && chosen != null ? chosen.shortage() : quote.shortage(demand);
         }
@@ -94,6 +102,9 @@ public final class LitematicaPrices {
             lines.add(text("needed", quote.needed()));
             if (quote.needed() == 0) {
                 return lines;
+            }
+            if (marketPartial) {
+                lines.add(Component.translatable("ppltrades.market.partial").withStyle(ChatFormatting.GOLD));
             }
             if (byPack) {
                 if (chosen == null) {
@@ -179,6 +190,9 @@ public final class LitematicaPrices {
         private int unaddressable;
         private int pending;
         private int unfilled;
+        private int calculating;
+        private boolean markRequested;
+        private CompletableFuture<Map<String, Planned>> planJob;
         private ButtonGeneric markButton;
         private int markWidth;
         private boolean marked;
@@ -225,6 +239,7 @@ public final class LitematicaPrices {
 
         private void toggleMarks(GuiMaterialList gui, Minecraft mc) {
             if (BarrelHighlight.hasShops()) {
+                markRequested = false;
                 BarrelHighlight.clearShops();
                 refreshMarkButton();
                 return;
@@ -232,7 +247,17 @@ public final class LitematicaPrices {
             if (!active()) {
                 return;
             }
+            markRequested = true;
             update(mc);
+            if (calculating > 0) {
+                gui.addMessage(MessageType.INFO, KEY + "mark_wait");
+                return;
+            }
+            showMarks(gui);
+        }
+
+        private void showMarks(GuiMaterialList gui) {
+            markRequested = false;
             if (requested.isEmpty() && unaddressable == 0) {
                 gui.addMessage(MessageType.INFO, KEY + "mark_nothing");
                 return;
@@ -282,8 +307,11 @@ public final class LitematicaPrices {
         }
 
         private void tick(Minecraft mc) {
-            if (++ticks % 10 == 0 || footer == null) {
+            if (++ticks % 10 == 0 || footer == null || planJob != null && planJob.isDone()) {
                 update(mc);
+            }
+            if (markRequested && calculating == 0 && mc.gui.screen() instanceof GuiMaterialList gui) {
+                showMarks(gui);
             }
             refreshMarkButton();
             var keys = new LinkedHashSet<>(visible);
@@ -356,7 +384,9 @@ public final class LitematicaPrices {
                         ? !hasPurchase ? DASH : sharedPrice ? Component.literal("↳") : packMoney(chosen.plan().cost())
                         : a.needed() == 0 || quote.unitPrice() == null
                             ? DASH : Component.literal("≈ ").append(money(quote.cost()));
-                var row = new Row(a.key(), quote, demandForKey, chosen, sharedPrice, byPack, label);
+                var snapshot = a.needed() == 0 ? null : MaterialMarket.snapshot(a.key());
+                var row = new Row(a.key(), quote, demandForKey, chosen, sharedPrice, byPack,
+                        snapshot != null && !snapshot.complete(), label);
                 rows.put(a.entry(), row);
                 if (a.needed() == 0) {
                     continue;
@@ -384,26 +414,70 @@ public final class LitematicaPrices {
             requested = List.copyOf(demand.keySet());
         }
 
+        private record PlanInput(long needed, MaterialMarket.Snapshot market) {
+            boolean matches(Planned p) {
+                return p != null && p.needed() == needed && p.market() == market;
+            }
+
+            Planned solve() {
+                return new Planned(needed, market, PurchasePlan.choose(needed, market.lots()));
+            }
+        }
+
         private void updatePlans(Map<String, Long> demand) {
-            plans.keySet().retainAll(demand.keySet());
+            Map<String, Planned> finished = Map.of();
+            if (planJob != null && planJob.isDone()) {
+                try {
+                    finished = planJob.join();
+                } catch (CompletionException failure) {
+                    ru.sink_q.ppltrades.Ppltrades.LOGGER.warn("Material purchase planning failed", failure);
+                }
+                planJob = null;
+            }
             pending = 0;
             unfilled = 0;
             unaddressable = 0;
+            calculating = 0;
+            if (!byPack && !markRequested) {
+                plans.clear();
+                return;
+            }
+            plans.keySet().retainAll(demand.keySet());
+            var missing = new LinkedHashMap<String, PlanInput>();
             for (var item : demand.entrySet()) {
-                var market = MaterialMarket.snapshot(item.getKey());
+                String key = item.getKey();
+                var market = MaterialMarket.snapshot(key);
                 if (market == null) {
-                    plans.remove(item.getKey());
+                    plans.remove(key);
                     pending++;
                     continue;
                 }
-                Planned p = plans.get(item.getKey());
-                if (p == null || p.market() != market || p.needed() != item.getValue()) {
-                    p = new Planned(item.getValue(), market, PurchasePlan.choose(item.getValue(), market.lots()));
-                    plans.put(item.getKey(), p);
+                var input = new PlanInput(item.getValue(), market);
+                Planned p = plans.get(key);
+                if (!input.matches(p)) {
+                    p = finished.get(key);
+                    if (input.matches(p)) {
+                        plans.put(key, p);
+                    } else {
+                        plans.remove(key);
+                        missing.put(key, input);
+                        pending++;
+                        continue;
+                    }
                 }
-                if (!p.plan().complete()) {
+                if (!p.plan().complete() || !market.complete()) {
                     unfilled++;
                 }
+            }
+            calculating = missing.size();
+            if (!missing.isEmpty() && planJob == null) {
+                // The worker never reads Minecraft or the cache. Only results still matching
+                // both demand and snapshot identity are published on the game thread.
+                planJob = CompletableFuture.supplyAsync(() -> {
+                    var result = new HashMap<String, Planned>();
+                    missing.forEach((key, input) -> result.put(key, input.solve()));
+                    return result;
+                }, PLANNER);
             }
         }
 

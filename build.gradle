@@ -232,6 +232,13 @@ tasks.register('testPrivateJsonFiles', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.PrivateJsonFilesTest'
 }
 
+tasks.register('testObservationPipeline', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.price.ObservationPipelineTest'
+    workingDir layout.buildDirectory
+}
+
 tasks.register('testQueueJson', JavaExec) {
     group = 'verification'
     classpath = sourceSets.test.runtimeClasspath
@@ -289,7 +296,7 @@ tasks.named('test') {
             'testConfigScreenValues', 'testItemPicker', 'testItemInfo',
             'testApiTransport', 'testUpdateNotice',
             'testPriceStatsValidation', 'testPriceDisplay', 'testItemVariantsBundle', 'testMaterialQuote',
-            'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson',
+            'testPurchasePlan', 'testCraftPurchasePlanner', 'testPrivateJsonFiles', 'testQueueJson', 'testObservationPipeline',
             'testSignHintLogic', 'testShopStats', 'testShopNotifier', 'testShopLayout', 'testDealMath',
             'testShopPollPolicy', 'testFlushBackoff', 'testSignListings'
 }

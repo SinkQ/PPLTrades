@@ -21,12 +21,12 @@ public final class MaterialMarket {
     private static final long FAILURE_TTL_NANOS = 15 * 1_000_000_000L;
     private static final long REQUEST_SPACING_NANOS = 500_000_000L;
     private static final int MAX_CACHE_ENTRIES = 4096;
-    private static final int MAX_LISTINGS = 10_000;
+    private static final int MAX_LISTINGS = 600;
     private static final long MAX_REPORTED_COUNT = 100_000L;
     private static final List<PriceStats.Window> PRICE_WINDOW_PRIORITY =
             List.of(PriceStats.Window.WEEK, PriceStats.Window.DAY, PriceStats.Window.HOUR);
 
-    record Snapshot(long stock, List<PurchasePlan.Lot> lots, boolean unknownTerms) {}
+    record Snapshot(long stock, List<PurchasePlan.Lot> lots, boolean unknownTerms, boolean complete) {}
 
     private record StockEntry(Snapshot snapshot, long storedAtNanos, long ttlNanos) {
         boolean isFresh(long now) {
@@ -55,7 +55,7 @@ public final class MaterialMarket {
      */
     public static synchronized MaterialQuote quote(String key, long needed) {
         Snapshot s = snapshot(key);
-        return new MaterialQuote(needed, priceFor(key), s == null ? null : s.stock());
+        return new MaterialQuote(needed, priceFor(key), s == null || !s.complete() ? null : s.stock());
     }
 
     static synchronized Snapshot snapshot(String key) {
@@ -158,9 +158,8 @@ public final class MaterialMarket {
         lastRequestAtNanos = now;
         hasStartedRequest = true;
 
-        String path = PriceApi.listingsPath(key);
         try {
-            PriceApi.fetchJson(path, response -> finishRequest(key, requestId, generation, response));
+            PriceApi.fetchListings(key, MAX_LISTINGS, response -> finishRequest(key, requestId, generation, response));
         } catch (RuntimeException exception) {
             finishRequest(key, requestId, generation, null);
         }
@@ -191,7 +190,7 @@ public final class MaterialMarket {
      */
     static Long parseStock(JsonObject response) {
         Snapshot snapshot = parseSnapshot(response);
-        return snapshot == null ? null : snapshot.stock();
+        return snapshot == null || !snapshot.complete() ? null : snapshot.stock();
     }
 
     static Snapshot parseSnapshot(JsonObject response) {
@@ -218,21 +217,28 @@ public final class MaterialMarket {
             try {
                 JsonObject listing = listingElement.getAsJsonObject();
                 int count = (int) Json.requireInteger(listing, "count", 1, MAX_REPORTED_COUNT);
+                Position position;
+                try {
+                    position = new Position(ListingJson.world(listing), ListingJson.dimension(listing),
+                            ListingJson.x(listing), ListingJson.y(listing), ListingJson.z(listing));
+                } catch (IllegalArgumentException missingPosition) {
+                    position = null; // legacy quote responses may contain only counts
+                }
+                if (position != null && !positions.add(position)) {
+                    continue;
+                }
                 total += count;
                 PurchasePlan.Lot lot = readLot(listing, count);
                 if (lot == null) {
                     unknownTerms = true;
                     continue;
                 }
-                Position position = new Position(lot.world(), lot.dimension(), lot.x(), lot.y(), lot.z());
-                if (positions.add(position)) {
-                    lots.add(lot);
-                }
+                lots.add(lot);
             } catch (IllegalArgumentException ex) {
                 return null;
             }
         }
-        return new Snapshot(total, List.copyOf(lots), unknownTerms);
+        return new Snapshot(total, List.copyOf(lots), unknownTerms, PriceApi.listingsComplete(response));
     }
 
     private record Position(String world, String dimension, int x, int y, int z) {}
