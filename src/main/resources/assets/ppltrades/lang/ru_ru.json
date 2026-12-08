@@ -31,6 +31,7 @@
   "ppltrades.tooltip.price.window_lower.day": "день",
   "ppltrades.tooltip.price.window_lower.week": "неделя",
   "ppltrades.tooltip.price.window.range": "%s–%s",
+  "ppltrades.tooltip.price.cached": "Сохранённые цены, сервис недоступен (%s)",
   "ppltrades.tooltip.price.none": "Цены: нет данных",
   "ppltrades.message.api_unreachable": "[PPLTrades] Сервер цен недоступен — возможно, Cloudflare заблокирован у вашего провайдера. Включите VPN/системный прокси или укажите proxy в config/ppltrades.json. Собранные цены сохранятся и отправятся позже.",
   "ppltrades.message.api_unreachable.proxy": "[PPLTrades] Сервер цен недоступен ни через прокси, ни напрямую. Проверьте VPN/прокси или добавьте зеркало в mirrorUrls в config/ppltrades.json. Собранные цены сохранятся и отправятся позже.",

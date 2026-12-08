@@ -31,6 +31,7 @@
   "ppltrades.tooltip.price.window_lower.day": "day",
   "ppltrades.tooltip.price.window_lower.week": "week",
   "ppltrades.tooltip.price.window.range": "%s–%s",
+  "ppltrades.tooltip.price.cached": "Saved prices, service unavailable (%s)",
   "ppltrades.tooltip.price.none": "Prices: no data",
   "ppltrades.message.api_unreachable": "[PPLTrades] The price server is unreachable — Cloudflare may be blocked by your ISP. Enable a VPN/system proxy or set proxy in config/ppltrades.json. Collected prices are kept and will be sent later.",
   "ppltrades.message.api_unreachable.proxy": "[PPLTrades] The price server is unreachable both via the proxy and directly. Check your VPN/proxy or add a mirror to mirrorUrls in config/ppltrades.json. Collected prices are kept and will be sent later.",

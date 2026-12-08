@@ -57,6 +57,8 @@ public final class PriceApi {
                 FabricLoader.getInstance().getConfigDir().resolve("ppltrades-queue.json"), "ppltrades-outbox");
         private static final ReportOutbox SCANS = new ReportOutbox(
                 FabricLoader.getInstance().getConfigDir().resolve("ppltrades-scans-legacy.json"), "ppltrades-sign-outbox");
+        /** Последняя успешно загруженная база цен: показывается, пока сервис недоступен. */
+        private static final Path PRICES = FabricLoader.getInstance().getConfigDir().resolve("ppltrades-prices.json");
     }
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -79,7 +81,11 @@ public final class PriceApi {
     private static final AtomicBoolean FETCHING = new AtomicBoolean();
     private static final FlushBackoff FLUSH_BACKOFF = new FlushBackoff();
 
+    private static final int PRICES_CACHE_MAX_BYTES = 8 * 1024 * 1024;
     private static volatile Map<String, Map<PriceStats.Window, PriceStats.Trend>> prices = Map.of();
+    /** Момент загрузки текущих цен; для данных из кэша — момент их сохранения. 0 — цен нет. */
+    private static volatile long pricesFetchedAtMs;
+    private static volatile boolean pricesFromCache;
 
     // доступ только из сетевого потока
     private record Session(String base, String token, long expiresAtMs) {
@@ -114,6 +120,54 @@ public final class PriceApi {
 
     public static void clearPrices() {
         prices = Map.of();
+        pricesFetchedAtMs = 0;
+        pricesFromCache = false;
+    }
+
+    /** Секунды с загрузки цен, если показываются данные из кэша (сервис недоступен), иначе -1. */
+    public static long cachedPricesAgeSeconds() {
+        if (!pricesFromCache || pricesFetchedAtMs <= 0) {
+            return -1;
+        }
+        return Math.max(0, (System.currentTimeMillis() - pricesFetchedAtMs) / 1000);
+    }
+
+    private static void savePricesCache(String body, long fetchedAtMs) {
+        try {
+            PrivateJsonFiles.write(LocalFiles.PRICES, PRICES_CACHE_MAX_BYTES, writer -> {
+                JsonObject wrapper = new JsonObject();
+                wrapper.addProperty("savedAt", fetchedAtMs);
+                wrapper.add("data", JsonParser.parseString(body));
+                GSON.toJson(wrapper, writer);
+            });
+        } catch (Exception e) {
+            Ppltrades.LOGGER.warn("Не удалось сохранить кэш цен");
+        }
+    }
+
+    /** Подставить сохранённые цены, если свежих нет. Вызывается только из сетевого потока. */
+    private static void loadPricesCache() {
+        if (!prices.isEmpty()) {
+            return;
+        }
+        try {
+            String source = PrivateJsonFiles.readIfExists(LocalFiles.PRICES, PRICES_CACHE_MAX_BYTES);
+            if (source == null) {
+                return;
+            }
+            JsonObject wrapper = JsonParser.parseString(source).getAsJsonObject();
+            long savedAt = wrapper.get("savedAt").getAsLong();
+            Map<String, Map<PriceStats.Window, PriceStats.Trend>> cached =
+                    parsePrices(wrapper.getAsJsonObject("data"));
+            if (prices.isEmpty() && !cached.isEmpty()) {
+                prices = cached;
+                pricesFetchedAtMs = savedAt;
+                pricesFromCache = true;
+                Ppltrades.LOGGER.info("Показаны сохранённые цены ({} предметов)", cached.size());
+            }
+        } catch (Exception e) {
+            Ppltrades.LOGGER.warn("Не удалось прочитать кэш цен");
+        }
     }
 
     /** Scheduled work from a previous play connection or consent epoch cannot dispatch. */
@@ -502,11 +556,19 @@ public final class PriceApi {
                 HttpResponse<String> response = get("/v1/prices");
                 if (response.statusCode() != 200) {
                     Ppltrades.LOGGER.warn("Сервер цен ответил {}", response.statusCode());
+                    loadPricesCache();
                     return;
                 }
-                prices = parsePrices(JsonParser.parseString(response.body()).getAsJsonObject());
+                Map<String, Map<PriceStats.Window, PriceStats.Trend>> fresh =
+                        parsePrices(JsonParser.parseString(response.body()).getAsJsonObject());
+                long now = System.currentTimeMillis();
+                prices = fresh;
+                pricesFetchedAtMs = now;
+                pricesFromCache = false;
+                savePricesCache(response.body(), now);
             } catch (Exception e) {
                 Ppltrades.LOGGER.warn("Не удалось загрузить цены: {}", e.toString());
+                loadPricesCache();
             } finally {
                 FETCHING.set(false);
             }
