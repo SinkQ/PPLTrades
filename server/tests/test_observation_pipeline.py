@@ -50,20 +50,33 @@ def test_close_stock_restock_and_pack_terms_inside_duplicate_window(client, monk
     assert send(client, SELLER, NICK, observe(64, 4, "repeat"))["duplicates"] == 1
 
 
-def test_receipt_survives_replay_cleanup_without_rewinding(client, monkeypatch):
+def test_opaque_receipt_survives_replay_cleanup_within_window_then_expires(client, monkeypatch):
+    from app.observations import RETRY_SECONDS
+
     now = tick_clock(monkeypatch)
+    received = now[0]
     original = dict(barrel(10), observationId="original")
     send(client, SELLER, NICK, original)
     now[0] += 1
     send(client, SELLER, NICK, dict(barrel(3, phase="close"), observationId="changed"))
     assert lots(client)["listings"][0]["count"] == 3
-    now[0] += 8 * 86400
+    now[0] += 6 * 86400
     client.app.state.shop.purge(now[0])
     new = dict(barrel(2), observationId="new")
     send(client, SELLER, NICK, new)
     # Simulate the receipt having been lost by the client and a rounded/unreliable retry age.
     assert send(client, SELLER, NICK, original)["duplicates"] == 1
     assert lots(client)["listings"][0]["count"] == 2
+    db = client.app.state.db
+    with db._lock:
+        assert db._conn.execute("SELECT expires_at FROM report_receipts WHERE observation_id='original'"
+                                ).fetchone()[0] == received + RETRY_SECONDS
+    # Opaque receipts from released clients are forgotten after the window (by receipt time).
+    client.app.state.shop.purge(received + RETRY_SECONDS)
+    with db._lock:
+        remaining = {r[0] for r in db._conn.execute("SELECT observation_id FROM report_receipts")}
+        assert remaining == {"changed", "new"}  # "changed" was received a second later
+        assert db._conn.execute("SELECT COUNT(*) FROM report_receipts WHERE expires_at IS NULL").fetchone()[0] == 0
 
 
 def test_sign_reconciliation_withdrawal_and_delayed_delivery(client, monkeypatch):
@@ -198,6 +211,41 @@ def test_stock_updates_invalidate_cached_listing_pages(tmp_path):
         assert lots(cached)["listings"][0]["count"] == 4
 
 
+def test_reports_and_scans_leave_aggregate_caches_on_their_ttl(tmp_path):
+    from app.config import Settings
+    from tests.test_api import SECRET, make_client
+
+    settings = Settings(secret=SECRET, db_path=str(tmp_path / "aggregates.db"), prices_cache_seconds=60)
+    with make_client(settings, {}) as cached:
+        send(cached, SELLER, NICK, barrel(10))
+        prices = cached.get("/v1/prices").json()
+        overview = cached.get("/v1/overview")
+        stats_before = cached.get("/v1/stats").json()
+        calls = []
+        original = cached.app.state.db.price_rows_since
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        cached.app.state.db.price_rows_since = spy
+        send(cached, SELLER, NICK, dict(barrel(64, x=11, sign=["Незеритовый слиток", "1 шт - 30 алм", "", NICK]),
+                                        observationId="second"))
+        r = cached.post("/v1/sign-scans", headers=token(SELLER, NICK), json={
+            "modVersion": "test", "server": "pepeland.net", "dimension": "minecraft:overworld",
+            "scans": [{"x": 12, "y": 64, "z": -5, "item": "netherite_ingot", "maxStack": 64,
+                       "signs": [["Незеритовый слиток", "1 шт - 40 алм", "", NICK]]}],
+        })
+        assert r.status_code == 200 and r.json()["changed"] == 1
+        assert cached.get("/v1/prices").json() == prices
+        if overview.status_code == 200:
+            assert cached.get("/v1/overview").json() == overview.json()
+        assert cached.get("/v1/stats").json() == stats_before
+        assert calls == []  # no aggregate recomputation was triggered by ingestion
+        # Per-key listings still reflect the new barrel immediately.
+        assert len(lots(cached)["listings"]) == 2
+
+
 def timed(when_ms, serial):
     return f"v2-{when_ms:013d}-{serial:032x}"
 
@@ -285,22 +333,40 @@ def test_expired_timed_receipts_reject_refreshed_age_even_after_clock_rollback(c
         assert db._conn.execute("SELECT count(*) FROM report_receipts").fetchone()[0] == 0
 
 
-def test_legacy_receipt_capacity_preserves_known_ids_and_does_not_block_timed_ids(client, monkeypatch):
-    from app import observations
+def test_released_client_uuid_ids_are_never_refused_for_receipt_bookkeeping(client, monkeypatch):
+    import uuid
 
-    now = tick_clock(monkeypatch)[0]
-    monkeypatch.setattr(observations, "MAX_LEGACY_RECEIPTS", 1)
-    first = dict(barrel(10), observationId="untimed-first")
-    send(client, SELLER, NICK, first)
+    from app.observations import RETRY_SECONDS
+
+    now = tick_clock(monkeypatch)
+    start = now[0]
+    ids = [str(uuid.uuid4()) for _ in range(30)]
+    for i, oid in enumerate(ids):
+        now[0] = start + i
+        result = client.post("/v1/reports", headers=token(SELLER, NICK), json={
+            "modVersion": "1.0.7", "server": "pepeland.net", "reports": [dict(barrel(10 + i), observationId=oid)],
+        })
+        assert result.status_code == 200, result.text
+    assert send(client, SELLER, NICK, dict(barrel(10), observationId=ids[0]))["duplicates"] == 1
+    # Even a clock rollback cannot make an opaque ID look expired or ahead.
+    now[0] = start - 3600
     result = client.post("/v1/reports", headers=token(SELLER, NICK), json={
-        "modVersion": "test", "server": "pepeland.net", "reports": [dict(barrel(9), observationId="untimed-second")],
+        "modVersion": "1.0.7", "server": "pepeland.net", "reports": [dict(barrel(5), observationId=str(uuid.uuid4()))],
     })
-    assert result.status_code == 426 and result.json()["reason"] == "legacy_receipt_capacity"
-    assert send(client, SELLER, NICK, first)["duplicates"] == 1
-    assert send(client, SELLER, NICK, dict(barrel(9), observationId=timed(now * 1000, 10)))["accepted"] == 1
+    assert result.status_code == 200, result.text
+    db = client.app.state.db
+    with db._lock:
+        assert db._conn.execute("SELECT COUNT(*) FROM report_receipts WHERE expires_at IS NULL").fetchone()[0] == 0
+        assert db._conn.execute("SELECT expires_at FROM report_receipts WHERE observation_id=?",
+                                (ids[-1],)).fetchone()[0] == start + 29 + RETRY_SECONDS
+        assert db._conn.execute("SELECT 1 FROM observation_meta WHERE key='legacy_count'").fetchone() is None
+    client.app.state.shop.purge(start + 15 + RETRY_SECONDS)
+    with db._lock:
+        assert db._conn.execute("SELECT COUNT(*) FROM report_receipts WHERE observation_id IN (%s)" % ",".join("?" * 30),
+                                ids).fetchone()[0] == 14
 
 
-def test_pre_retention_database_preserves_opaque_and_backfills_timed_receipts(tmp_path):
+def test_pre_retention_database_expires_opaque_and_backfills_timed_receipts(tmp_path):
     import sqlite3
 
     from app.db import Database
@@ -316,14 +382,20 @@ def test_pre_retention_database_preserves_opaque_and_backfills_timed_receipts(tm
     old.commit()
     old.close()
     db = Database(path)
+    migrated = int(time.time())
     try:
         expires = captured // 1000 + RETRY_SECONDS
         with db._lock:
             assert db._conn.execute("SELECT expires_at FROM report_receipts WHERE observation_id=?", (scan,)).fetchone()[0] == expires
-            assert db._conn.execute("SELECT value FROM observation_meta WHERE key='legacy_count'").fetchone()[0] == 1
-        db._tx(lambda conn: prune_receipts(conn, expires), immediate=True)
+            opaque_expiry = db._conn.execute("SELECT expires_at FROM report_receipts WHERE observation_id='opaque'").fetchone()[0]
+            assert expires <= opaque_expiry <= migrated + RETRY_SECONDS
+            assert db._conn.execute("SELECT 1 FROM observation_meta WHERE key='legacy_count'").fetchone() is None
+        db._tx(lambda conn: prune_receipts(conn, opaque_expiry - 1), immediate=True)
         with db._lock:
-            [row] = db._conn.execute("SELECT observation_id, expires_at FROM report_receipts").fetchall()
-            assert tuple(row) == ("opaque", None)
+            assert {r[0] for r in db._conn.execute("SELECT observation_id FROM report_receipts")} <= {"opaque", scan}
+            assert db._conn.execute("SELECT 1 FROM report_receipts WHERE observation_id='opaque'").fetchone()
+        db._tx(lambda conn: prune_receipts(conn, opaque_expiry), immediate=True)
+        with db._lock:
+            assert db._conn.execute("SELECT COUNT(*) FROM report_receipts").fetchone()[0] == 0
     finally:
         db.close()

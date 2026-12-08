@@ -746,13 +746,14 @@ class KeyedCache:
         _, _, size = self._values.pop(key)
         self._bytes -= size
 
-    def invalidate_listings(self, keys: set[tuple[str, str]], *, aggregates: bool = True) -> None:
+    def invalidate_listings(self, keys: set[tuple[str, str]]) -> None:
+        """Drop per-key entries for changed offers. Aggregates (prices, stats, overview)
+        deliberately stay on their TTL so ingestion traffic cannot defeat their cache."""
         if not keys:
             return
         names = {f"{item}@{variant}" if variant else item for item, variant in keys}
         def invalid(key):
-            return (aggregates and key[0] in {"prices", "stats", "overview"}) or (
-                key[0] in {"listings", "analysis", "history", "history-updates"} and key[1] in names)
+            return key[0] in {"listings", "analysis", "history", "history-updates"} and key[1] in names
 
         with self._lock:
             for key in list(self._values):
@@ -855,7 +856,7 @@ def create_app(
     @app.exception_handler(LegacyDeliveryError)
     async def legacy_delivery_error(_: Request, exc: LegacyDeliveryError) -> JSONResponse:
         reason = str(exc)
-        if reason in {"legacy_receipt_capacity", "protocol_upgrade_required"}:
+        if reason == "protocol_upgrade_required":  # a v3 (1.1+) ID sent to the old endpoint
             return JSONResponse({"error": "legacy observation uploads require an upgraded client", "reason": reason},
                                 status_code=426)
         return JSONResponse({"error": "legacy observation not delivered", "reason": reason}, status_code=409)
@@ -1203,7 +1204,7 @@ def create_app(
         changed_keys: set[tuple[str, str]] = set()
         accepted, changed = sign_scans.upsert(rows, changed_keys=changed_keys, outcomes=outcomes,
                                               secret=settings.secret if outcomes is not None else None)
-        public_cache.invalidate_listings(changed_keys, aggregates=changed > 0)
+        public_cache.invalidate_listings(changed_keys)
         return with_outcomes({"accepted": accepted, "changed": changed, "ignored": n - accepted}, outcomes)
 
     def price_snapshot() -> dict:

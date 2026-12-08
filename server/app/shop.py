@@ -25,10 +25,11 @@ buyer, and the API returns per-response sequence numbers, which are enough for u
 
 Wire compatibility: reports may include observationId (1-64 ASCII letters, digits, "_" or "-").
 Generate it once per observation, not per attempt. It is scoped to the authenticated reporter and
-retained as an ingestion receipt for durable retries. Legacy
+retained as an ingestion receipt for durable retries (opaque ids for seven days from receipt). Legacy
 reports use a five-second fingerprint tolerance for rounded-age retry drift; without stable ids,
-rapid identical real states and replays cannot always be distinguished. Older queued observations
-can still contribute historical public prices, but do not claim/update live shop stock.
+rapid identical real states and replays cannot always be distinguished. A delayed observation that is
+older than the place's current public state is acknowledged but discarded: it neither updates live shop
+stock nor adds a historical price sample.
 """
 
 from __future__ import annotations

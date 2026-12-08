@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from typing import Any, Callable
 
 from .market import MarketRow, is_hidden_market_item
@@ -270,8 +271,13 @@ class Database:
                          ")/1000+? WHERE expires_at IS NULL AND (observation_id GLOB 'v2-*' OR observation_id GLOB 'scan:v2-*')",
                          (RETRY_SECONDS,))
             conn.execute("DELETE FROM report_receipts WHERE expires_at<=(SELECT value FROM observation_meta WHERE key='pruned_at')")
-            conn.execute("INSERT OR REPLACE INTO observation_meta SELECT 'legacy_count',COUNT(*) FROM report_receipts WHERE expires_at IS NULL")
             conn.execute("INSERT INTO observation_meta VALUES ('delivery_migrated',1)")
+        if not conn.execute("SELECT 1 FROM observation_meta WHERE key='opaque_expiry_migrated'").fetchone():
+            # Opaque (untimed) receipts have no capture time; their dedupe window starts now.
+            conn.execute("UPDATE report_receipts SET expires_at=? WHERE expires_at IS NULL",
+                         (int(time.time()) + RETRY_SECONDS,))
+            conn.execute("DELETE FROM observation_meta WHERE key='legacy_count'")
+            conn.execute("INSERT INTO observation_meta VALUES ('opaque_expiry_migrated',1)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_expiry ON report_receipts(expires_at) WHERE expires_at IS NOT NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_open ON report_receipts(reporter_uuid,opened_place) "
                      "WHERE opened_place IS NOT NULL")

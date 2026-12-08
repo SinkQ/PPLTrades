@@ -206,8 +206,11 @@ def test_migration_import_backfill_and_count_are_one_restart_safe_transaction(tm
         try:
             with db._lock:
                 rows = dict(db._conn.execute("SELECT observation_id,expires_at FROM report_receipts"))
-                assert rows == {good: start + RETRY_SECONDS, "scan:" + good: start + RETRY_SECONDS, "opaque-from-shop": None}
-                assert db._conn.execute("SELECT value FROM observation_meta WHERE key='legacy_count'").fetchone()[0] == 1
+                opaque = rows.pop("opaque-from-shop")
+                assert rows == {good: start + RETRY_SECONDS, "scan:" + good: start + RETRY_SECONDS}
+                # Opaque receipts get a receipt-time window at the first committed migration.
+                assert start + RETRY_SECONDS <= opaque <= int(time.time()) + RETRY_SECONDS
+                assert db._conn.execute("SELECT 1 FROM observation_meta WHERE key='legacy_count'").fetchone() is None
                 assert db._conn.execute("SELECT COUNT(*) FROM shop_ingestions").fetchone()[0] == 0
         finally:
             db.close()
@@ -260,7 +263,8 @@ def test_withdrawal_and_identical_restoration_across_restart_keep_stock_unknown(
         assert "netherite_ingot" in c.get("/v1/prices").json()["items"]
         assert post(c, capture(sign(withdrawn=True), lease, 2, ms=200), stream="scans").json()["accepted"] == 1
         assert not lots(c)["listings"] and "signListings" not in lots(c)
-        assert "netherite_ingot" not in c.get("/v1/prices").json()["items"]
+        # Aggregates stay on their TTL; ingestion only drops per-key entries.
+        assert "netherite_ingot" in c.get("/v1/prices").json()["items"]
     now[0] += 1
     with make_client(settings, {}) as c:
         restored = capture(sign(), lease, 3, ms=300)
@@ -279,6 +283,7 @@ def test_withdrawal_and_identical_restoration_across_restart_keep_stock_unknown(
         assert post(c, fresh).json()["accepted"] == 1
         result = lots(c)
         assert "signListings" not in result and result["listings"][0]["count"] == 12
+    with make_client(settings, {}) as c:  # fresh aggregate cache
         assert c.get("/v1/stats").json()["stock"]["netherite_ingot"] == 12
 
 

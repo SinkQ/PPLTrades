@@ -10,7 +10,6 @@ import sqlite3
 
 RETRY_SECONDS = 7 * 86400
 MAX_FUTURE_SECONDS = 300  # legacy v2 IDs only
-MAX_LEGACY_RECEIPTS = 1_000_000  # frozen compatibility ledger; see docs/observation-delivery.md
 ACK_VERSION = 1
 _TIMED_ID = re.compile(r"v2-([0-9]{13})-[0-9a-f]{32}")
 _WINDOW_ID = re.compile(r"v3-([0-9a-f]{8})([0-9a-f]{32})([A-Za-z0-9_-]{20})")
@@ -73,22 +72,21 @@ def admit_receipt(conn: sqlite3.Connection, uuid: str, observation_id: str, now:
         issued = captured // 1000
         expires_at = issued + RETRY_SECONDS
     else:
-        issued = 0
-        expires_at = None
+        # Opaque IDs (random UUIDs from released clients) carry no capture time: dedupe
+        # them for a fixed window from receipt, then let the purge loop forget them.
+        issued = None
+        expires_at = now + RETRY_SECONDS
 
     if conn.execute("SELECT 1 FROM report_receipts WHERE reporter_uuid=? AND observation_id=?",
                     (uuid, token)).fetchone():
         return "duplicate", None
-    if expires_at is not None:
+    if issued is not None:
         # Never renew a delivery window or allow a clock rollback to revive a pruned ID.
         pruned = conn.execute("SELECT value FROM observation_meta WHERE key='pruned_at'").fetchone()[0]
         if expires_at <= max(now, pruned):
             return "rejected", "delivery_window_expired"
         if not window and issued > now + MAX_FUTURE_SECONDS:
             return "retry", "legacy_clock_ahead"
-    elif conn.execute("UPDATE observation_meta SET value=value+1 WHERE key='legacy_count' AND value<?",
-                      (MAX_LEGACY_RECEIPTS,)).rowcount != 1:
-        return "rejected", "legacy_receipt_capacity"
     conn.execute("INSERT INTO report_receipts(reporter_uuid, observation_id, expires_at) VALUES (?,?,?)",
                  (uuid, token, expires_at))
     return "processed", None
