@@ -301,6 +301,15 @@ def test_browser_comments_use_verified_identity_and_share_the_public_feed(client
     assert post_comment(client, "two\nlines").status_code == 400
 
 
+def test_browser_report_uses_site_session_nickname(client):
+    login(client)
+    comment = post_comment(client).json()["comment"]
+    path = f"/v1/comments/{comment['id']}/reports"
+    assert client.post(path, headers={"Origin": ORIGIN}, json={"reason": "other"}).json() == {"reported": True}
+    report = client.app.state.db.list_comment_reports(1)[0]
+    assert report["reporterNickname"] == ACCOUNT["nickname"]
+
+
 def test_browser_comments_accept_cyrillic(client):
     login(client)
     response = post_comment(client, "Незерит проклят", **{"Sec-Fetch-Site": "same-origin"})

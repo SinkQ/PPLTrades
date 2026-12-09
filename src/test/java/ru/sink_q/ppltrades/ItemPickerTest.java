@@ -397,18 +397,24 @@ public final class ItemPickerTest {
                     check(!layout.results().contains(cell.x(), cell.y()), "Fixed control is in the scroll viewport");
                 }
             }
-            Rect barrels = layout.myBarrels(80, layout.close().right() + 8 + 50);
+            var actions = layout.headerActions(62, 80, layout.close().right() + 8 + 50);
+            Rect barrels = actions.barrels();
             check(barrels.y() + barrels.height() <= layout.bodyTop() && barrels.x() >= layout.close().right()
                     && barrels.right() <= layout.panel().right(), "My barrels button left the header or covers Close");
-            check(layout.myBarrels(80, layout.panel().right()).width() == TradeScreenTheme.CONTROL_HEIGHT,
-                    "My barrels button should shrink to an icon when the label does not fit");
-            Rect settings = layout.settings(barrels);
-            check(settings.right() < barrels.x() && settings.x() >= layout.close().right()
-                    && settings.y() == barrels.y(), "Settings button should sit left of My barrels in the header");
+            var icons = layout.headerActions(62, 80, layout.panel().right());
+            check(icons.barrels().width() == TradeScreenTheme.CONTROL_HEIGHT
+                            && icons.exchange().width() == TradeScreenTheme.CONTROL_HEIGHT,
+                    "Header buttons should shrink to icons when the labels do not fit");
+            Rect settings = actions.settings(), exchange = actions.exchange();
+            check(settings.right() < exchange.x() && exchange.right() < barrels.x()
+                    && settings.x() >= layout.close().right() && settings.y() == barrels.y()
+                    && exchange.y() == barrels.y(), "Header actions must not overlap");
             check(!layout.results().contains(layout.search().x(), layout.search().y()), "Search scrolls with results");
             check(!layout.results().contains(layout.price().x(), layout.price().y()), "Price filter scrolls with results");
         }
 
+        check(wide.headerActions(62, 80, wide.close().right() + 58).exchange().width() == 62,
+                "The exchange label should be shown when it fits");
         var start = wide.positionResults(10, 300, 9, 17, 0);
         var resized = narrow.positionResults(10, 300, 9, 17, 0);
         check(start.history().columns() == 10 && resized.history().columns() == 5,

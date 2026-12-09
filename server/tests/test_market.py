@@ -166,6 +166,18 @@ def test_market_stats_kpis_and_revenue() -> None:
          "topItemCount": 64, "topItemPrice": 0.5}]
 
 
+def test_daily_top_excludes_sales_older_than_24_hours() -> None:
+    now = int(time.time())
+    stats = market_stats([
+        row(now - 90010, count=64), row(now - 90000, count=40),
+        row(now - 86410, count=40), row(now - 86400, count=38),
+        row(now, count=34),
+    ], now=now)
+    assert stats["revenue"]["top"][0]["revenue"] == 15
+    entry = stats["revenue"]["topDay"][0]
+    assert (entry["revenue"], entry["sales"], entry["topItemCount"]) == (3, 2, 6)
+
+
 def test_top_earners() -> None:
     def sale(ts: int, seller: str | None, key: str, revenue: float) -> Sale:
         return Sale(ts, seller, key, 1, revenue)
@@ -211,6 +223,17 @@ def test_key_analysis() -> None:
                      "soldPerDay": None, "supplyDays": None, "sellers": 0, "top3": None, "days": 0}
 
 
+def test_analysis_truncates_only_raw_sales(monkeypatch) -> None:
+    now = int(time.time())
+    rows = [row(now - 1000 + i * 60, x=5, count=10 - i) for i in range(5)]
+    full = key_analysis(rows, key="redstone", now=now)
+    monkeypatch.setattr("app.market.ANALYSIS_MAX_SALES", 2)
+    short = key_analysis(rows, key="redstone", now=now)
+    assert len(full["sales"]) == 4 and short["sales"] == full["sales"][-2:]
+    assert short["salesTruncated"] is True
+    assert short["soldPerDay"] == full["soldPerDay"] and short["sellerActivity"] == full["sellerActivity"]
+
+
 # --- API -----------------------------------------------------------------------------
 
 
@@ -231,7 +254,7 @@ def test_stats_endpoint(client: TestClient) -> None:
     assert set(stats) == STATS_KEYS
     assert stats["kpi"]["listings"] == 1 and stats["stock"] == {"glass": 1280}
     assert stats["revenue"]["week"]["total"] == 10.0  # 1280 redstone at 2 stacks per diamond sold out
-    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top"}
+    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top", "topDay"}
     assert all(set(t) == {"nick", "revenue", "sales", "topItem", "topItemShare",
                                      "topItemCount", "topItemPrice"} for t in stats["revenue"]["top"])
     assert client.get("/v1/stats").json() == stats  # cached

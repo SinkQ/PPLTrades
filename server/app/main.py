@@ -44,7 +44,8 @@ from .auth import ChallengeStore, Identity, derive_session_server_id, issue_toke
 from .comment_moderation import contains_blocked_word
 from .config import Settings
 from .db import Database
-from .market import key_analysis, market_stats
+from .market import NICK_RE, key_analysis, market_stats
+from .players import PROFILE_LOOKBACK, build_profiles, profile_details
 from .matching import EMPTY_ITEM, resolve_offer
 from .sign_scan import (MAX_SCANS_PER_REQUEST, MAX_SIGN_LISTINGS, SCANS_PER_HOUR_PER_ACCOUNT,
                         SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan)
@@ -52,9 +53,10 @@ from .observations import (ACK_VERSION, RETRY_SECONDS, LegacyDeliveryError, capt
                            record_outcome, window_for)
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
 from .ratelimit import RateLimiter
-from .shop import ShopStore
+from .shop import ShopStore, shulker_blind
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
+from .paper import Action as PaperAction, PaperStore
 from .stats import (HISTORY_RANGES, MAX_UPDATE_ROWS, WINDOWS, HistoryLimit, compute_stats, history,
                     history_updates)
 from .vault import EmptyIn as VaultEmptyIn, MemberIn as VaultMemberIn, OperationIn as VaultOperationIn
@@ -73,6 +75,9 @@ SERVER_ID_RE = re.compile(r"^[0-9a-f]{40}$")
 CLIENT_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_MAP_PREVIEW_CHARS = 32_768
 MAX_MAP_PREVIEW_BYTES = MAX_MAP_PREVIEW_CHARS // 4 * 3
+# Shulker contents in a barrel slot preview: a few distinct goods, at most 27 stacks of 99.
+MAX_SLOT_CONTENTS = 8
+MAX_SHULKER_ITEMS = 27 * 99
 
 
 # --- request models --------------------------------------------------------------
@@ -114,6 +119,10 @@ class SlotIn(BaseModel):
     slot: int = Field(ge=0, le=53)
     item: str
     count: int = Field(ge=1, le=99)
+    # Newer mods, shulker boxes only: what is inside ([] = an empty box). Missing = unknown (old mods).
+    # Purely a preview: malformed entries are dropped instead of rejecting the whole report.
+    contents: list[dict] | None = None
+    contentsMore: int | None = None
 
     @field_validator("item")
     @classmethod
@@ -122,6 +131,33 @@ class SlotIn(BaseModel):
         if not ITEM_RE.match(v):
             raise ValueError("invalid item")
         return v
+
+    @field_validator("contents", mode="before")
+    @classmethod
+    def _contents(cls, v: Any) -> list[dict] | None:
+        if not isinstance(v, list):
+            return None
+        out: list[dict] = []
+        for entry in v[:MAX_SLOT_CONTENTS]:
+            if not isinstance(entry, dict):
+                continue
+            item, variant, count = entry.get("item"), entry.get("variant", ""), entry.get("count")
+            if not isinstance(item, str) or not isinstance(variant, str) or isinstance(count, bool) \
+                    or not isinstance(count, int) or not 1 <= count <= MAX_SHULKER_ITEMS:
+                continue
+            item = item.removeprefix("minecraft:")
+            if not ITEM_RE.match(item) or len(variant) > 160 or (variant and not VARIANT_RE.match(variant)):
+                continue
+            out.append({"item": item, "variant": variant, "count": count} if variant
+                       else {"item": item, "count": count})
+        return out
+
+    @field_validator("contentsMore", mode="before")
+    @classmethod
+    def _contents_more(cls, v: Any) -> int | None:
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            return None
+        return min(v, MAX_SHULKER_ITEMS)
 
 
 class CaptureIn(BaseModel):
@@ -356,6 +392,9 @@ class SiteLoginCodeIn(SiteLoginEmptyIn):
     code: str
 
 
+MC_OAUTH_CODE_RE = re.compile(r"^[0-9]{6}$")
+
+
 # --- helpers ---------------------------------------------------------------------
 
 
@@ -462,9 +501,10 @@ class BodySizeLimit:
 class SiteSessionGuard:
     """CSRF/content-type policy and no-store even on validation/limit failures."""
 
-    def __init__(self, app: ASGIApp, local_site: bool) -> None:
+    def __init__(self, app: ASGIApp, local_site: bool, public_profiles: bool = False) -> None:
         self.app = app
         self.local_site = local_site
+        self.public_profiles = public_profiles
         self.origins = {config.SITE_LOGIN_ORIGIN}
         if local_site:
             self.origins.add(config.SITE_LOGIN_LOCAL_ORIGIN)
@@ -476,13 +516,16 @@ class SiteSessionGuard:
         path = scope["path"]
         login = path == "/v1/site-login" or path.startswith("/v1/site-login/")
         comment = path == "/v1/comments" and scope["method"] == "POST"
-        portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/")
+        portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/") or path == "/v1/site-shop"
         admin_portfolio = path == "/v1/admin/portfolio/assets" or path.startswith("/v1/admin/portfolio/assets/")
         vault = path == "/v1/vault" or path.startswith("/v1/vault/")
+        paper = path == "/v1/site-paper"
         admin_vault = path == "/v1/admin/vault" or path.startswith("/v1/admin/vault/")
+        admin_api = path == "/v1/admin" or path.startswith("/v1/admin/")
+        players = path == "/v1/players" or path.startswith("/v1/players/")
         shop = path == "/v1/shop" or path.startswith("/v1/shop/")
         if (not login and not comment and not portfolio and not admin_portfolio and not vault
-                and not admin_vault and not shop):
+                and not admin_api and not shop and not players and not paper):
             await self.app(scope, receive, send)
             return
 
@@ -514,8 +557,14 @@ class SiteSessionGuard:
                     scope, receive, no_store,
                 )
             return
-        if vault or admin_vault:
-            await self._vault(scope, receive, no_store)
+        if players and self.public_profiles:
+            await self.app(scope, receive, no_store)
+            return
+        if paper:
+            await self._local_preview(scope, receive, no_store, vault=True)
+            return
+        if vault or admin_vault or players:
+            await self._local_preview(scope, receive, no_store, vault=not players)
             return
         if admin_portfolio:
             # Admin credentials are not browser cookies; never expose these
@@ -528,6 +577,9 @@ class SiteSessionGuard:
                     scope, receive, no_store,
                 )
                 return
+            await self.app(scope, receive, no_store)
+            return
+        if admin_api:
             await self.app(scope, receive, no_store)
             return
         # Only cookie-based posts need CSRF checks; the existing mod uses
@@ -564,7 +616,7 @@ class SiteSessionGuard:
             return
         await self.app(scope, receive, no_store)
 
-    async def _vault(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def _local_preview(self, scope: Scope, receive: Receive, send: Send, *, vault: bool) -> None:
         """Fail closed before routing/body parsing; forwarded headers are not authority."""
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
@@ -596,7 +648,7 @@ class SiteSessionGuard:
         ):
             await JSONResponse({"error": "same local origin required"}, status_code=403)(scope, receive, send)
             return
-        if scope["method"] == "POST":
+        if vault and scope["method"] == "POST":
             if (
                 sum(k == b"content-type" for k, _ in raw_headers) != 1
                 or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
@@ -678,8 +730,9 @@ class SiteSessionGuard:
             # failures here so its generic 500 cannot lose the no-store policy.
             if started:
                 raise
-            log.exception("local vault request failed")
-            await JSONResponse({"error": "vault temporarily unavailable"}, status_code=500)(scope, receive, send)
+            feature = "vault" if vault else "players"
+            log.exception("local %s request failed", feature)
+            await JSONResponse({"error": f"{feature} temporarily unavailable"}, status_code=500)(scope, receive, send)
 
 
 def _json_weight(value: Any) -> int:
@@ -796,8 +849,10 @@ def create_app(
                            max_events_per_owner=settings.shop_max_events_per_owner)
     sign_scans = SignScanStore(db)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
+    public_profiles = os.environ.get("PPLTRADES_PUBLIC_PROFILES") == "1"
     vault_store = VaultStore(db) if local_site else None
     spot_store = SpotStore(db) if vault_store is not None else None
+    paper_store = PaperStore() if local_site else None
     vault_point = os.environ.get("PPLTRADES_VAULT_POINT", "").strip()[:120] or None
     challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
     limiter = RateLimiter()
@@ -838,7 +893,7 @@ def create_app(
     app = FastAPI(title="PPLTrades", lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url=None)
     app.add_middleware(BodySizeLimit, limit=config.MAX_BODY_BYTES)
-    app.add_middleware(SiteSessionGuard, local_site=local_site)
+    app.add_middleware(SiteSessionGuard, local_site=local_site, public_profiles=public_profiles)
     app.state.settings = settings
     app.state.db = db
     app.state.avatars = avatars
@@ -869,14 +924,29 @@ def create_app(
         ]
         return JSONResponse({"error": "invalid request", "details": details}, status_code=400)
 
+    trusted_proxies = tuple(ipaddress.ip_network(net) for net in settings.trusted_proxy_networks)
+    if any(net.prefixlen == 0 for net in trusted_proxies):
+        raise ValueError("TRUSTED_PROXY_NETWORKS must not trust the entire Internet")
+
+    def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        if len(value) > 45 or "%" in value:
+            return None
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            return None
+        return (addr.ipv4_mapped or addr) if isinstance(addr, ipaddress.IPv6Address) else addr
+
     def client_ip(request: Request) -> str:
-        if settings.trust_proxy_headers:
-            fwd = request.headers.get("x-forwarded-for")
-            if fwd:
-                first = fwd.split(",")[0].strip()
-                if first:
-                    return first[:64]
-        return request.client.host if request.client else "unknown"
+        peer = parse_ip(request.client.host) if request.client else None
+        if settings.trust_proxy_headers and peer is not None and any(peer in net for net in trusted_proxies):
+            forwarded = request.headers.getlist("x-forwarded-for")
+            if len(forwarded) == 1:
+                # The last proxy must replace this field with exactly one client address.
+                client = parse_ip(forwarded[0].strip())
+                if client is not None:
+                    return str(client)
+        return str(peer) if peer is not None else "unknown"
 
     def rate_limit(bucket: str, key: str, limit: int, window: int, cost: int = 1) -> None:
         if not limiter.hit(bucket, key, limit, window, cost):
@@ -997,6 +1067,58 @@ def create_app(
         clear_site_cookie(request, response, session=True)
         return {"ok": True}
 
+    @app.post("/v1/site-login/mc-code")
+    async def site_login_mc_code(body: SiteLoginCodeIn, request: Request, response: Response) -> dict:
+        """Website login with a one-time code from the mc-oauth Minecraft server."""
+        if not settings.mc_oauth_enabled:
+            raise HTTPException(404, "Not Found")
+        rate_limit("site-mc-code-ip", client_ip(request), 10, 60)
+        code = body.code.strip()
+        if not MC_OAUTH_CODE_RE.fullmatch(code):
+            raise HTTPException(400, "invalid or expired code")
+        code_key = hmac.new(settings.secret.encode(), b"mc-code\0" + code.encode(),
+                            hashlib.sha256).hexdigest()
+        # The code space is small (10^6): bound guesses per code and globally,
+        # so distributed guessing cannot cover a meaningful share of live codes.
+        if not limiter.hit_all([
+            ("site-mc-code-code", code_key, 5, 300),
+            ("site-mc-code-global", "all", 300, 60),
+        ]):
+            raise HTTPException(429, "rate limit exceeded")
+        try:
+            resp = await request.app.state.http.get(
+                f"{settings.mc_oauth_url}/code/{code}",
+                headers={"X-MC-OAuth-Secret": settings.mc_oauth_secret},
+                timeout=settings.mc_oauth_timeout_seconds,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            log.warning("mc-oauth request failed", exc_info=True)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        if resp.status_code in (400, 404, 410):
+            raise HTTPException(400, "invalid or expired code")
+        if resp.status_code != 200:
+            log.warning("mc-oauth returned HTTP %d", resp.status_code)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        try:
+            data = resp.json()
+            nickname = str(data["nickname"])
+            uuid = normalize_uuid(str(data["UUID"]))
+            if not USERNAME_RE.fullmatch(nickname):
+                raise ValueError("invalid nickname")
+        except (ValueError, KeyError, TypeError, HTTPException):
+            log.warning("mc-oauth returned a malformed profile")
+            raise HTTPException(503, "Minecraft login server unavailable")
+        pairing, session = site_cookies(request)
+        secret = await asyncio.to_thread(
+            site_logins.create_verified_session, uuid, nickname, pairing, session,
+        )
+        if secret is None:
+            raise HTTPException(403, "banned")
+        clear_site_cookie(request, response)
+        set_site_cookie(request, response, secret, session=True)
+        return {"status": "authenticated", "account": {"uuid": uuid, "nickname": nickname}}
+
     @app.post("/v1/site-login/inspect", dependencies=[Depends(site_mod_ip_limit)])
     def site_login_inspect(
         body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
@@ -1026,6 +1148,9 @@ def create_app(
         if settings.latest_mod_version and settings.mod_download_url.startswith("https://"):
             result["latestVersion"] = settings.latest_mod_version
             result["downloadUrl"] = settings.mod_download_url
+        if settings.mc_oauth_enabled:
+            # The website shows "login through the Minecraft server" only when set.
+            result["mcAuthServer"] = settings.mc_oauth_display_server
         return result
 
     @app.get("/v1/auth/challenge")
@@ -1139,8 +1264,12 @@ def create_app(
                 **capture, "payment": r.payment, "phase": r.phase,
                 "observation_id": r.observationId, "open_observation_id": r.openObservationId,
                 "buyer": buyer_hash,
-                "slots_json": json.dumps([s.model_dump() for s in r.slots], separators=(",", ":"))
+                "slots_json": json.dumps([s.model_dump(exclude_none=True) for s in r.slots], separators=(",", ":"))
                 if r.slots is not None else None,
+                # Mods before 1.0.6.2 count a shulker box as itself, not its goods: their reading of
+                # a barrel with shulkers says nothing about the stock kept inside them.
+                "shulker_blind": shulker_blind(
+                    body.modVersion, [c["item"] for c in candidates] + [s.item for s in r.slots or []], item),
             })
         changed_keys: set[tuple[str, str]] = set()
         accepted, duplicates, unparsed = shop_store.ingest(
@@ -1259,6 +1388,20 @@ def create_app(
     def shop_remove(body: ShopBarrelIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
         place = (body.world, body.dimension, body.x, body.y, body.z)
         return {"removed": shop_store.remove(ident.uuid, place)}
+
+    @app.get("/v1/site-shop")
+    def site_shop(request: Request) -> dict:
+        rate_limit("site-shop-ip", client_ip(request), 120, 60)
+        _, session = site_cookies(request)
+
+        def read(conn, account: dict) -> dict:
+            rate_limit("site-shop-account", account["uuid"], 30, 60)
+            return shop_store.site_snapshot(conn, account["uuid"])
+
+        result = site_logins.with_session(session, read)
+        if result is None:
+            raise HTTPException(401, "website login required")
+        return result
 
     # --- private website portfolio -------------------------------------------
 
@@ -1573,8 +1716,9 @@ def create_app(
         cache_key = ("listings", key, page_limit, cursor, include_map_previews)
         def load() -> dict:
             now = int(time.time())
+            since = now - WINDOWS["week"]
             rows, next_after = db.latest_listings(
-                item, variant, now - WINDOWS["week"], page_limit, after, include_map_previews,
+                item, variant, since, page_limit, after, include_map_previews, supersede_with_sign_scans=True,
             )
             result = {
                 "key": key,
@@ -1584,13 +1728,21 @@ def create_app(
             if cursor is None and not include_map_previews:
                 # Barrels known only by their sign (price, unknown stock). A separate field, omitted when empty:
                 # older mods require a count for every entry of "listings".
-                sign_only = sign_scans.listings(item, variant, now - WINDOWS["week"], MAX_SIGN_LISTINGS + 1)
+                sign_only = sign_scans.listings(item, variant, since, MAX_SIGN_LISTINGS + 1)
+                # A report may arrive between the two reads. Prefer the resulting
+                # confirmed row and never return a second row for the same barrel.
+                def place(row: dict) -> tuple:
+                    return row["dimension"], row.get("world", ""), row["x"], row["y"], row["z"]
+
+                confirmed = {place(row) for row in rows}
+                sign_only = [row for row in sign_only if place(row) not in confirmed]
                 if sign_only:
                     result["signListings"] = sign_only[:MAX_SIGN_LISTINGS]
                     if len(sign_only) > MAX_SIGN_LISTINGS:
                         result["signListingsPartial"] = True
             return result
 
+        # The cache charges each result by its retained size (inline map previews included).
         return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
 
     @app.get("/v1/comments")
@@ -1658,6 +1810,8 @@ def create_app(
             ident = require_identity(authorization[0])
             check(ident.uuid)
             comment = db.create_comment(body.key, ident.uuid, ident.name, body.text, int(time.time()))
+            if comment is None:
+                raise HTTPException(403, "banned")
         else:
             _, session = site_cookies(request)
             comment = site_logins.create_comment(session, body.key, body.text, check)
@@ -1680,13 +1834,33 @@ def create_app(
             raise HTTPException(403, "cross-origin report not allowed")
         ip = client_ip(request)
         rate_limit("comment-reports", ip, COMMENT_REPORTS_PER_MINUTE_PER_IP, 60)
+        authorization = request.headers.getlist("authorization")
+        nickname = None
+        uuid = None
+        if authorization:
+            if len(authorization) != 1:
+                raise HTTPException(401, "invalid token")
+            identity = require_identity(authorization[0])
+            nickname, uuid = identity.name, identity.uuid
+        else:
+            origins = request.headers.getlist("origin")
+            allowed = {config.SITE_LOGIN_ORIGIN}
+            if local_site:
+                allowed.add(config.SITE_LOGIN_LOCAL_ORIGIN)
+            if origins and (len(origins) != 1 or origins[0] not in allowed):
+                raise HTTPException(403, "cross-origin report not allowed")
+            _, session = site_cookies(request)
+            account = site_logins.session(session)
+            if account is not None:
+                nickname, uuid = account["nickname"], account["uuid"]
+        principal = b"comment-report-account\0" + uuid.encode() if uuid else b"comment-report-ip\0" + ip.encode()
         fingerprint = hmac.new(
             settings.secret.encode("utf-8"),
-            b"comment-report-ip\0" + ip.encode("utf-8"),
+            principal,
             hashlib.sha256,
         ).hexdigest()
         exists = db.create_comment_report(
-            comment_id, fingerprint, body.reason.value, int(time.time())
+            comment_id, fingerprint, body.reason.value, int(time.time()), reporter_nickname=nickname,
         )
         if not exists:
             raise HTTPException(404, "comment not found")
@@ -1711,6 +1885,33 @@ def create_app(
             return result
 
         return public_cache.get_or_compute(("stats",), ttl, load)
+
+    if local_site or public_profiles:
+        def player_snapshot() -> dict:
+            def load() -> dict:
+                now = int(time.time())
+                profiles = build_profiles(db.market_rows_since(now - PROFILE_LOOKBACK), now=now)
+                summary_keys = ("name", "activeListings", "sales7d", "sales30d")
+                directory = [{key: p[key] for key in summary_keys} for _, p in sorted(profiles.items())]
+                return {"asOf": now, "profiles": profiles, "directory": directory}
+
+            return public_cache.get_or_compute(("players-preview",), settings.prices_cache_seconds, load)
+
+        @app.get("/v1/players", include_in_schema=False)
+        def players_directory(request: Request) -> dict:
+            rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+            snapshot = player_snapshot()
+            return {"asOf": snapshot["asOf"], "players": snapshot["directory"]}
+
+        @app.get("/v1/players/{nick}", include_in_schema=False)
+        def player_profile(request: Request, nick: str) -> dict:
+            rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+            if not NICK_RE.fullmatch(nick):
+                raise HTTPException(404, "player not found")
+            profile = player_snapshot()["profiles"].get(nick.lower())
+            if profile is None:
+                raise HTTPException(404, "player not found")
+            return profile_details(profile)
 
     @app.get("/v1/analysis")
     def analysis(request: Request, key: Annotated[str, Query(max_length=230)]) -> dict:
@@ -1827,6 +2028,19 @@ def create_app(
         report_id: Annotated[int, ApiPath(gt=0, le=2**63 - 1)],
     ) -> dict:
         return {"ok": True, "removed": db.delete_comment_report(report_id)}
+
+    if paper_store is not None:
+        @app.get("/v1/site-paper", include_in_schema=False)
+        def paper_state(request: Request, response: Response) -> dict:
+            rate_limit("paper", client_ip(request), 240, 60)
+            token, state = paper_store.snapshot(request.cookies.get("ppltrades_paper"))
+            response.set_cookie("ppltrades_paper", token, httponly=True, samesite="strict", path="/v1/site-paper")
+            return state
+
+        @app.post("/v1/site-paper", include_in_schema=False)
+        def paper_action(request: Request, body: PaperAction) -> dict:
+            rate_limit("paper", client_ip(request), 240, 60)
+            return paper_store.snapshot(request.cookies.get("ppltrades_paper"), body)[1]
 
     if local_site:
         app.mount("/", StaticFiles(directory=LOCAL_SITE_DIRECTORY, html=True), name="local-site")

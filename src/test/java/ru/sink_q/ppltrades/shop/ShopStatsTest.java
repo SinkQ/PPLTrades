@@ -1,5 +1,7 @@
 package ru.sink_q.ppltrades.shop;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.time.DayOfWeek;
 import java.time.ZoneOffset;
@@ -7,11 +9,37 @@ import java.time.ZoneOffset;
 public final class ShopStatsTest {
     public static void main(String[] args) {
         parsesOverview();
+        boundsShopResponses();
         summarizesWindowsBuyersAndPeaks();
         forecastsSellOut();
         comparesSalesBeforeAndAfterUndercut();
         tooRecentUndercutIsNotCompared();
+        parsesShulkerContents();
         System.out.println("ShopStatsTest: OK");
+    }
+
+    /** Missing contents = unknown (old rows), [] = empty box; junk entries are skipped and bounded. */
+    private static void parsesShulkerContents() {
+        String json = "{\"barrels\":[{\"item\":\"golden_carrot\",\"dimension\":\"minecraft:overworld\",\"x\":1,\"y\":2,\"z\":3,"
+                + "\"slots\":[{\"slot\":0,\"item\":\"golden_carrot\",\"count\":64},"
+                + "{\"slot\":4,\"item\":\"yellow_shulker_box\",\"count\":1,\"contents\":[{\"item\":\"golden_carrot\",\"count\":960}]},"
+                + "{\"slot\":5,\"item\":\"shulker_box\",\"count\":1,\"contents\":[]},"
+                + "{\"slot\":6,\"item\":\"red_shulker_box\",\"count\":1,\"contentsMore\":7,\"contents\":["
+                + "{\"item\":\"enchanted_book\",\"variant\":\"mending=1\",\"count\":3},{\"count\":5},\"x\",{\"item\":\"dirt\",\"count\":0},"
+                + "{\"item\":\"dirt\",\"count\":999999}]}]}]}";
+        var slots = ShopData.overview(com.google.gson.JsonParser.parseString(json).getAsJsonObject()).barrels().getFirst().slots();
+        assertNull(slots.get(0).contents());
+        assertEquals(0, slots.get(0).contentsTotal());
+        assertEquals(java.util.List.of(new ShopData.Content("golden_carrot", "", 960)), slots.get(1).contents());
+        assertEquals(960, slots.get(1).contentsTotal());
+        assertEquals(java.util.List.of(), slots.get(2).contents());
+        assertEquals(java.util.List.of(new ShopData.Content("enchanted_book", "mending=1", 3),
+                new ShopData.Content("dirt", "", ShopData.MAX_CONTENT_COUNT)), slots.get(3).contents());
+        assertEquals(7, slots.get(3).contentsMore());
+        assertEquals("960", ShopText.compactCount(960));
+        assertEquals("1.7k", ShopText.compactCount(1728));
+        assertEquals("2k", ShopText.compactCount(2000));
+        assertEquals("12k", ShopText.compactCount(12_345));
     }
 
     private static void assertEquals(Object expected, Object actual) {
@@ -75,6 +103,39 @@ public final class ShopStatsTest {
         assertNull(b.competition().undercutSince());
         assertEquals(1, o.totals().day().buyers());
         assertEquals(1, o.history().size());
+    }
+
+    private static void boundsShopResponses() {
+        JsonArray lines = new JsonArray();
+        lines.add("корректный текст");
+        lines.add("x".repeat(181));
+        lines.add("");
+        lines.add("");
+        lines.add("лишняя строка");
+        JsonArray signs = repeated(lines, 5);
+        JsonObject slot = JsonParser.parseString("{\"slot\":1,\"item\":\"stone\",\"count\":64}").getAsJsonObject();
+        JsonObject barrel = JsonParser.parseString(
+                "{\"item\":\"stone\",\"dimension\":\"minecraft:overworld\",\"x\":0,\"y\":64,\"z\":0}").getAsJsonObject();
+        barrel.add("signs", signs);
+        barrel.add("slots", repeated(slot, 55));
+        JsonObject root = new JsonObject();
+        root.add("barrels", repeated(barrel, 201));
+        root.add("history", repeated(new JsonObject(), 5001));
+        root.add("events", repeated(JsonParser.parseString("{\"kind\":\"sale\",\"item\":\"stone\",\"id\":1}").getAsJsonObject(), 201));
+        var overview = ShopData.overview(root);
+        assertEquals(200, overview.barrels().size());
+        assertEquals(5000, overview.history().size());
+        assertEquals(200, ShopData.events(root).size());
+        var parsed = overview.barrels().getFirst();
+        assertEquals(54, parsed.slots().size());
+        assertEquals(4, parsed.signs().size());
+        assertEquals(java.util.List.of("корректный текст", "", "", ""), parsed.signs().getFirst());
+    }
+
+    private static JsonArray repeated(com.google.gson.JsonElement element, int count) {
+        JsonArray result = new JsonArray(count);
+        for (int i = 0; i < count; i++) result.add(element);
+        return result;
     }
 
     private static void summarizesWindowsBuyersAndPeaks() {

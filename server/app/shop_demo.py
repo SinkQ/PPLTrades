@@ -8,7 +8,8 @@ Seeds 30 days of believable trading for one player and can fire live events whil
     python -m app.shop_demo soldout --nick YourNick    # gold gets bought out
 
 Everything goes through ShopStore.observe(), the same code the /v1/reports endpoint uses, so the dashboard
-shows exactly what real observations would produce. Run it only against a local database.
+shows exactly what real observations would produce. By default it uses server/demo.db and ignores DB_PATH.
+An explicit --db path must be new or already marked as a database created by this demo tool.
 """
 
 from __future__ import annotations
@@ -17,11 +18,12 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import random
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -32,6 +34,9 @@ WORLD = "demo"
 DIMENSION = "minecraft:overworld"
 DAY = 86400
 HOUR = 3600
+DEFAULT_DEMO_DB_PATH = Path(__file__).resolve().parents[1] / "demo.db"
+DEMO_DB_MARKER_TABLE = "shop_demo_metadata"
+DEMO_DB_MARKER = "ppltrades-shop-demo-v1"
 
 
 @dataclass
@@ -230,24 +235,107 @@ def live_sale(world: World, p: Product, qty: int | None = None) -> None:
     print(f"Buyer{who} bought {qty} x {p.item}")
 
 
+def _existing_demo_database(path: str) -> bool:
+    """Return whether an existing non-empty SQLite file is marked as a demo database.
+
+    Check read-only and before Database() so an accidental --db pointing at a production
+    database cannot initialize/migrate it before being rejected.
+    """
+    db_path = Path(path)
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return False
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        has_marker = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (DEMO_DB_MARKER_TABLE,),
+        ).fetchone()
+        if has_marker is None:
+            return False
+        row = conn.execute(
+            f"SELECT marker FROM {DEMO_DB_MARKER_TABLE} WHERE id=1"
+        ).fetchone()
+        return row is not None and row[0] == DEMO_DB_MARKER
+    except sqlite3.Error:
+        # Fail closed for existing files that are not readable SQLite databases.
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _mark_demo_database(db: Database, *, is_new: bool) -> None:
+    """Mark a newly created database or verify the marker before any reset."""
+    def mark(conn: sqlite3.Connection) -> None:
+        has_marker = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (DEMO_DB_MARKER_TABLE,),
+        ).fetchone()
+        if has_marker is None:
+            if not is_new:
+                raise SystemExit("Refusing to use an existing database without a shop-demo marker.")
+            conn.execute(
+                f"CREATE TABLE {DEMO_DB_MARKER_TABLE} "
+                "(id INTEGER PRIMARY KEY CHECK (id=1), marker TEXT NOT NULL)"
+            )
+            conn.execute(
+                f"INSERT INTO {DEMO_DB_MARKER_TABLE} (id, marker) VALUES (1, ?)",
+                (DEMO_DB_MARKER,),
+            )
+            return
+
+        row = conn.execute(
+            f"SELECT marker FROM {DEMO_DB_MARKER_TABLE} WHERE id=1"
+        ).fetchone()
+        if row is None or row["marker"] != DEMO_DB_MARKER:
+            raise SystemExit("Refusing to use an existing database without a valid shop-demo marker.")
+
+    db._tx(mark, immediate=True)
+
+
+def _reset_demo_data(db: Database) -> None:
+    """Clear demo tables as one transaction; caller must have verified the demo marker."""
+    def reset(conn: sqlite3.Connection) -> None:
+        for table in ("shop_events", "shop_barrels", "shop_undercuts"):
+            conn.execute(f"DELETE FROM {table} WHERE world=?", (WORLD,))
+        conn.execute("DELETE FROM reports WHERE world=? AND mod_version='demo'", (WORLD,))
+
+    db._tx(reset, immediate=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["seed", "sale", "undercut", "soldout"])
     parser.add_argument("--nick", required=True, help="your Minecraft nickname (it goes on the demo signs)")
     parser.add_argument("--uuid", help="your account UUID without dashes (default: looked up via Mojang)")
-    parser.add_argument("--db", default=os.environ.get("DB_PATH", "demo.db"))
+    parser.add_argument(
+        "--db",
+        default=str(DEFAULT_DEMO_DB_PATH),
+        help=("dedicated demo SQLite database (default: %(default)s); DB_PATH is ignored. "
+              "An existing database must have been initialized by this demo tool."),
+    )
     parser.add_argument("--seed", type=int, default=7, help="random seed for reproducible demo data")
     args = parser.parse_args()
 
+    db_is_demo = _existing_demo_database(args.db)
+    db_path = Path(args.db)
+    is_new_db = not db_path.exists() or db_path.stat().st_size == 0
+    if not is_new_db and not db_is_demo:
+        sys.exit(
+            "Refusing to use an existing unmarked database. Choose a new demo-only --db path; "
+            "DB_PATH is ignored."
+        )
+
     uuid = (args.uuid or resolve_uuid(args.nick)).replace("-", "").lower()
     db = Database(args.db)
+    _mark_demo_database(db, is_new=is_new_db)
     world = World(db, ShopStore(db), uuid, args.nick)
     now = int(time.time())
     if args.command == "seed":
-        with db._lock:
-            for table in ("shop_events", "shop_barrels", "shop_undercuts"):
-                db._conn.execute(f"DELETE FROM {table}")
-            db._conn.execute("DELETE FROM reports WHERE world=?", (WORLD,))
+        _reset_demo_data(db)
         seed(world, now, random.Random(args.seed))
         data = world.store.overview(uuid, now)
         month = data["totals"]["month"]

@@ -24,13 +24,15 @@ def settings(tmp_path: Path) -> Settings:
         admin_token=ADMIN,
         db_path=str(tmp_path / "comments.db"),
         retention_days=0,
+        trust_proxy_headers=True,
+        trusted_proxy_networks=("192.0.2.10/32",),
     )
 
 
 @pytest.fixture
 def client(settings: Settings) -> Iterator[TestClient]:
     app = create_app(settings, http_transport=httpx.MockTransport(lambda _: httpx.Response(204)))
-    with TestClient(app) as test_client:
+    with TestClient(app, client=("192.0.2.10", 50000)) as test_client:
         yield test_client
 
 
@@ -148,6 +150,25 @@ def test_banned_accounts_cannot_comment(client: TestClient) -> None:
     assert client.get("/v1/comments", params={"key": "redstone"}).json()["comments"] == []
 
 
+def test_ban_after_bearer_check_is_rechecked_before_comment_insert(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = client.app.state.db
+    create_comment = db.create_comment
+
+    def ban_before_create(key: str, uuid: str, nickname: str, text: str, created_at: int):
+        # Deterministically sequence a ban after request authentication but before
+        # the comment transaction, without relying on thread scheduling.
+        db.add_ban(uuid, "test ban", created_at)
+        return create_comment(key, uuid, nickname, text, created_at)
+
+    monkeypatch.setattr(db, "create_comment", ban_before_create)
+
+    response = post(client, "Hello")
+    assert response.status_code == 403
+    assert client.get("/v1/comments", params={"key": "redstone"}).json()["comments"] == []
+
+
 def test_comments_pagination_is_newest_first_and_key_isolated(client: TestClient) -> None:
     posted = []
     for number in range(32):
@@ -198,6 +219,18 @@ def test_admin_comment_delete_requires_admin_token(client: TestClient) -> None:
     assert client.get("/v1/comments", params={"key": "redstone"}).json()["comments"] == []
 
 
+def test_authenticated_report_shows_verified_nick_only_to_moderators(client):
+    comment = post(client, "Please review").json()["comment"]
+    path = f"/v1/comments/{comment['id']}/reports"
+    reporter = auth("fedcba9876543210fedcba9876543210", "Reporter")
+    assert client.post(path, headers=reporter, json={"reason": "spam"}).json() == {"reported": True}
+    assert client.post(path, headers=reporter, json={"reason": "other"}).json() == {"reported": True}
+    rows = client.get("/v1/admin/comment-reports", headers=admin()).json()["reports"]
+    assert [(row["reporterNickname"], row["comment"]["nickname"], row["reason"]) for row in rows] == [
+        ("Reporter", "Steve", "spam"),
+    ]
+
+
 def test_comment_reports_are_public_idempotent_private_and_admin_dismissible(
     client: TestClient,
 ) -> None:
@@ -239,7 +272,8 @@ def test_comment_reports_are_public_idempotent_private_and_admin_dismissible(
         "text": "Please review",
         "createdAt": comment["createdAt"],
     }
-    assert all(set(row) == {"id", "commentId", "reportedAt", "reason", "comment"} for row in rows)
+    assert all(set(row) == {"id", "commentId", "reportedAt", "reason", "comment", "reporterNickname"} for row in rows)
+    assert all(row["reporterNickname"] is None for row in rows)
     assert "reporter_fingerprint" not in response.text
     assert "198.51.100." not in response.text
     fingerprints = [
@@ -308,7 +342,7 @@ def test_comment_account_and_ip_rate_limits_are_atomic(settings: Settings) -> No
         settings, comments_per_minute_per_account=1, comments_per_minute_per_ip=2,
     )
     app = create_app(restricted, http_transport=httpx.MockTransport(lambda _: httpx.Response(204)))
-    with TestClient(app) as client:
+    with TestClient(app, client=("192.0.2.10", 50000)) as client:
         assert post(client, "one", headers={**auth(), "X-Forwarded-For": "1.2.3.4"}).status_code == 201
         # The account limit rejects without consuming the fresh IP bucket.
         assert post(client, "two", headers={**auth(), "X-Forwarded-For": "5.6.7.8"}).status_code == 429

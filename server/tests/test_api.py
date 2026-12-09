@@ -46,6 +46,7 @@ def settings(tmp_path: Path) -> Settings:
         mojang_has_joined_url=MOJANG_URL,
         prices_cache_seconds=0,
         trust_proxy_headers=True,
+        trusted_proxy_networks=("192.0.2.10/32",),
     )
 
 
@@ -54,9 +55,9 @@ def joined() -> dict[str, str]:
     return {}
 
 
-def make_client(settings: Settings, joined: dict[str, str]) -> TestClient:
+def make_client(settings: Settings, joined: dict[str, str], *, peer: str = "192.0.2.10") -> TestClient:
     app = create_app(settings, http_transport=httpx.MockTransport(mojang_handler(joined)))
-    return TestClient(app)
+    return TestClient(app, client=(peer, 50000))
 
 
 @pytest.fixture
@@ -102,8 +103,8 @@ def test_health(client: TestClient) -> None:
     assert client.get("/v1/health").json() == {"ok": True}
 
 
-def test_bundles_hidden_without_losing_barrel_state(client: TestClient, settings: Settings) -> None:
-    hidden = ("bundle", "red_bundle")
+@pytest.mark.parametrize("hidden", [("bundle", "red_bundle"), ("shulker_box", "blue_shulker_box")])
+def test_containers_hidden_without_losing_barrel_state(client: TestClient, settings: Settings, hidden) -> None:
     entries = [report(10), report(11)] + [
         report(x, ["Мешок", "1 шт - 2 алм", "", "Seller"], item)
         for x, item in zip((10, 12), hidden)
@@ -111,8 +112,8 @@ def test_bundles_hidden_without_losing_barrel_state(client: TestClient, settings
     assert client.post("/v1/reports", headers=token(), json=body(*entries)).json()["accepted"] == 4
     # Simulate already-priced historical data, independent of today's sign parser.
     with closing(sqlite3.connect(settings.db_path)) as db, db:
-        db.execute("UPDATE reports SET item='bundle', variant='', price_per_item=2 WHERE x=10 AND id=(SELECT MAX(id) FROM reports WHERE x=10)")
-        db.execute("UPDATE reports SET item='red_bundle', variant='', price_per_item=2 WHERE x=12")
+        db.execute("UPDATE reports SET item=?, variant='', price_per_item=2 WHERE x=10 AND id=(SELECT MAX(id) FROM reports WHERE x=10)", (hidden[0],))
+        db.execute("UPDATE reports SET item=?, variant='', price_per_item=2 WHERE x=12", (hidden[1],))
     prices = client.get("/v1/prices").json()["items"]
     assert "redstone" in prices
     market = client.get("/v1/stats").json()
@@ -407,11 +408,32 @@ def test_report_rate_limit(settings: Settings, joined: dict[str, str]) -> None:
 
 def test_ip_rate_limit_uses_forwarded_for(settings: Settings, joined: dict[str, str]) -> None:
     with make_client(replace(settings, reports_per_hour_per_ip=2), joined) as c:
-        h = {**token(), "X-Forwarded-For": "1.2.3.4, 10.0.0.1"}
+        h = {**token(), "X-Forwarded-For": "198.51.100.4"}
         assert c.post("/v1/reports", headers=h, json=body(report(x=1), report(x=2))).status_code == 200
         assert c.post("/v1/reports", headers=h, json=body(report(x=3))).status_code == 429
-        h2 = {**token(), "X-Forwarded-For": "5.6.7.8"}
+        h2 = {**token(), "X-Forwarded-For": "198.51.100.8"}
         assert c.post("/v1/reports", headers=h2, json=body(report(x=3))).status_code == 200
+
+
+@pytest.mark.parametrize(("peer", "headers"), [
+    ("192.0.2.11", ["198.51.100.4", "198.51.100.8"]),
+    ("192.0.2.10", ["198.51.100.4, 192.0.2.10", "198.51.100.8, 192.0.2.10"]),
+    ("192.0.2.10", ["not-an-ip", "also-not-an-ip"]),
+])
+def test_ip_rate_limit_falls_back_to_peer(settings, joined, peer, headers):
+    with make_client(replace(settings, auth_per_minute_per_ip=1), joined, peer=peer) as c:
+        statuses = [c.get("/v1/auth/challenge", headers={"X-Forwarded-For": value}).status_code
+                    for value in headers]
+        assert statuses == [200, 429]
+
+
+def test_proxy_trust_is_opt_in(monkeypatch):
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    monkeypatch.delenv("TRUSTED_PROXY_NETWORKS", raising=False)
+    monkeypatch.setenv("SECRET", SECRET)
+    settings = Settings.from_env()
+    assert not settings.trust_proxy_headers
+    assert not settings.trusted_proxy_networks
 
 
 def test_auth_rate_limit(settings: Settings, joined: dict[str, str]) -> None:
@@ -428,6 +450,14 @@ def test_admin_disabled_without_token(settings: Settings, joined: dict[str, str]
 def test_admin_auth(client: TestClient) -> None:
     assert client.get("/v1/admin/bans").status_code == 401
     assert client.get("/v1/admin/bans", headers={"X-Admin-Token": "wrong"}).status_code == 401
+
+
+@pytest.mark.parametrize("route", ["/v1/admin/bans", "/v1/admin/comment-reports", "/v1/admin/snapshot"])
+def test_admin_responses_are_not_cacheable(client: TestClient, route: str) -> None:
+    for headers, status in [({}, 401), ({"X-Admin-Token": ADMIN}, 200)]:
+        result = client.get(route, headers=headers)
+        assert result.status_code == status
+        assert result.headers["cache-control"] == "no-store"
 
 
 def test_admin_ban(client: TestClient, joined: dict[str, str]) -> None:

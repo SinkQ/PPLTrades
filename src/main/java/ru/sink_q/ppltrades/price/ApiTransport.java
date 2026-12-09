@@ -28,7 +28,8 @@ import java.util.function.Function;
 /**
  * Сетевой слой для бэкенда цен, рассчитанный на нестабильный доступ к Cloudflare.
  * <ul>
- *     <li>Перебирает адреса: основной {@code apiUrl}, затем зеркала {@code mirrorUrls} из конфига.</li>
+ *     <li>Перебирает адреса: основной {@code apiUrl}, затем зеркала {@code mirrorUrls} из конфига, затем
+ *     встроенное зеркало {@link PpltradesConfig#BUILTIN_MIRROR_URLS} (только при стандартном {@code apiUrl}).</li>
  *     <li>Для каждого адреса пробует маршруты: через прокси (системный или из конфига), затем напрямую.</li>
  *     <li>Запоминает последнюю рабочую пару «адрес + маршрут», пока не изменятся адреса или маршруты.</li>
  * </ul>
@@ -102,6 +103,12 @@ final class ApiTransport {
                         urls.add(url);
                     }
                 }
+            }
+        }
+        // Встроенное зеркало без Cloudflare: последним, после зеркал пользователя.
+        for (String builtin : PpltradesConfig.builtinMirrorsFor(primary)) {
+            if (PpltradesConfig.isSecureApiUrl(builtin)) {
+                urls.add(builtin);
             }
         }
         return List.copyOf(urls);

@@ -294,6 +294,9 @@ def test_netherite_set_signs_are_never_priced() -> None:
 
 @pytest.mark.parametrize(("title", "subtitle", "item"), [
     ("Фулл алм сет", "1шт - 10аб", "diamond_chestplate"),
+    ("Фулл алм сет", "1шт - 10аб", "light_blue_stained_glass_pane"),
+    ("Головы мобов", "1 слот - 10аб", "gunpowder"),
+    ("Конь/Лошадь", "9 аб - штука", "totem_of_undying"),
     ("Алмазный", "сет", "diamond_helmet"),
     ("Настольная игра", '"Кости"', "bone"),
     ("Настольная игра", "Кости", "bone"),
@@ -304,6 +307,39 @@ def test_composite_products_are_not_priced_as_components(title: str, subtitle: s
     for candidates in ([], [candidate], [candidate, c("paper", 1)]):
         _, variant, count, _, price, _ = resolve_offer(candidates, signs, candidate)
         assert (variant, count, price) == ("unresolved", 0, None)
+
+
+def test_book_price_requires_the_enchantment_named_on_the_sign() -> None:
+    signs = [["Порыв ветра 3", "1 шт - 96 АБ", "", "ki_Paris"]]
+    mending = dict(c("enchanted_book", 22), variant="mending=1")
+    wind = dict(c("enchanted_book", 2), variant="wind_burst=3")
+    assert resolve_offer([mending], signs, mending)[1:5] == ("unresolved", 0, 64, None)
+    assert resolve_offer([wind], signs, wind)[1:5] == ("wind_burst=3", 2, 64, 864)
+    assert resolve_offer([mending, wind], signs, mending)[1:5] == ("wind_burst=3", 2, 64, 864)
+
+
+def test_wool_shulker_price_never_belongs_to_the_boxes():
+    signs = [["шерсть", "1шалкер-5аб", "cat_fishman", ""]]
+    boxes = [c(f"{color}_shulker_box", 1) for color in ("blue", "yellow", "white")]
+    assert resolve_offer(boxes, signs, boxes[0])[1:5] == ("unresolved", 0, 64, None)
+    wool = c("white_wool", 1728)
+    assert resolve_offer([*boxes, wool], signs, boxes[0])[4] == 45 / 1728
+
+
+def test_potion_price_never_belongs_to_shulker_without_observed_contents():
+    signs = [["Огнестойкость", "8мин взрывное", "27шт - 5алм", "Luk_o_vka"]]
+    box = c("shulker_box", 6, max_stack=1)
+    assert resolve_offer([box], signs, box)[1:5] == ("unresolved", 0, 1, None)
+
+
+def test_observers_are_not_priced_as_barrel_filler() -> None:
+    signs = [["Наблюдатели", "1 слот - 10 алм", "Они нас видят", "Ne_Elena"]]
+    filler = c("light_blue_stained_glass_pane", 9)
+    observer = c("observer", 32)
+    assert resolve_offer([filler], signs, filler)[:5] == ("observer", "sold_out", 0, 64, None)
+    item, variant, count, _, price, _ = resolve_offer([filler, observer], signs, filler)
+    assert (item, variant, count) == ("observer", "", 32)
+    assert price is not None
 
 
 def test_netherite_set_signs_are_not_scrap() -> None:

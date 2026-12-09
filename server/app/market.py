@@ -66,7 +66,7 @@ def is_hidden_market_item(item: str, variant: str = "") -> bool:
     """Hide bundle listings except the client's canonical map-art bundle variant."""
     if item == "bundle" and variant == "map_art":
         return False
-    return item == "bundle" or item.endswith("_bundle")
+    return item in {"bundle", "shulker_box"} or item.endswith(("_bundle", "_shulker_box"))
 
 
 def is_gallery_item(row: MarketRow) -> bool:
@@ -425,6 +425,7 @@ def market_stats(
             "week": week,
             "prev": _revenue_summary(prev_sellers, prev_total),
             "top": top_earners(sales, week_start, end),
+            "topDay": top_earners(sales, now - DAY, end),
         },
         "activity": grid,
         "activityWeeks": weeks,

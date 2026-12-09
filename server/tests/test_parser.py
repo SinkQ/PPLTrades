@@ -51,6 +51,7 @@ CASES = [
     (["Алмазный блок", "32 шт за 1 алм", "", ""], 64, 1 / 32),
     (["Алмазный блок", "1 алм - 16 шт", "", ""], 64, 1 / 16),
     (["Алмазный блок", "1 шалкер - 5 аб", "", ""], 64, 45 / (27 * 64)),
+    (["Вишнёвое бревно", "шалкер", "1шлк - 25 алм", "3ls1"], 64, 25 / (27 * 64)),
     (["1 стак -", "1 алм", "", ""], 64, 1 / 64),
     (["Товар", "1 шт - 2,5 алм", "", ""], 64, 2.5),
     (["Товар", "1шт—3алм", "", ""], 64, 3),
@@ -166,6 +167,11 @@ def test_actual_offer_reports_whole_pack_terms_and_sign_index() -> None:
     terms = parse_actual_offer(signs, 64, expected_price=1 / 64)
     assert terms is not None
     assert (terms.pack_size, terms.pack_price, terms.sign_index) == (64, 1, 0)
+
+
+def test_actual_offer_shlk_is_a_full_shulker() -> None:
+    sign = [["Вишнёвое бревно", "шалкер", "1шлк - 25 алм", "3ls1"]]
+    assert parse_actual_offer(sign, 64, expected_price=25 / 1728) == (1728, 25, 0)
 
 
 def test_actual_offer_requires_stored_slot_size() -> None:

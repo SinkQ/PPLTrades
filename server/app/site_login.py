@@ -218,6 +218,40 @@ class SiteLoginStore:
 
         return self.db._tx(run, immediate=True)
 
+    def create_verified_session(
+        self, uuid: str, nickname: str, pairing: str | None, session: str | None,
+    ) -> str | None:
+        """Mint a session for an identity verified out of band (mc-oauth code).
+
+        Mirrors the approved-pairing branch of status(): the browser's earlier
+        pairings/sessions are superseded, bans are rechecked in the same write
+        transaction. Returns None for a banned account.
+        """
+        def run(conn: sqlite3.Connection) -> str | None:
+            now = int(time.time())
+            if self._revoke_banned(conn, uuid, now):
+                return None
+            self._cleanup(conn, now)
+            if conn.execute("SELECT COUNT(*) FROM site_login_sessions").fetchone()[0] >= \
+                    config.SITE_LOGIN_MAX_SESSIONS:
+                raise PairingUnavailable()
+            ids = self._browser_ids(
+                conn, self._credential("pairing", pairing), self._credential("session", session),
+            )
+            self._cancel_browsers(conn, ids, now)
+            secret = secrets.token_urlsafe(32)
+            # A unique synthetic pairing link: no real pairing row ever matches it.
+            origin_hash = self._hash("verified", secret)
+            conn.execute(
+                "INSERT INTO site_login_sessions "
+                "(secret_hash,pairing_hash,browser_id,uuid,nickname,expires_at) VALUES (?,?,?,?,?,?)",
+                (self._hash("session", secret), origin_hash, ids[0] if ids else origin_hash,
+                 uuid, nickname, now + config.SITE_SESSION_TTL_SECONDS),
+            )
+            return secret
+
+        return self.db._tx(run, immediate=True)
+
     def cancel(self, pairing: str | None) -> None:
         def run(conn: sqlite3.Connection) -> None:
             ids = self._browser_ids(conn, self._credential("pairing", pairing), "")

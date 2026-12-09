@@ -179,8 +179,13 @@ public final class BarrelCollector {
         return diamonds;
     }
 
-    /** Раскладка ячеек для превью бочки у продавца: только ванильные предметы. */
-    private static JsonArray slots(Container container) {
+    /**
+     * Раскладка ячеек для превью бочки у продавца: только ванильные предметы. У шалкера с известным
+     * содержимым — {@code contents: [{item, variant?, count}]} (пустой массив — пустой шалкер) и
+     * {@code contentsMore}, если не всё поместилось. Нет поля — содержимое неизвестно (старые моды).
+     * Старые серверы лишние поля ячейки игнорируют.
+     */
+    static JsonArray slots(Container container) {
         JsonArray slots = new JsonArray();
         for (int i = 0; i < container.getContainerSize(); i++) {
             ItemStack stack = container.getItem(i);
@@ -192,6 +197,23 @@ public final class BarrelCollector {
             slot.addProperty("slot", i);
             slot.addProperty("item", path);
             slot.addProperty("count", stack.getCount());
+            ItemVariants.ShulkerSummary summary = ItemVariants.shulkerSummary(stack);
+            if (summary != null) {
+                JsonArray contents = new JsonArray();
+                for (ItemVariants.ShulkerItem inside : summary.items()) {
+                    JsonObject entry = new JsonObject();
+                    entry.addProperty("item", inside.item());
+                    if (inside.variant() != null) {
+                        entry.addProperty("variant", inside.variant());
+                    }
+                    entry.addProperty("count", inside.count());
+                    contents.add(entry);
+                }
+                slot.add("contents", contents);
+                if (summary.more() > 0) {
+                    slot.addProperty("contentsMore", summary.more());
+                }
+            }
             slots.add(slot);
         }
         return slots;

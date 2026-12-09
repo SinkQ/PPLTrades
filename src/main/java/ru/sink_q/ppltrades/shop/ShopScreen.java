@@ -14,6 +14,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.util.FormattedCharSequence;
@@ -737,6 +738,7 @@ public final class ShopScreen extends Screen {
         // Превью содержимого: 3 ряда по 9 ячеек, как в самой бочке.
         if (b.slots() != null) {
             ItemStack hovered = ItemStack.EMPTY;
+            ShopData.Slot hoveredSlot = null;
             for (int i = 0; i < 27; i++) {
                 int cx = x + (i % 9) * CELL;
                 int cy = y + (i / 9) * CELL;
@@ -749,14 +751,32 @@ public final class ShopScreen extends Screen {
                 int cx = x + (slot.slot() % 9) * CELL;
                 int cy = y + (slot.slot() / 9) * CELL;
                 ItemStack stack = ShopText.stack(slot.item(), slot.count());
+                boolean shulker = ru.sink_q.ppltrades.price.ItemVariants.isShulkerBox(stack);
+                if (shulker) {
+                    // Раскладка не несёт компонентов предмета: без этого шалкер с товаром выглядел бы «пустым».
+                    stack.remove(DataComponents.CONTAINER);
+                }
                 g.item(stack, cx + 1, cy + 1);
-                g.itemDecorations(font, stack, cx + 1, cy + 1);
+                int inside = slot.contentsTotal();
+                if (inside > 0) {
+                    // Как у самой бочки в игре: на шалкере — сколько в нём товара.
+                    g.itemDecorations(font, stack, cx + 1, cy + 1, ShopText.compactCount(inside));
+                } else {
+                    g.itemDecorations(font, stack, cx + 1, cy + 1);
+                }
                 if (mx >= cx && mx < cx + CELL && my >= cy && my < cy + CELL) {
                     hovered = stack;
+                    hoveredSlot = slot;
                 }
             }
             if (!hovered.isEmpty()) {
-                g.setTooltipForNextFrame(font, hovered, mx, my);
+                if (ru.sink_q.ppltrades.price.ItemVariants.isShulkerBox(hovered)) {
+                    List<Component> lines = new ArrayList<>(Screen.getTooltipFromItem(minecraft, hovered));
+                    lines.addAll(Math.min(1, lines.size()), ShopText.shulkerLines(hoveredSlot));
+                    g.setComponentTooltipForNextFrame(font, lines, mx, my);
+                } else {
+                    g.setTooltipForNextFrame(font, hovered, mx, my);
+                }
             }
             y += 3 * CELL + 8;
         } else {
