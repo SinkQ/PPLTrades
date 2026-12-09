@@ -356,6 +356,9 @@ class SiteLoginCodeIn(SiteLoginEmptyIn):
     code: str
 
 
+MC_OAUTH_CODE_RE = re.compile(r"^[0-9]{6}$")
+
+
 # --- helpers ---------------------------------------------------------------------
 
 
@@ -997,6 +1000,58 @@ def create_app(
         clear_site_cookie(request, response, session=True)
         return {"ok": True}
 
+    @app.post("/v1/site-login/mc-code")
+    async def site_login_mc_code(body: SiteLoginCodeIn, request: Request, response: Response) -> dict:
+        """Website login with a one-time code from the mc-oauth Minecraft server."""
+        if not settings.mc_oauth_enabled:
+            raise HTTPException(404, "Not Found")
+        rate_limit("site-mc-code-ip", client_ip(request), 10, 60)
+        code = body.code.strip()
+        if not MC_OAUTH_CODE_RE.fullmatch(code):
+            raise HTTPException(400, "invalid or expired code")
+        code_key = hmac.new(settings.secret.encode(), b"mc-code\0" + code.encode(),
+                            hashlib.sha256).hexdigest()
+        # The code space is small (10^6): bound guesses per code and globally,
+        # so distributed guessing cannot cover a meaningful share of live codes.
+        if not limiter.hit_all([
+            ("site-mc-code-code", code_key, 5, 300),
+            ("site-mc-code-global", "all", 300, 60),
+        ]):
+            raise HTTPException(429, "rate limit exceeded")
+        try:
+            resp = await request.app.state.http.get(
+                f"{settings.mc_oauth_url}/code/{code}",
+                headers={"X-MC-OAuth-Secret": settings.mc_oauth_secret},
+                timeout=settings.mc_oauth_timeout_seconds,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            log.warning("mc-oauth request failed", exc_info=True)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        if resp.status_code in (400, 404, 410):
+            raise HTTPException(400, "invalid or expired code")
+        if resp.status_code != 200:
+            log.warning("mc-oauth returned HTTP %d", resp.status_code)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        try:
+            data = resp.json()
+            nickname = str(data["nickname"])
+            uuid = normalize_uuid(str(data["UUID"]))
+            if not USERNAME_RE.fullmatch(nickname):
+                raise ValueError("invalid nickname")
+        except (ValueError, KeyError, TypeError, HTTPException):
+            log.warning("mc-oauth returned a malformed profile")
+            raise HTTPException(503, "Minecraft login server unavailable")
+        pairing, session = site_cookies(request)
+        secret = await asyncio.to_thread(
+            site_logins.create_verified_session, uuid, nickname, pairing, session,
+        )
+        if secret is None:
+            raise HTTPException(403, "banned")
+        clear_site_cookie(request, response)
+        set_site_cookie(request, response, secret, session=True)
+        return {"status": "authenticated", "account": {"uuid": uuid, "nickname": nickname}}
+
     @app.post("/v1/site-login/inspect", dependencies=[Depends(site_mod_ip_limit)])
     def site_login_inspect(
         body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
@@ -1026,6 +1081,9 @@ def create_app(
         if settings.latest_mod_version and settings.mod_download_url.startswith("https://"):
             result["latestVersion"] = settings.latest_mod_version
             result["downloadUrl"] = settings.mod_download_url
+        if settings.mc_oauth_enabled:
+            # The website shows "login through the Minecraft server" only when set.
+            result["mcAuthServer"] = settings.mc_oauth_display_server
         return result
 
     @app.get("/v1/auth/challenge")

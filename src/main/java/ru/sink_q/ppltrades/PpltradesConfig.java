@@ -25,6 +25,19 @@ public final class PpltradesConfig {
     /** Адрес бэкенда со статистикой цен. */
     public static final String DEFAULT_API_URL = "https://ppltrades.pages.dev";
     private static final String LEGACY_API_URL = "https://ppltrades.mooo.com";
+    /**
+     * Встроенные зеркала официального сервиса (тот же бэкенд без Cloudflare, поэтому токены и сессии
+     * действуют и там). Пробуются после {@link #mirrorUrls} пользователя и только при стандартном
+     * {@link #apiUrl}: токен своего бэкенда не должен уходить на наше зеркало. В конфиг не пишутся,
+     * так что доходят и до уже установленных клиентов.
+     */
+    public static final List<String> BUILTIN_MIRROR_URLS = List.of("https://ppltrades.chickenkiller.com");
+
+    /** Встроенные зеркала для данного основного адреса (пусто для своего бэкенда). */
+    public static List<String> builtinMirrorsFor(String primary) {
+        return primary != null && DEFAULT_API_URL.equalsIgnoreCase(normalizeApiUrl(primary))
+                ? BUILTIN_MIRROR_URLS : List.of();
+    }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     public static final int MAX_SIGN_ALIASES = 200;
