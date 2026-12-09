@@ -58,6 +58,7 @@ public final class ApiTransportTest {
         expect("127.0.0.1", null);
         expect("http://:80", null);
         testMojangUsesConfiguredHttpProxy();
+        testBuiltinMirror();
         testReorderedMirrors();
         testSendBytesLimit();
 
@@ -68,6 +69,39 @@ public final class ApiTransportTest {
             throw new AssertionError(failures + " proxy parsing check(s) failed");
         }
         System.out.println("ApiTransportTest: OK");
+    }
+
+    private static void testBuiltinMirror() {
+        var config = PpltradesConfig.get();
+        String builtin = "https://ppltrades.chickenkiller.com";
+        String user = "https://user-mirror.example.org";
+        List<String> oldMirrors = config.mirrorUrls;
+        try {
+            if (!PpltradesConfig.DEFAULT_API_URL.equals(PpltradesConfig.activeApiUrl())) {
+                throw new AssertionError("Test expects the default apiUrl");
+            }
+            if (!PpltradesConfig.BUILTIN_MIRROR_URLS.equals(List.of(builtin))
+                    || !PpltradesConfig.isSecureApiUrl(builtin)) {
+                throw new AssertionError("Unexpected built-in mirror list");
+            }
+            config.mirrorUrls = List.of();
+            if (!ApiTransport.baseUrls().equals(List.of(PpltradesConfig.DEFAULT_API_URL, builtin))) {
+                throw new AssertionError("Built-in mirror missing with an empty mirror list: " + ApiTransport.baseUrls());
+            }
+            // User mirrors stay first; a user copy of the built-in mirror is not duplicated.
+            config.mirrorUrls = List.of(user + "/", builtin + "/", "http://insecure.example.org");
+            if (!ApiTransport.baseUrls().equals(List.of(PpltradesConfig.DEFAULT_API_URL, user, builtin))) {
+                throw new AssertionError("Unexpected order with user mirrors: " + ApiTransport.baseUrls());
+            }
+            // A custom backend never sends its token to the official mirror.
+            if (!PpltradesConfig.builtinMirrorsFor("https://my-backend.example.org").isEmpty()
+                    || !PpltradesConfig.builtinMirrorsFor("https://PPLTrades.pages.dev/").equals(List.of(builtin))
+                    || !PpltradesConfig.builtinMirrorsFor(null).isEmpty()) {
+                throw new AssertionError("Built-in mirror must follow only the official apiUrl");
+            }
+        } finally {
+            config.mirrorUrls = oldMirrors;
+        }
     }
 
     private static void testReorderedMirrors() throws Exception {
