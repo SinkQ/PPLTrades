@@ -40,6 +40,11 @@ class MarketRow(NamedTuple):
     price: float | None
     count: int
     signs: str  # signs_json: the barrel's state together with the key
+    phase: str = "legacy"
+    payment: int | None = None
+    observation_order: int = 0
+    verified_close: bool = False
+    generation: int = 0
 
 
 class Sale(NamedTuple):
@@ -102,10 +107,17 @@ def seller_of(signs_json: str) -> str | None:
 
 def to_price_row(row: MarketRow) -> PriceRow:
     price = None if is_hidden_market_item(row.item, row.variant) else row.price
-    return PriceRow(row.ts, row.uuid, row.place, row.x, row.y, row.z, row.key, price, row.signs)
+    return PriceRow(row.ts, row.uuid, row.place, row.x, row.y, row.z, row.key, price, row.signs, row.phase != "close", row.price, row.generation)
 
 
 # --- building blocks ---------------------------------------------------------------
+
+
+def _supported_close(before: MarketRow, after: MarketRow) -> bool:
+    if after.phase != "close" or not is_goods(before) or not is_sold_out(after) or before.signs != after.signs:
+        return False
+    return after.verified_close or (before.payment is not None and after.payment is not None
+                                    and after.payment > before.payment)
 
 
 def _glitch_rows(rows: list[MarketRow]) -> set[int]:
@@ -125,6 +137,8 @@ def _glitch_rows(rows: list[MarketRow]) -> set[int]:
             cur, nxt = rows[seq[n]], rows[seq[n + 1]]
             same_player = cur.uuid == nxt.uuid
             if is_sold_out(cur) and not is_sold_out(nxt):
+                if n > 0 and _supported_close(rows[seq[n - 1]], cur):
+                    continue
                 if same_player and nxt.ts - cur.ts <= SOLD_OUT_GLITCH_SECONDS:
                     glitch.add(seq[n])
                 elif n > 0 and nxt.ts - cur.ts <= SOLD_OUT_RESTORED_SECONDS:
@@ -133,7 +147,7 @@ def _glitch_rows(rows: list[MarketRow]) -> set[int]:
                             == (before.key, before.signs, before.count)):
                         glitch.add(seq[n])
             elif (not is_sold_out(cur) and is_sold_out(nxt) and same_player
-                  and nxt.ts - cur.ts <= SAME_MOMENT_SECONDS):
+                  and nxt.ts - cur.ts <= SAME_MOMENT_SECONDS and not _supported_close(cur, nxt)):
                 glitch.add(seq[n])
     return glitch
 
@@ -179,6 +193,17 @@ def latest_states(rows: Iterable[MarketRow], start: int, end: int) -> dict[Barre
     for row in rows:
         if start <= row.ts < end:
             latest[barrel(row)] = row
+    return latest
+
+
+def live_states(rows: Iterable[MarketRow], start: int, end: int,
+                sign_generations: dict[Barrel, tuple[int, int, int]] | None) -> dict[Barrel, MarketRow]:
+    latest = latest_states(rows, start, end)
+    if sign_generations:
+        for place, (ts, order, generation) in sign_generations.items():
+            previous = latest.get(place)
+            if previous is not None and ts < end and (previous.ts, previous.observation_order) < (ts, order) and previous.generation != generation:
+                del latest[place]
     return latest
 
 
@@ -275,8 +300,9 @@ def daily_medians(
     return points
 
 
-def _kpi(rows: list[MarketRow], start: int, end: int, changes: list[tuple[int, Barrel]]) -> dict:
-    latest = {b: r for b, r in latest_states(rows, start, end).items()
+def _kpi(rows: list[MarketRow], start: int, end: int, changes: list[tuple[int, Barrel]],
+         sign_generations: dict[Barrel, tuple[int, int, int]] | None = None) -> dict:
+    latest = {b: r for b, r in live_states(rows, start, end, sign_generations).items()
               if r.item not in CURRENCY_ITEMS and not is_hidden_market_item(r.item, r.variant)
               and not is_gallery_item(r)}
     priced = [r for r in latest.values() if is_goods(r)]
@@ -340,6 +366,7 @@ def _revenue_summary(per_seller: dict[str, float], total: float) -> dict:
 
 def market_stats(
     rows: list[MarketRow], *, now: int, min_reporters: int = 1, max_solo: int = 25, outlier_factor: float = 8.0,
+    sign_generations: dict[Barrel, tuple[int, int, int]] | None = None,
 ) -> dict:
     """Everything /v1/stats returns. Rows: all observations of the last ~34 days in (ts, id) order."""
     week_start, prev_start = now - WEEK, now - 2 * WEEK
@@ -351,13 +378,14 @@ def market_stats(
             if is_gallery_item(r) else r for r in rows]
     sales = estimate_sales(rows)
 
-    cur, prev = _kpi(rows, week_start, end, changes), _kpi(rows, prev_start, week_start, changes)
+    cur = _kpi(rows, week_start, end, changes, sign_generations)
+    prev = _kpi(rows, prev_start, week_start, changes)
     kpi = {}
     for name in ("listings", "sellers", "soldOutPct", "shopsChanged"):
         kpi[name], kpi[name + "Prev"] = cur[name], prev[name]
 
     stock: dict[str, int] = defaultdict(int)
-    for row in latest_states(rows, week_start, end).values():
+    for row in live_states(rows, week_start, end, sign_generations).values():
         if is_goods(row):
             stock[row.key] += row.count
 
@@ -410,6 +438,7 @@ def market_stats(
 def key_analysis(
     rows: list[MarketRow], *, key: str, now: int,
     min_reporters: int = 1, max_solo: int = 25, outlier_factor: float = 8.0,
+    sign_generations: dict[Barrel, tuple[int, int, int]] | None = None,
 ) -> dict:
     """Market indicators of one key. Rows: all observations (any key) at barrels that sold the key,
     covering the last ~34 days, in (ts, id) order."""
@@ -423,7 +452,8 @@ def key_analysis(
     changes = [100 * (b / a - 1) for a, b in zip(medians, medians[1:]) if a > 0]
     volatility = statistics.pstdev(changes) if len(changes) >= 3 else None
 
-    listings = [r for r in latest_states(rows, now - WEEK, now + 1).values() if is_goods(r) and r.key == key]
+    listings = [r for r in live_states(rows, now - WEEK, now + 1, sign_generations).values()
+                if is_goods(r) and r.key == key]
     prices = [r.price for r in listings if r.price is not None]
     spread = None
     if prices and (med := statistics.median(prices)) > 0:

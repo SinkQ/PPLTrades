@@ -169,6 +169,11 @@ public final class TooltipHandler {
             table.add(cells);
         }
         lines.addAll(layout(table));
+        long cachedAge = PriceApi.cachedPricesAgeSeconds();
+        if (cachedAge >= 0) {
+            lines.add(Component.translatable("ppltrades.tooltip.price.cached", TimeText.ago(cachedAge))
+                    .withStyle(ChatFormatting.DARK_GRAY));
+        }
     }
 
     /** "Неделя: мед 4 (3▲) · мин 2 · ср 6 · 3 лот." — без выравнивания, по строке на период. */

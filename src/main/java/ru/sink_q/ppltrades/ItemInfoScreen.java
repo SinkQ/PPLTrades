@@ -54,6 +54,8 @@ public final class ItemInfoScreen extends Screen {
 
     private static final Component PRICES = text("prices");
     private static final Component HISTORY = text("history");
+    private static final Component MARKET = text("market");
+    private static final int MARKET_ROWS = 4;
     private static final List<Component> TAB_LABELS = List.of(PRICES, Component.translatable("ppltrades.comments.lots"),
             Component.translatable("ppltrades.comments.tab"), text("sell.tab"));
     private static final List<Component> LOT_LABELS = List.of(text("col.price"), text("col.count"), text("col.coords"),
@@ -120,7 +122,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private record PricePane(Scroll scroll, Toolbar controls, Table table, int tableY,
-                             Toolbar ranges, int chartY, Data data, List<Point> points) {
+                             int marketY, Toolbar ranges, int chartY, Data data, List<Point> points) {
     }
 
     private record SellText(int x, int y, int color, List<FormattedCharSequence> lines) {
@@ -138,7 +140,9 @@ public final class ItemInfoScreen extends Screen {
     private final Map<Range, TradeScreenButton> rangeButtons = new EnumMap<>(Range.class);
     private final Map<Section, TradeScreenButton> tabButtons = new EnumMap<>(Section.class);
     private List<Listing> listings;
-    private boolean listingsRequested, listingsFailed;
+    private boolean listingsRequested, listingsFailed, listingsPartial;
+    private ItemInfoMarket.Stats market;
+    private boolean marketRequested, marketFailed;
     private int lotOffset, priceOffset, sellOffset;
     private double sellSlider = PriceAdvisor.OPTIMAL_AT;
     private boolean sellDragging;
@@ -231,7 +235,8 @@ public final class ItemInfoScreen extends Screen {
                 view.currency = switch (view.currency) {
                     case DIAMONDS -> PriceCurrency.BLOCKS;
                     case BLOCKS -> PriceCurrency.MIXED;
-                    case MIXED -> PriceCurrency.DIAMONDS;
+                    case MIXED -> PriceCurrency.EXACT;
+                    case EXACT -> PriceCurrency.DIAMONDS;
                 });
         for (Range range : Range.values()) {
             rangeButtons.put(range, addButton(range.label(), null, ButtonStyle.STANDARD, () -> {
@@ -248,6 +253,13 @@ public final class ItemInfoScreen extends Screen {
         if (key != null && !listingsRequested) {
             listingsRequested = true;
             loadListings();
+        }
+        if (key != null && !marketRequested) {
+            marketRequested = true;
+            PriceApi.fetchJson(PriceApi.analysisPath(key), json -> {
+                market = ItemInfoMarket.parse(json);
+                marketFailed = market == null;
+            });
         }
     }
 
@@ -381,7 +393,7 @@ public final class ItemInfoScreen extends Screen {
 
     private void loadListings() {
         listingsFailed = false;
-        PriceApi.fetchJson(PriceApi.listingsPath(key), json -> {
+        PriceApi.fetchListings(key, MAX_LISTINGS, json -> {
             if (json == null) {
                 listingsFailed = true;
                 return;
@@ -418,7 +430,11 @@ public final class ItemInfoScreen extends Screen {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
                 }
             }
+            listingsPartial = !PriceApi.listingsComplete(json) || Json.bool(json, "signListingsPartial");
             out.addAll(signOnlyListings(json, now));
+            // Live pagination may repeat a barrel if its price changes while we page.
+            var places = new java.util.HashSet<List<Object>>();
+            out.removeIf(l -> !places.add(List.of(l.world(), l.dimension(), l.pos())));
             out.sort(java.util.Comparator.comparingDouble(Listing::price));
             listings = List.copyOf(out);
         });
@@ -493,8 +509,11 @@ public final class ItemInfoScreen extends Screen {
         List<Point> points = history == null ? null : history.points();
         Data data = Data.history(key != null, history != null && history.failed(), points == null ? -1 : points.size());
         int chartHeight = data.height(line, CHART_HEIGHT);
-        return new PricePane(new Scroll(clip, chartY + chartHeight, priceOffset), controls, priceTable,
-                tableY, ranges, chartY, data, points);
+        // the market figures sit under the chart, separated by the same 9px as the table above it
+        int marketY = chartY + chartHeight + 9;
+        int contentHeight = key == null ? chartY + chartHeight : marketY + marketHeight(line);
+        return new PricePane(new Scroll(clip, contentHeight, priceOffset), controls, priceTable,
+                tableY, marketY, ranges, chartY, data, points);
     }
 
     private int lotMinimum() {
@@ -574,6 +593,9 @@ public final class ItemInfoScreen extends Screen {
         try {
             drawToolbarTitle(g, PRICES, scroll.place(prices.controls().title()));
             drawPriceTable(g);
+            if (key != null) {
+                drawMarket(g, mouseX, mouseY);
+            }
             drawToolbarTitle(g, HISTORY, scroll.place(prices.ranges().title()));
             if (prices.data().plot()) {
                 drawChart(g, mouseX, mouseY);
@@ -595,6 +617,36 @@ public final class ItemInfoScreen extends Screen {
             g.disableScissor();
         }
         drawThumb(g, scroll);
+    }
+
+    /** Title line plus one row per figure. */
+    private static int marketHeight(int line) {
+        return line + 4 + MARKET_ROWS * (line + 3);
+    }
+
+    private void drawMarket(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+        Scroll scroll = prices.scroll();
+        Rect clip = scroll.clip();
+        int line = font.lineHeight;
+        int top = scroll.y(prices.marketY());
+        g.text(font, TextFit.plain(font, MARKET, clip.width()), clip.x(), top, TEXT, false);
+        int y = top + line + 4;
+        if (market == null) {
+            Component state = text(marketFailed ? "load_failed" : "loading");
+            g.text(font, TextFit.plain(font, state, clip.width()), clip.x(), y, MUTED, false);
+            return;
+        }
+        var figures = ItemInfoMarket.figures(market, System.currentTimeMillis() / 1000, weekMedian());
+        for (ItemInfoMarket.Row row : ItemInfoMarket.rows(figures, view.currency)) {
+            int valueWidth = Math.min(font.width(row.value()), clip.width() * 3 / 5);
+            drawFit(g, row.label(), clip.x() + 3, y, clip.width() - valueWidth - GAP - 3, MUTED);
+            drawCell(g, row.value(), clip.right() - valueWidth - 3, y, valueWidth, true, TEXT);
+            y += line + 3;
+        }
+        Rect block = Rect.edges(clip.x(), top, clip.right(), y);
+        if (block.contains(mouseX, mouseY) && clip.contains(mouseX, mouseY)) {
+            hoverTip = List.of(ItemInfoMarket.tooltip(figures));
+        }
     }
 
     private void drawToolbarTitle(GuiGraphicsExtractor g, Component label, Rect bounds) {
@@ -742,15 +794,19 @@ public final class ItemInfoScreen extends Screen {
         try {
             if (lots.title() && !listingsFailed) {
                 Component count = visibleListings.isEmpty() ? Component.empty()
-                        : Component.literal(Integer.toString(visibleListings.size()));
+                        : Component.literal(Integer.toString(visibleListings.size()) + (listingsPartial ? "+" : ""));
                 int countWidth = font.width(count);
-                g.text(font, TextFit.plain(font, text("listings"), pane.width() - countWidth - GAP),
+                g.text(font, TextFit.plain(font, listingsPartial ? Component.translatable("ppltrades.market.partial") : text("listings"),
+                                pane.width() - countWidth - GAP),
                         pane.x(), pane.y(), TEXT, false);
                 g.text(font, count, pane.right() - countWidth, pane.y(), MUTED, false);
             }
             if (visibleListings.isEmpty()) {
                 Component status = text(key == null ? "key_unavailable" : listingsFailed ? "load_failed"
                         : listings == null ? "loading" : "lots_empty");
+                if (listingsPartial) {
+                    status = Component.translatable("ppltrades.market.partial");
+                }
                 int y = listingsFailed ? retryLotsButton.getBottom() + GAP : pane.y() + font.lineHeight + 6;
                 g.text(font, TextFit.plain(font, status, pane.width()),
                         pane.x(), y, MUTED, false);
@@ -878,6 +934,9 @@ public final class ItemInfoScreen extends Screen {
         int maxStack = stack.getMaxStackSize();
         List<SellText> lines = new ArrayList<>();
         int y = wrapSellText(lines, text("sell.title"), 0, 0, w, TEXT);
+        if (listingsPartial) {
+            y = wrapSellText(lines, Component.translatable("ppltrades.market.partial"), 0, y + GAP, w, MUTED);
+        }
         var anchors = sellAnchors();
         var quote = PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
         if (quote == null) {

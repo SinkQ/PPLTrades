@@ -7,6 +7,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable, NamedTuple
 
+MAX_UPDATE_ROWS = 50_000
+MAX_UPDATE_POINTS = 2_000
+MAX_UPDATE_WORK = 1_000_000
+
+
+class HistoryLimit(ValueError):
+    """An exact event series exceeded its resource budget; do not return a partial series."""
+
+
 WINDOWS: dict[str, int] = {"hour": 3600, "day": 86400, "week": 604800}
 
 # Валюта сервера: в бочках-магазинах это оплата покупателей, а не товар — в статистику не идёт.
@@ -23,6 +32,13 @@ class PriceRow(NamedTuple):
     item: str
     price: float | None
     state: str = ""  # sign texts (signs_json): changes when the price or the owner changes
+    sample: bool = True  # close observations affect current state, not independent price witnesses
+    terms_price: float | None = None  # resolved terms can change without a sign edit (e.g. "slot")
+    generation: int = 0
+
+
+def _state(row: PriceRow) -> tuple[str, str, float | None, int]:
+    return row.item, row.state, row.terms_price, row.generation
 
 
 def current_state(rows: Iterable[PriceRow]) -> list[PriceRow]:
@@ -34,12 +50,19 @@ def current_state(rows: Iterable[PriceRow]) -> list[PriceRow]:
     Rows must include unparsed observations (price None) so that an unreadable new sign also
     supersedes the old listing.
     """
-    rows = list(rows)
-    latest: dict[tuple, PriceRow] = {}
-    for row in sorted(rows, key=lambda r: r.ts):
-        latest[(row.dimension, row.x, row.y, row.z)] = row
-    return [r for r in rows
-            if (last := latest[(r.dimension, r.x, r.y, r.z)]).item == r.item and last.state == r.state]
+    current: dict[tuple, tuple[str, str, float | None, int]] = {}
+    ended: set[tuple] = set()
+    kept = []
+    for row in reversed(sorted(rows, key=lambda r: r.ts)):
+        place = row.dimension, row.x, row.y, row.z
+        if place in ended:
+            continue
+        state = _state(row)
+        if current.setdefault(place, state) == state:
+            kept.append(row)
+        else:
+            ended.add(place)  # a return to the same sign is a new offer generation
+    return kept[::-1]
 
 
 @dataclass
@@ -58,6 +81,8 @@ def _listings(rows: list[PriceRow]) -> list[_Listing]:
     # Latest price per (listing, reporter); rows are processed in ts order.
     latest: dict[tuple, dict[str, tuple[int, float]]] = defaultdict(dict)
     for row in sorted(rows, key=lambda r: r.ts):
+        if not row.sample:
+            continue
         key = (row.dimension, row.x, row.y, row.z, row.item)
         latest[key][row.uuid] = (row.ts, row.price)  # type: ignore[assignment]
     result = []
@@ -175,6 +200,16 @@ def history_updates(
     rolling window is maintained per barrel so each event only rebuilds the contribution of
     barrels whose active rows changed; the existing listing and summary rules remain authoritative.
     """
+    if len(rows) > MAX_UPDATE_ROWS:
+        raise HistoryLimit("too many observations")
+    work = 0
+
+    def spend(rows_touched: int) -> None:
+        nonlocal work
+        work += rows_touched
+        if work > MAX_UPDATE_WORK:
+            raise HistoryLimit("too much work for exact event history")
+
     span, _, lookback = HISTORY_RANGES[range_name]
     start = now - span
     ordered = sorted(
@@ -209,29 +244,28 @@ def history_updates(
         barrel: tuple[str, int, int, int],
     ) -> tuple[_Listing | None, tuple[int, int] | None]:
         bucket = active.get(barrel, {})
-        active_rows = list(bucket.values())
-        state_rows = current_state(active_rows)
-        target_rows = [
-            row for row in state_rows
-            if row.item == key and row.item not in CURRENCY_ITEMS and row.price is not None
-        ]
-        listings = [listing for listing in _listings(target_rows)
-                    if len(listing.reporters) >= min_reporters]
-        if not listings:
+        if not bucket:
             return None, None
-
-        # _listings keeps insertion order from its ts-stable input. Reproduce that order across
-        # per-barrel caches with the first currently eligible observation's timestamp and DB row
-        # order (the input index preserves the query's ORDER BY ts, id tie-break).
-        latest_id = next(reversed(bucket))
-        latest = row_by_id[latest_id]
-        first_observation = min(
-            (row.ts, row_id)
-            for row_id, row in bucket.items()
-            if row.item == latest.item and row.state == latest.state
-            and row.item == key and row.price is not None and row.item not in CURRENCY_ITEMS
-        )
-        return listings[0], first_observation
+        latest = next(reversed(bucket.values()))
+        if latest.item != key or key in CURRENCY_ITEMS:
+            return None, None
+        # A re-created offer cannot inherit the prior generation's witnesses.
+        targets = []
+        state = _state(latest)
+        first_id = -1
+        for row_id, row in reversed(bucket.items()):
+            spend(1)
+            if _state(row) != state:
+                break
+            if row.price is not None and row.sample:
+                first_id = row_id
+                targets.append(row)
+        if not targets:
+            return None, None
+        listings = _listings(targets[::-1])
+        if not listings or len(listings[0].reporters) < min_reporters:
+            return None, None
+        return listings[0], (row_by_id[first_id].ts, first_id)
 
     def contribution_key(listing: _Listing | None) -> tuple | None:
         if listing is None:
@@ -239,6 +273,7 @@ def history_updates(
         return listing.item, listing.price, frozenset(listing.reporters), listing.last_ts
 
     def summarize() -> dict | None:
+        spend(len(per_barrel))
         ordered_listings = [
             per_barrel[barrel]
             for barrel in sorted(per_barrel, key=per_barrel_order.__getitem__)
@@ -310,6 +345,8 @@ def history_updates(
         if boundary or updates or (expired_any and contribution_changed):
             summary = summarize()
             if boundary or updates or summary != last_summary:
+                if len(points) >= MAX_UPDATE_POINTS:
+                    raise HistoryLimit("too many points")
                 if summary is None:
                     points.append({"t": t, "min": None, "avg": None, "median": None, "n": 0,
                                    "updates": updates})

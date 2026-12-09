@@ -93,22 +93,21 @@ def test_opened_barrel_replaces_the_sign_scan(client: TestClient) -> None:
 
 def test_new_sign_after_the_last_opening_is_shown(client: TestClient) -> None:
     client.post("/v1/reports", json=report(), headers=token())
-    # A scan in the same second counts as older than the report (ts >= ts): bump the report back in time.
-    db = client.app.state.db
-    with db._lock:
-        db._conn.execute("UPDATE reports SET ts=ts-60")
     client.post("/v1/sign-scans", json=scans(scan(sign=["Редстоун", "1 ст - 1 алм", "", "MrGrand434"])),
                 headers=token())
     data = listings(client)
     [lot] = data["signListings"]
     assert lot["price"] == pytest.approx(1 / 64)
     assert data["listings"] == []
+    db = client.app.state.db
     with db._lock:
         assert db._conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 1
-    # the same text as the opened barrel: the opened state already tells more
+    # Returning to the original text starts a new offer generation, without old stock.
     client.post("/v1/sign-scans", json=scans(scan()), headers=token())
     data = listings(client)
-    assert "signListings" not in data and data["listings"][0]["count"] == 1280
+    assert data["listings"] == [] and data["signListings"][0]["stockUnknown"]
+    client.post("/v1/reports", json=report(), headers=token())
+    assert listings(client)["listings"][0]["count"] == 1280
 
 
 def test_stale_report_is_filtered_before_pagination_even_after_product_changes(client: TestClient) -> None:

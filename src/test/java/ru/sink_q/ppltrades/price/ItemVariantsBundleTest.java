@@ -70,6 +70,62 @@ public final class ItemVariantsBundleTest {
         if (ItemVariants.isShulkerBox(plain) || ItemVariants.sellableStacks(plain).getFirst() != plain) {
             throw new AssertionError("Ordinary items are sold as themselves");
         }
+        checkShulkerSlotLayout();
+    }
+
+    /** The seller's barrel preview carries what each shulker holds, keyed like the price report. */
+    private static void checkShulkerSlotLayout() {
+        DataComponentMap stackable = DataComponentMap.builder().set(DataComponents.MAX_STACK_SIZE, 64).build();
+        List<Item> goods = List.of(Items.GOLDEN_CARROT, Items.STONE, Items.DIRT, Items.SAND, Items.GRAVEL);
+        for (Item item : goods) {
+            item.builtInRegistryHolder().bindComponents(stackable);
+        }
+        Items.DYED_SHULKER_BOX.yellow().builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+
+        // "ШАЛКЕР НЕ ЗАБИРАТЬ": a renamed box with 15 stacks of golden carrots
+        ItemStack carrots = new ItemStack(Items.DYED_SHULKER_BOX.yellow());
+        carrots.set(DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("ШАЛКЕР НЕ ЗАБИРАТЬ"));
+        java.util.List<ItemStack> inside = new java.util.ArrayList<>();
+        for (int i = 0; i < 15; i++) {
+            inside.add(new ItemStack(Items.GOLDEN_CARROT, 64));
+        }
+        carrots.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(inside));
+        var summary = ItemVariants.shulkerSummary(carrots);
+        if (summary == null || summary.items().size() != 1 || summary.more() != 0
+                || !summary.items().getFirst().equals(new ItemVariants.ShulkerItem("golden_carrot", null, 960))) {
+            throw new AssertionError("Shulker goods must be summed by report key: " + summary);
+        }
+
+        // more distinct goods than the summary keeps: the rest is counted in "more", largest first
+        ItemStack mixed = new ItemStack(Items.SHULKER_BOX);
+        mixed.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(
+                new ItemStack(Items.STONE, 5), new ItemStack(Items.DIRT, 40), new ItemStack(Items.SAND, 30),
+                new ItemStack(Items.GRAVEL, 20), new ItemStack(Items.GOLDEN_CARROT, 10), new ItemStack(Items.DIRT, 2))));
+        var mixedSummary = ItemVariants.shulkerSummary(mixed);
+        if (mixedSummary.items().size() != ItemVariants.MAX_SHULKER_SUMMARY || mixedSummary.more() != 5
+                || !mixedSummary.items().getFirst().equals(new ItemVariants.ShulkerItem("dirt", null, 42))) {
+            throw new AssertionError("Shulker summary must be bounded and ordered: " + mixedSummary);
+        }
+
+        ItemStack emptyBox = new ItemStack(Items.SHULKER_BOX);
+        emptyBox.set(DataComponents.CONTAINER, ItemContainerContents.EMPTY);
+        if (ItemVariants.shulkerSummary(emptyBox) == null || !ItemVariants.shulkerSummary(emptyBox).isEmpty()) {
+            throw new AssertionError("An empty box is known to be empty");
+        }
+        if (ItemVariants.shulkerSummary(new ItemStack(Items.SHULKER_BOX)) != null
+                || ItemVariants.shulkerSummary(new ItemStack(Items.STONE)) != null) {
+            throw new AssertionError("Unknown contents and ordinary items have no summary");
+        }
+
+        var container = new net.minecraft.world.SimpleContainer(27);
+        container.setItem(0, new ItemStack(Items.GOLDEN_CARROT, 64));
+        container.setItem(4, carrots);
+        container.setItem(5, emptyBox);
+        var slots = BarrelCollector.slots(container);
+        String expected = "[{\"slot\":0,\"item\":\"golden_carrot\",\"count\":64},"
+                + "{\"slot\":4,\"item\":\"yellow_shulker_box\",\"count\":1,\"contents\":[{\"item\":\"golden_carrot\",\"count\":960}]},"
+                + "{\"slot\":5,\"item\":\"shulker_box\",\"count\":1,\"contents\":[]}]";
+        check(expected, slots.toString(), "slot layout");
     }
 
     private static void checkMapBundle(Item item) {

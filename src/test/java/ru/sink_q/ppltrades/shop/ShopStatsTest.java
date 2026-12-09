@@ -14,7 +14,32 @@ public final class ShopStatsTest {
         forecastsSellOut();
         comparesSalesBeforeAndAfterUndercut();
         tooRecentUndercutIsNotCompared();
+        parsesShulkerContents();
         System.out.println("ShopStatsTest: OK");
+    }
+
+    /** Missing contents = unknown (old rows), [] = empty box; junk entries are skipped and bounded. */
+    private static void parsesShulkerContents() {
+        String json = "{\"barrels\":[{\"item\":\"golden_carrot\",\"dimension\":\"minecraft:overworld\",\"x\":1,\"y\":2,\"z\":3,"
+                + "\"slots\":[{\"slot\":0,\"item\":\"golden_carrot\",\"count\":64},"
+                + "{\"slot\":4,\"item\":\"yellow_shulker_box\",\"count\":1,\"contents\":[{\"item\":\"golden_carrot\",\"count\":960}]},"
+                + "{\"slot\":5,\"item\":\"shulker_box\",\"count\":1,\"contents\":[]},"
+                + "{\"slot\":6,\"item\":\"red_shulker_box\",\"count\":1,\"contentsMore\":7,\"contents\":["
+                + "{\"item\":\"enchanted_book\",\"variant\":\"mending=1\",\"count\":3},{\"count\":5},\"x\",{\"item\":\"dirt\",\"count\":0},"
+                + "{\"item\":\"dirt\",\"count\":999999}]}]}]}";
+        var slots = ShopData.overview(com.google.gson.JsonParser.parseString(json).getAsJsonObject()).barrels().getFirst().slots();
+        assertNull(slots.get(0).contents());
+        assertEquals(0, slots.get(0).contentsTotal());
+        assertEquals(java.util.List.of(new ShopData.Content("golden_carrot", "", 960)), slots.get(1).contents());
+        assertEquals(960, slots.get(1).contentsTotal());
+        assertEquals(java.util.List.of(), slots.get(2).contents());
+        assertEquals(java.util.List.of(new ShopData.Content("enchanted_book", "mending=1", 3),
+                new ShopData.Content("dirt", "", ShopData.MAX_CONTENT_COUNT)), slots.get(3).contents());
+        assertEquals(7, slots.get(3).contentsMore());
+        assertEquals("960", ShopText.compactCount(960));
+        assertEquals("1.7k", ShopText.compactCount(1728));
+        assertEquals("2k", ShopText.compactCount(2000));
+        assertEquals("12k", ShopText.compactCount(12_345));
     }
 
     private static void assertEquals(Object expected, Object actual) {

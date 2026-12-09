@@ -6,10 +6,12 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from typing import Any, Callable
 
 from .market import MarketRow, is_hidden_market_item
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, resolve_offer
+from .observations import RETRY_SECONDS, advance_public, capture_ms, place_of, reserve_order
 from .parser import parse_actual_offer, shulker_size
 from .stats import PriceRow
 
@@ -35,11 +37,71 @@ CREATE TABLE IF NOT EXISTS reports (
     price_per_item REAL NULL,
     parse_error TEXT NULL,
     mod_version TEXT NOT NULL,
-    map_preview TEXT NULL DEFAULT NULL
+    map_preview TEXT NULL DEFAULT NULL,
+    slot_size INTEGER NULL,
+    phase TEXT NOT NULL DEFAULT 'legacy',
+    payment INTEGER NULL,
+    observation_order INTEGER NOT NULL DEFAULT 0,
+    capture_ms INTEGER NULL,
+    verified_close INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_reports_ts ON reports(ts);
 CREATE INDEX IF NOT EXISTS idx_reports_uuid_ts ON reports(uuid, ts);
-CREATE INDEX IF NOT EXISTS idx_reports_item ON reports(item);
+CREATE TABLE IF NOT EXISTS sign_scans (
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT '',
+    max_stack INTEGER NOT NULL,
+    signs_json TEXT NOT NULL,
+    price_per_item REAL NOT NULL,
+    ts INTEGER NOT NULL,
+    uuid TEXT NOT NULL,
+    observation_order INTEGER NOT NULL DEFAULT 0,
+    capture_ms INTEGER NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (dimension, world, x, y, z)
+);
+CREATE INDEX IF NOT EXISTS idx_sign_scans_key ON sign_scans(item, variant, ts);
+CREATE INDEX IF NOT EXISTS idx_sign_scans_ts ON sign_scans(ts);
+-- Keep exact acknowledgments for durable outbox retries (including history-only and duplicate reports).
+CREATE TABLE IF NOT EXISTS report_receipts (
+    reporter_uuid TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    expires_at INTEGER NULL,
+    opened_place TEXT NULL,
+    opened_payment INTEGER NULL,
+    opened_capture_ms INTEGER NULL,
+    PRIMARY KEY (reporter_uuid, observation_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS observation_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+INSERT OR IGNORE INTO observation_meta VALUES ('order',0),('pruned_at',0);
+CREATE TABLE IF NOT EXISTS public_offers (
+    dimension TEXT NOT NULL, world TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+    ts INTEGER NOT NULL, observation_order INTEGER NOT NULL, uuid TEXT NOT NULL, capture_ms INTEGER,
+    capture_scope TEXT, estimated_ms INTEGER NOT NULL, generation INTEGER NOT NULL,
+    item TEXT NOT NULL, variant TEXT NOT NULL, signs_json TEXT NOT NULL, price_per_item REAL,
+    PRIMARY KEY (dimension, world, x, y, z)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_public_offers_ts ON public_offers(ts);
+CREATE TABLE IF NOT EXISTS public_capture_clocks (
+    dimension TEXT NOT NULL, world TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+    uuid TEXT NOT NULL, scope TEXT NOT NULL, ts INTEGER NOT NULL, capture_ms INTEGER NOT NULL,
+    PRIMARY KEY (dimension,world,x,y,z,uuid,scope)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_public_capture_clocks_ts ON public_capture_clocks(ts);
+-- Only sign changes that start a generation are needed in price history. Never a price sample.
+CREATE TABLE IF NOT EXISTS sign_boundaries (
+    dimension TEXT NOT NULL, world TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL,
+    ts INTEGER NOT NULL, observation_order INTEGER NOT NULL, uuid TEXT NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY (dimension,world,x,y,z,observation_order)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sign_boundaries_ts ON sign_boundaries(ts);
+CREATE INDEX IF NOT EXISTS idx_sign_boundaries_place ON sign_boundaries(dimension,world,x,y,z,ts);
 CREATE TABLE IF NOT EXISTS bans (
     uuid TEXT PRIMARY KEY,
     reason TEXT NOT NULL,
@@ -115,6 +177,20 @@ INSERT INTO portfolio_assets (id, name, name_en, kind, market_key)
 """
 
 
+def _slot_size(candidates_json: str, item: str, variant: str) -> int | None:
+    if candidates_json:
+        try:
+            candidates = json.loads(candidates_json)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(candidates, list):
+            matching = [c.get("slotSize") for c in candidates if isinstance(c, dict)
+                        and c.get("item") == item and c.get("variant", "") == variant]
+            if len(matching) == 1 and type(matching[0]) is int:
+                return matching[0]
+    return None
+
+
 class Database:
     def __init__(self, path: str, trading_worlds: tuple[str, ...] = ()) -> None:
         # Public statistics only use these worlds (plus legacy rows without a world id).
@@ -131,6 +207,16 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
             self._migrate()
+
+        try:
+            self._tx(self._migrate_observations, immediate=True)
+            with self._lock:
+                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_item_variant_ts ON reports(item, variant, ts)")
+                self._conn.execute("DROP INDEX IF EXISTS idx_reports_place_ts")
+                self._conn.execute("DROP INDEX IF EXISTS idx_reports_item")
+        except BaseException:
+            self._conn.close()
+            raise
 
     def _migrate(self) -> None:
         if "reporter_nickname" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(comment_reports)")}:
@@ -149,10 +235,86 @@ class Database:
             self._conn.execute("ALTER TABLE reports ADD COLUMN world TEXT NOT NULL DEFAULT ''")
         if "map_preview" not in columns:
             self._conn.execute("ALTER TABLE reports ADD COLUMN map_preview TEXT NULL DEFAULT NULL")
+        if "slot_size" not in columns:
+            self._conn.execute("ALTER TABLE reports ADD COLUMN slot_size INTEGER NULL")
+        if "phase" not in columns:
+            self._conn.execute("ALTER TABLE reports ADD COLUMN phase TEXT NOT NULL DEFAULT 'legacy'")
+        if "payment" not in columns:
+            self._conn.execute("ALTER TABLE reports ADD COLUMN payment INTEGER NULL")
         if "ip" in columns:
             # IP addresses are not stored anymore (rate limits by IP live only in memory)
             self._conn.execute("ALTER TABLE reports DROP COLUMN ip")
             self._conn.execute("VACUUM")  # physically remove the old values from the file
+
+    @staticmethod
+    def _migrate_observations(conn: sqlite3.Connection) -> None:
+        additions = {
+            "reports": (("observation_order", "INTEGER NOT NULL DEFAULT 0"), ("capture_ms", "INTEGER"),
+                        ("verified_close", "INTEGER NOT NULL DEFAULT 0"), ("generation", "INTEGER NOT NULL DEFAULT 0")),
+            "sign_scans": (("observation_order", "INTEGER NOT NULL DEFAULT 0"), ("capture_ms", "INTEGER"),
+                           ("generation", "INTEGER NOT NULL DEFAULT 0")),
+            "report_receipts": (("expires_at", "INTEGER"), ("opened_place", "TEXT"), ("opened_payment", "INTEGER"),
+                                ("opened_capture_ms", "INTEGER")),
+        }
+        for table, fields in additions.items():
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for field, declaration in fields:
+                if field not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {field} {declaration}")
+        if not conn.execute("SELECT 1 FROM observation_meta WHERE key='delivery_migrated'").fetchone():
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shop_ingestions'").fetchone():
+                conn.execute("INSERT OR IGNORE INTO report_receipts(reporter_uuid,observation_id) "
+                             "SELECT reporter_uuid,substr(token,4) FROM shop_ingestions WHERE token GLOB 'id:*'")
+                # Consume the old source in the very same transaction: it must never reimport pruned receipts.
+                conn.execute("DELETE FROM shop_ingestions WHERE token GLOB 'id:*'")
+            conn.create_function("legacy_capture_ms", 1, capture_ms, deterministic=True)
+            conn.execute("UPDATE report_receipts SET expires_at=legacy_capture_ms("
+                         "CASE WHEN observation_id GLOB 'scan:*' THEN substr(observation_id,6) ELSE observation_id END"
+                         ")/1000+? WHERE expires_at IS NULL AND (observation_id GLOB 'v2-*' OR observation_id GLOB 'scan:v2-*')",
+                         (RETRY_SECONDS,))
+            conn.execute("DELETE FROM report_receipts WHERE expires_at<=(SELECT value FROM observation_meta WHERE key='pruned_at')")
+            conn.execute("INSERT INTO observation_meta VALUES ('delivery_migrated',1)")
+        if not conn.execute("SELECT 1 FROM observation_meta WHERE key='opaque_expiry_migrated'").fetchone():
+            # Opaque (untimed) receipts have no capture time; their dedupe window starts now.
+            conn.execute("UPDATE report_receipts SET expires_at=? WHERE expires_at IS NULL",
+                         (int(time.time()) + RETRY_SECONDS,))
+            conn.execute("DELETE FROM observation_meta WHERE key='legacy_count'")
+            conn.execute("INSERT INTO observation_meta VALUES ('opaque_expiry_migrated',1)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_expiry ON report_receipts(expires_at) WHERE expires_at IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_open ON report_receipts(reporter_uuid,opened_place) "
+                     "WHERE opened_place IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_place_order ON reports"
+                     "(dimension, world, x, y, z, ts, observation_order, id)")
+        if not conn.execute("SELECT 1 FROM observation_meta WHERE key='offers_migrated'").fetchone():
+            # Negative generations cannot collide with new receipt order. Reconstruct the surviving
+            # inventory history; an old latest sign is conservatively its own generation (zero).
+            conn.execute("""WITH previous AS (
+                SELECT id, dimension,world,x,y,z,ts,observation_order,
+                       CASE WHEN (item IS LAG(item) OVER w AND variant IS LAG(variant) OVER w
+                              AND signs_json IS LAG(signs_json) OVER w
+                              AND price_per_item IS LAG(price_per_item) OVER w) THEN 0 ELSE 1 END AS boundary
+                FROM reports WINDOW w AS (PARTITION BY dimension,world,x,y,z ORDER BY ts,observation_order,id)
+            ), grouped AS (
+                SELECT *, SUM(boundary) OVER (PARTITION BY dimension,world,x,y,z ORDER BY ts,observation_order,id) AS grp
+                FROM previous
+            ), generations AS MATERIALIZED (
+                SELECT id, -FIRST_VALUE(id) OVER (PARTITION BY dimension,world,x,y,z,grp ORDER BY ts,observation_order,id) AS g
+                FROM grouped
+            ) UPDATE reports SET generation=generations.g FROM generations WHERE reports.id=generations.id""")
+            conn.execute("INSERT OR IGNORE INTO sign_boundaries SELECT dimension,world,x,y,z,ts,observation_order,uuid,0 "
+                         "FROM sign_scans")
+            clocks = {row[1] for row in conn.execute("PRAGMA table_info(shop_observation_clock)")}
+            if {"reporter_uuid", "capture_ms", "observation_order"} <= clocks:
+                # On old builds this clock also captured deduplicated opens. Import only
+                # ordering evidence corroborated by public inventory, not seller state/terms.
+                conn.execute("""INSERT OR IGNORE INTO public_capture_clocks
+                    SELECT c.dimension,c.world,c.x,c.y,c.z,c.reporter_uuid,'',c.observed_at,c.capture_ms
+                    FROM shop_observation_clock c WHERE c.capture_ms IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM reports r WHERE r.dimension=c.dimension AND r.world=c.world
+                        AND r.x=c.x AND r.y=c.y AND r.z=c.z AND r.ts=c.observed_at
+                        AND r.uuid=c.reporter_uuid AND r.observation_order<=c.observation_order
+                        AND r.uuid NOT IN (SELECT uuid FROM bans))""")
+            conn.execute("INSERT INTO observation_meta VALUES ('offers_migrated',1)")
 
     def close(self) -> None:
         with self._lock:
@@ -172,17 +334,19 @@ class Database:
             self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             try:
                 result = fn(self._conn)
+                self._conn.execute("COMMIT")
+                return result
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
-            self._conn.execute("COMMIT")
-            return result
 
     # --- reports -------------------------------------------------------------
 
     def insert_reports(
         self, rows: list[dict[str, Any]], duplicate_window: int, *,
         connection: sqlite3.Connection | None = None,
+        changed_keys: set[tuple[str, str]] | None = None,
     ) -> tuple[int, int, int]:
         """Insert rows unless duplicate. Returns (accepted, duplicates, unparsed).
 
@@ -192,57 +356,92 @@ class Database:
 
         def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
             accepted = duplicates = unparsed = 0
-            for r in rows:
+            for received in rows:
+                r = dict(received)
+                if r.get("observation_order") is None:
+                    r["observation_order"] = reserve_order(conn)
+                order = r["observation_order"]
+                place = place_of(r)
+                generation = r["generation"] if "generation" in r else advance_public(conn, r)
+                if generation is None:
+                    continue
+                variant = r.get("variant", "")
+                slot_size = _slot_size(r.get("candidates_json", ""), r["item"], variant)
+                state = (r["item"], variant, r["signs_json"], r["count"], r["max_stack"],
+                         r["price_per_item"], r["parse_error"], slot_size)
+                # A stock-only close is not an earlier price witness for a later open.
+                sample = r.get("phase") != "close" or r["item"] == EMPTY_ITEM
                 duplicate_row = conn.execute(
-                    "SELECT id FROM reports WHERE uuid=? AND ts>=? AND dimension=? AND world=? AND x=? "
-                    "AND y=? AND z=? AND item=? AND variant=? AND signs_json=? "
-                    "ORDER BY ts DESC, id DESC LIMIT 1",
-                    (r["uuid"], r["ts"] - duplicate_window, r["dimension"], r.get("world", ""), r["x"], r["y"],
-                     r["z"], r["item"], r.get("variant", ""), r["signs_json"]),
+                    "SELECT id FROM reports WHERE uuid=? AND ts BETWEEN ? AND ? "
+                    "AND dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
+                    "AND signs_json=? AND count=? AND max_stack=? AND price_per_item IS ? AND parse_error IS ? "
+                    "AND slot_size IS ? AND generation=? AND (NOT ? OR phase<>'close' OR item='air') "
+                    "ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
+                    (r["uuid"], r["ts"] - duplicate_window, r["ts"], *place, *state, generation, sample),
                 ).fetchone()
-                # ...and only while the barrel is still in that state: stocked -> empty -> stocked again
-                # within the window must be recorded, otherwise the barrel would stay "empty"
                 dup = duplicate_row is not None
                 if dup:
                     last = conn.execute(
-                        "SELECT item, variant, signs_json FROM reports WHERE dimension=? AND world=? AND x=? "
-                        "AND y=? AND z=? AND uuid NOT IN (SELECT uuid FROM bans) "
-                        "ORDER BY ts DESC, id DESC LIMIT 1",
-                        (r["dimension"], r.get("world", ""), r["x"], r["y"], r["z"]),
+                        "SELECT item, variant, signs_json, count, max_stack, price_per_item, parse_error, slot_size, ts, observation_order "
+                        "FROM reports WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND ts<=? "
+                        "AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
+                        (*place, r["ts"]),
                     ).fetchone()
-                    dup = last is None or tuple(last) == (r["item"], r.get("variant", ""), r["signs_json"])
+                    dup = last is None or tuple(last)[:-2] == state
+                # A stock-only close does not increment the API's historic price-report counters.
                 if dup:
-                    duplicates += 1
+                    duplicates += int(sample)
                     # Do not count a preview-only refresh as a new observation, but
                     # retain it on the exact same observation if the old client
                     # report had no preview. Current-state listing selection still
                     # decides whether that observation is current.
                     if r.get("map_preview") is not None:
-                        conn.execute(
+                        updated = conn.execute(
                             "UPDATE reports SET map_preview=? WHERE id=? AND map_preview IS NULL",
                             (r["map_preview"], duplicate_row["id"]),
-                        )
+                        ).rowcount
+                        if updated and changed_keys is not None:
+                            changed_keys.add((r["item"], variant))
                     continue
+                if changed_keys is not None:
+                    self.add_listing_keys(conn, place, changed_keys)
+                    changed_keys.add((r["item"], variant))
                 conn.execute(
                     "INSERT INTO reports (ts, uuid, name, server, world, dimension, x, y, z, item, "
                     "variant, candidates_json, count, max_stack, distinct_items, signs_json, price_per_item, "
-                    "parse_error, mod_version, map_preview) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "parse_error, mod_version, map_preview, slot_size, phase, payment, observation_order,capture_ms,verified_close,generation) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (r["ts"], r["uuid"], r["name"], r["server"], r.get("world", ""), r["dimension"],
                      r["x"], r["y"], r["z"], r["item"], r.get("variant", ""), r.get("candidates_json", ""),
                      r["count"],
                      r["max_stack"], r["distinct_items"], r["signs_json"], r["price_per_item"],
-                     r["parse_error"], r["mod_version"], r.get("map_preview")),
+                     r["parse_error"], r["mod_version"], r.get("map_preview"), slot_size,
+                     r.get("phase", "legacy"), r.get("payment"), order, r.get("capture_ms"),
+                     int(r.get("verified_close", False)), generation),
                 )
-                accepted += 1
+                accepted += int(sample)
                 if r["price_per_item"] is None:
-                    unparsed += 1
+                    unparsed += int(sample)
             return accepted, duplicates, unparsed
 
         return run(connection) if connection is not None else self._tx(run)
 
+    @staticmethod
+    def add_listing_keys(conn: sqlite3.Connection, place: tuple, keys: set[tuple[str, str]]) -> None:
+        """The stock key and sign key displaced by the next observation at this place."""
+        where = " WHERE dimension=? AND world=? AND x=? AND y=? AND z=?"
+        stocked = conn.execute("SELECT item,variant FROM reports" + where +
+                               " AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC,observation_order DESC,id DESC LIMIT 1",
+                               place).fetchone()
+        sign = conn.execute("SELECT item,variant FROM sign_scans" + where, place).fetchone()
+        for previous in (stocked, sign):
+            if previous is not None:
+                keys.add((previous[0], previous[1]))
+
     # stats key: "enchanted_book@sharpness=1" for items with a variant, else the item id
     _KEY_SQL = "CASE WHEN variant='' THEN item ELSE item || '@' || variant END"
     # Keep hidden observations as barrel state changes, but do not expose their prices.
+    _PRICE_WITNESS_SQL = "phase<>'close'"
     _HIDDEN_MARKET_SQL = ("((item='bundle' AND variant<>'map_art') OR item GLOB '*_bundle' "
                           "OR item='shulker_box' OR item GLOB '*_shulker_box')")
     _PUBLIC_PRICE_SQL = f"CASE WHEN {_HIDDEN_MARKET_SQL} THEN NULL ELSE price_per_item END"
@@ -258,45 +457,48 @@ class Database:
         marks = ",".join("?" * len(self.trading_worlds))
         return f" AND ({col} IN ({marks}) OR {col}='')", list(self.trading_worlds)
 
-    def price_rows_since(self, since: int) -> list[PriceRow]:
-        """All observations (also unparsed ones: they define a barrel's current state too)."""
+    def _price_rows(self, since: int, key: tuple[str, str] | None = None,
+                    max_rows: int | None = None) -> list[PriceRow]:
         where, params = self._world_filter()
+        places = (" AND (dimension,world,x,y,z) IN (SELECT dimension,world,x,y,z FROM reports "
+                  "WHERE item=? AND variant=? AND ts>=?)") if key is not None else ""
+        args = (since, *params, *((*key, since) if key is not None else ()))
+        sql = (
+            f"SELECT ts, uuid, {self._PLACE_SQL}, x,y,z, {self._KEY_SQL}, {self._PUBLIC_PRICE_SQL}, "
+            f"signs_json, {self._PRICE_WITNESS_SQL}, price_per_item, generation, observation_order, id "
+            f"FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}{places} "
+            "UNION ALL "
+            f"SELECT ts,uuid,{self._PLACE_SQL},x,y,z,'',NULL,'',0,NULL,generation,observation_order,0 "
+            f"FROM sign_boundaries WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}{places}"
+        )
         with self._lock:
-            cur = self._conn.execute(
-                f"SELECT ts, uuid, {self._PLACE_SQL}, x, y, z, {self._KEY_SQL}, {self._PUBLIC_PRICE_SQL}, signs_json "
-                f"FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where} "
-                "ORDER BY ts, id",  # stats sort stably by ts: same-second reports keep insert order
-                (since, *params),
-            )
-            return [PriceRow(*row) for row in cur.fetchall()]
+            if max_rows is None:
+                rows = self._conn.execute(sql + " ORDER BY ts, observation_order, id", (*args, *args)).fetchall()
+            else:
+                rows = self._conn.execute(sql + " LIMIT ?", (*args, *args, max_rows)).fetchall()
+        if max_rows is not None and len(rows) < max_rows:
+            rows.sort(key=lambda r: (r[0], r[-2], r[-1]))
+        return [PriceRow(*row[:-2]) for row in rows]
 
-    def price_rows_for_key(self, item: str, variant: str, since: int) -> list[PriceRow]:
-        """All observations at barrels that sold this key since `since` (any item: needed for
-        current_state, which drops a listing once the barrel sells something else)."""
-        where, params = self._world_filter()
-        with self._lock:
-            cur = self._conn.execute(
-                f"SELECT ts, uuid, {self._PLACE_SQL}, x, y, z, {self._KEY_SQL}, {self._PUBLIC_PRICE_SQL}, signs_json "
-                f"FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where} "
-                "AND (dimension, world, x, y, z) IN (SELECT dimension, world, x, y, z FROM reports "
-                "WHERE item=? AND variant=? AND ts>=?) ORDER BY ts, id",
-                (since, *params, item, variant, since),
-            )
-            return [PriceRow(*row) for row in cur.fetchall()]
+    def price_rows_since(self, since: int) -> list[PriceRow]:
+        return self._price_rows(since)
+
+    def price_rows_for_key(self, item: str, variant: str, since: int, *, max_rows: int | None = None) -> list[PriceRow]:
+        return self._price_rows(since, (item, variant), max_rows)
 
     def market_rows_since(self, since: int, item: str | None = None, variant: str = "") -> list[MarketRow]:
         """All observations since `since` with counts and signs (market statistics). With `item`, only
         barrels that sold this item/variant since then (all their observations: the state matters)."""
         where, params = self._world_filter()
         sql = (f"SELECT ts, uuid, {self._PLACE_SQL}, x, y, z, {self._KEY_SQL}, item, variant, {self._PUBLIC_PRICE_SQL}, "
-               f"count, signs_json FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}")
+               f"count, signs_json, phase, payment, observation_order, verified_close, generation FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}")
         args: list[Any] = [since, *params]
         if item is not None:
             sql += (" AND (dimension, world, x, y, z) IN (SELECT dimension, world, x, y, z FROM reports "
                     "WHERE item=? AND variant=? AND ts>=?)")
             args += [item, variant, since]
         with self._lock:
-            cur = self._conn.execute(sql + " ORDER BY ts, id", args)
+            cur = self._conn.execute(sql + " ORDER BY ts, observation_order, id", args)
             return [MarketRow(*row) for row in cur.fetchall()]
 
     def worlds(self, since: int) -> list[dict]:
@@ -321,6 +523,7 @@ class Database:
         include_map_previews: bool = False,
         *,
         supersede_with_sign_scans: bool = False,
+        place_scope: tuple[str, str] | None = None,
     ) -> tuple[list[dict], tuple[float, str, str, int, int, int] | None]:
         """Barrels whose CURRENT state (latest observation at the position, any item) sells this key.
 
@@ -334,12 +537,14 @@ class Database:
         if is_hidden_market_item(item, variant):
             return [], None
         where, params = self._world_filter("r")
-        args: list[Any] = [since, item, variant, since, *params, since]
+        scope_sql = " AND r.world=? AND r.dimension=?" if place_scope is not None else ""
+        args: list[Any] = [since, item, variant, since, *params, *(place_scope or ()), since]
         # Only the public current-lots view uses sign-only data, not seller competition.
+        # A newer sign scan that starts another offer generation hides the stale stocked state.
         scan_sql = (
             "AND NOT EXISTS (SELECT 1 FROM sign_scans s WHERE s.dimension=r.dimension AND s.world=r.world "
-            "AND s.x=r.x AND s.y=r.y AND s.z=r.z AND s.ts>r.ts AND s.signs_json<>r.signs_json "
-            "AND s.uuid NOT IN (SELECT uuid FROM bans)) "
+            "AND s.x=r.x AND s.y=r.y AND s.z=r.z AND (s.ts,s.observation_order)>(r.ts,r.observation_order) "
+            "AND s.generation<>r.generation AND s.uuid NOT IN (SELECT uuid FROM bans)) "
             if supersede_with_sign_scans else ""
         )
         after_sql = ""
@@ -356,12 +561,13 @@ class Database:
                 "r.signs_json, r.ts, r.world, r.candidates_json, r.item, r.variant, "
                 "(SELECT COUNT(DISTINCT uuid) FROM reports s WHERE s.dimension=r.dimension AND "
                 "s.world=r.world AND s.x=r.x AND s.y=r.y AND s.z=r.z AND s.item=r.item AND s.variant=r.variant "
-                "AND s.signs_json=r.signs_json AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans)) "
+                "AND s.signs_json=r.signs_json AND s.price_per_item=r.price_per_item "
+                "AND s.generation=r.generation AND s.phase<>'close' AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans)) "
                 "FROM reports r "
-                f"WHERE r.item=? AND r.variant=? AND r.ts>=? AND r.price_per_item IS NOT NULL{where} "
+                f"WHERE r.item=? AND r.variant=? AND r.ts>=? AND r.price_per_item IS NOT NULL{where}{scope_sql} "
                 "AND r.id = (SELECT id FROM reports t WHERE t.dimension=r.dimension AND t.world=r.world "
                 "AND t.x=r.x AND t.y=r.y AND t.z=r.z AND t.ts>=? AND t.uuid NOT IN (SELECT uuid FROM bans) "
-                "ORDER BY t.ts DESC, t.id DESC LIMIT 1) "
+                "ORDER BY t.ts DESC, t.observation_order DESC, t.id DESC LIMIT 1) "
                 f"{scan_sql}{after_sql}"
                 "ORDER BY r.price_per_item, r.dimension, r.world, r.x, r.y, r.z LIMIT ?",
                 args,
@@ -385,11 +591,11 @@ class Database:
                     best = self._conn.execute(
                         "SELECT map_preview, COUNT(DISTINCT uuid) AS n, MIN(id) AS first FROM reports "
                         "WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
-                        "AND signs_json=? AND ts>=? AND map_preview IS NOT NULL "
+                        "AND signs_json=? AND generation=(SELECT generation FROM reports WHERE id=?) AND ts>=? AND map_preview IS NOT NULL "
                         "AND uuid NOT IN (SELECT uuid FROM bans) "
                         "GROUP BY map_preview ORDER BY n DESC, first ASC LIMIT 1",
                         (row["dimension"], row["world"], row["x"], row["y"], row["z"], row["item"],
-                         row["variant"], row["signs_json"], since),
+                         row["variant"], row["signs_json"], row["id"], since),
                     ).fetchone()
                     if best is not None:
                         previews[row["id"]] = best["map_preview"]
@@ -411,23 +617,7 @@ class Database:
             # Only use slot metadata from the candidate matching the exact stored product. Older
             # reports may have no candidate data; their normalized price remains available, while
             # an explicit "slot" offer cannot be represented as a trustworthy purchase pack.
-            slot_size = None
-            if candidates_json:
-                try:
-                    candidates = json.loads(candidates_json)
-                except (TypeError, ValueError):
-                    candidates = []
-                matching = [
-                    candidate for candidate in candidates
-                    if isinstance(candidate, dict)
-                    and candidate.get("item") == stored_item
-                    and candidate.get("variant", "") == stored_variant
-                ] if isinstance(candidates, list) else []
-                if len(matching) == 1:
-                    candidate_slot = matching[0].get("slotSize")
-                    if type(candidate_slot) is int:
-                        slot_size = candidate_slot
-
+            slot_size = _slot_size(candidates_json, stored_item, stored_variant)
             terms = parse_actual_offer(signs, max_stack, slot_size, expected_price=price,
                                        shulker=shulker_size(stored_item, max_stack))
             if terms is not None:
@@ -465,7 +655,7 @@ class Database:
         if item:
             sql += " AND item=?"
             params.append(item)
-        sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+        sql += " ORDER BY ts DESC, observation_order DESC, id DESC LIMIT ?"
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -477,10 +667,21 @@ class Database:
         return result
 
     def delete_reports_of(self, uuid: str) -> int:
-        return self._tx(lambda c: c.execute("DELETE FROM reports WHERE uuid=?", (uuid,)).rowcount)
+        def delete(conn):
+            conn.execute("DELETE FROM public_capture_clocks WHERE uuid=?", (uuid,))
+            conn.execute("DELETE FROM public_offers WHERE uuid=?", (uuid,))
+            return conn.execute("DELETE FROM reports WHERE uuid=?", (uuid,)).rowcount
+        return self._tx(delete)
+
+    def purge_public_capture_clocks(self, cutoff: int) -> None:
+        self._tx(lambda c: c.execute("DELETE FROM public_capture_clocks WHERE ts<?", (cutoff,)))
 
     def purge_older_than(self, ts: int) -> int:
-        return self._tx(lambda c: c.execute("DELETE FROM reports WHERE ts<?", (ts,)).rowcount)
+        def purge(conn):
+            conn.execute("DELETE FROM public_offers WHERE ts<?", (ts,))
+            conn.execute("DELETE FROM sign_boundaries WHERE ts<?", (ts,))
+            return conn.execute("DELETE FROM reports WHERE ts<?", (ts,)).rowcount
+        return self._tx(purge)
 
     def reparse_all(self) -> dict[str, int]:
         def run(conn: sqlite3.Connection) -> dict[str, int]:
@@ -507,8 +708,9 @@ class Database:
                     changed += 1
                     conn.execute(
                         "UPDATE reports SET price_per_item=?, parse_error=?, item=?, variant=?, count=?, "
-                        "max_stack=? WHERE id=?",
-                        (price, error, item, variant, count, max_stack, row["id"]),
+                        "max_stack=?, slot_size=? WHERE id=?",
+                        (price, error, item, variant, count, max_stack,
+                         _slot_size(row["candidates_json"], item, variant), row["id"]),
                     )
             return {"total": total, "parsed": parsed, "unparsed": total - parsed,
                     "changed": changed}

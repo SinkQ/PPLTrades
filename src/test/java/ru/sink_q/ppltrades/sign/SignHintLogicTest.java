@@ -39,6 +39,12 @@ public final class SignHintLogicTest {
         equal(2, SignLint.parts(lines, offer, null).nickLine(), "owner line of the co-owned sign");
         check(SignNicks.includes("snrGID & GIDCORP", "gidcorp") && SignNicks.includes("snrGID & GIDCORP", "snrGID"),
                 "either co-owner counts as the seller");
+        check(SignNicks.signedBy(lines, "gidcorp") && SignNicks.signedBy(lines, "snrGID"),
+                "shop marks accept either co-owner");
+        var changedOwner = List.of("Stone", "1 ст - 3 алм", "OtherPlayer");
+        check(SignNicks.signedBy(changedOwner, "OtherPlayer") && !SignNicks.signedBy(changedOwner, "Stone"),
+                "the item heading cannot be used as the owner");
+        check(!SignNicks.signedBy(List.of("Item", "Stone"), "Stone"), "ownership requires a seller line after a price");
     }
 
     // --- строка цены ------------------------------------------------------------------------------
@@ -75,9 +81,20 @@ public final class SignHintLogicTest {
         offer(List.of("Золотая морковь", "64 штук - 3 алм", "", ""), 1, 64, Unit.PIECE, 3, Currency.DIAMOND, Form.FULL);
         offer(List.of("Редстоун", "64 - 1 алмаз", "Ry3ex", ""), 1, 64, Unit.PIECE, 1, Currency.DIAMOND, Form.FULL);
         check(SignOfferParser.parse(List.of("Незеритовый", "слиток", "", "")) == null, "no price line");
+        for (String invalid : List.of("0 шт - 2 алм", "-1 шт - 2 алм", "1 шт - -2 алм",
+                "1 шт --2 алм", "-2 алм за 1 шт", "1 шт = −2 алм", "0 - 2 алм")) {
+            var lines = List.of("Stone", invalid);
+            var result = SignOfferParser.inspect(lines);
+            check(result.malformed() && result.first() != null && result.offers().isEmpty()
+                    && SignOfferParser.parse(lines) == null, "no valid price can be extracted from " + invalid);
+        }
+        offer(List.of("Камень", "1 шт -- 2 алм"), 1, 1, Unit.PIECE, 2, Currency.DIAMOND, Form.FULL);
+        offer(List.of("Камень", "1 шт -> 2 алм"), 1, 1, Unit.PIECE, 2, Currency.DIAMOND, Form.FULL);
 
         Offer half = SignOfferParser.parse(List.of("Тростник", "64 шт - 1.5 алм", "", ""));
         check(half != null && !half.wholePrice(), "half diamond is not a valid price");
+        equal(-1, half.tradePackSize(64, null), "fractional diamonds cannot be used for a deal comparison");
+        equal(-1, SignOfferParser.parse(List.of("1 шт - 3")).tradePackSize(64, null), "missing currency cannot be used for a deal");
         Offer stacks = SignOfferParser.parse(List.of("Сланец", "2.5 ст - 1 алм", "", ""));
         equal(160, stacks.packSize(64, null), "2.5 stacks");
         equal(16, SignOfferParser.parse(List.of("Перлы", "1 ст - 3 алм")).packSize(16, null), "stack of 16");

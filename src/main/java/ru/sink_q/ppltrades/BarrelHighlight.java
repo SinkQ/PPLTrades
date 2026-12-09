@@ -30,8 +30,8 @@ import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4fc;
-import ru.sink_q.ppltrades.shop.ShopNotifier;
 import ru.sink_q.ppltrades.sign.BarrelSigns;
+import ru.sink_q.ppltrades.sign.SignNicks;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -378,8 +378,8 @@ public final class BarrelHighlight {
     }
 
     private static boolean hasOwnedSign(Level level, BlockPos barrel, String owner) {
-        return hasAttachedSign(level, barrel, sign -> ShopNotifier.signsMention(
-                List.of(signLines(sign, SignTextSlot.FRONT), signLines(sign, SignTextSlot.BACK)), owner));
+        return hasAttachedSign(level, barrel, sign -> SignNicks.signedBy(signLines(sign, SignTextSlot.FRONT), owner)
+                || SignNicks.signedBy(signLines(sign, SignTextSlot.BACK), owner));
     }
 
     private static List<String> signLines(SignBlockEntity sign, SignTextSlot side) {

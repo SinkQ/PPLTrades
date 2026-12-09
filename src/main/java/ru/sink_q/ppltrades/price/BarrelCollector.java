@@ -54,10 +54,15 @@ public final class BarrelCollector {
     }
 
     /** @param opened отчёт при открытии без служебных полей: при закрытии отправляем, только если что-то изменилось */
-    private record Watched(ChestMenu menu, BlockPos barrelPos, Level level, String opened) {
+    private record Watched(ChestMenu menu, BlockPos barrelPos, Level level, String opened, String openId) {
     }
 
     private BarrelCollector() {
+    }
+
+    public static void reset() {
+        pending = null;
+        watched = null;
     }
 
     /** Вызывается при открытии любого экрана. Бочку определяем по прицелу. */
@@ -95,7 +100,7 @@ public final class BarrelCollector {
         JsonObject report = buildReport(p.level(), p.barrelPos(), p.menu().getContainer());
         if (report != null) {
             PriceApi.enqueue(report);
-            watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report));
+            watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report), report.get("observationId").getAsString());
             if (ru.sink_q.ppltrades.shop.ShopNotifier.signsMention(BarrelSigns.read(p.level(), p.barrelPos()), mc.getUser().getName())) {
                 // Своя бочка: сервер начнёт её отслеживать — пора снова проверять покупки.
                 ru.sink_q.ppltrades.shop.ShopNotifier.onOwnBarrel();
@@ -122,6 +127,7 @@ public final class BarrelCollector {
         JsonObject report = buildReport(w.level(), w.barrelPos(), w.menu().getContainer());
         if (report != null && !stateOf(report).equals(w.opened())) {
             report.addProperty("phase", "close");
+            report.addProperty("openObservationId", w.openId());
             PriceApi.enqueue(report);
         }
     }
@@ -152,6 +158,8 @@ public final class BarrelCollector {
         JsonObject copy = report.deepCopy();
         copy.remove("observedAtMs");
         copy.remove("observationId");
+        copy.remove("captureClock");
+        copy.remove("captureMs");
         copy.remove("mapPreview");
         copy.remove("phase");
         return copy.toString();
@@ -171,8 +179,13 @@ public final class BarrelCollector {
         return diamonds;
     }
 
-    /** Раскладка ячеек для превью бочки у продавца: только ванильные предметы. */
-    private static JsonArray slots(Container container) {
+    /**
+     * Раскладка ячеек для превью бочки у продавца: только ванильные предметы. У шалкера с известным
+     * содержимым — {@code contents: [{item, variant?, count}]} (пустой массив — пустой шалкер) и
+     * {@code contentsMore}, если не всё поместилось. Нет поля — содержимое неизвестно (старые моды).
+     * Старые серверы лишние поля ячейки игнорируют.
+     */
+    static JsonArray slots(Container container) {
         JsonArray slots = new JsonArray();
         for (int i = 0; i < container.getContainerSize(); i++) {
             ItemStack stack = container.getItem(i);
@@ -184,6 +197,23 @@ public final class BarrelCollector {
             slot.addProperty("slot", i);
             slot.addProperty("item", path);
             slot.addProperty("count", stack.getCount());
+            ItemVariants.ShulkerSummary summary = ItemVariants.shulkerSummary(stack);
+            if (summary != null) {
+                JsonArray contents = new JsonArray();
+                for (ItemVariants.ShulkerItem inside : summary.items()) {
+                    JsonObject entry = new JsonObject();
+                    entry.addProperty("item", inside.item());
+                    if (inside.variant() != null) {
+                        entry.addProperty("variant", inside.variant());
+                    }
+                    entry.addProperty("count", inside.count());
+                    contents.add(entry);
+                }
+                slot.add("contents", contents);
+                if (summary.more() > 0) {
+                    slot.addProperty("contentsMore", summary.more());
+                }
+            }
             slots.add(slot);
         }
         return slots;
@@ -243,8 +273,7 @@ public final class BarrelCollector {
         report.addProperty("y", barrel.getY());
         report.addProperty("z", barrel.getZ());
         report.add("signs", signs);
-        report.addProperty("observedAtMs", System.currentTimeMillis());
-        report.addProperty("observationId", java.util.UUID.randomUUID().toString());
+        ObservationId.stamp(report, System.currentTimeMillis());
         report.addProperty("payment", payment(container));
         report.add("slots", slots(container));
         if (counts.isEmpty()) {

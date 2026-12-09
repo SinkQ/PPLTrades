@@ -18,7 +18,6 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.Level;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.TimeText;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
@@ -124,6 +123,7 @@ final class DealPanel extends AbstractWidget {
     /** Что показать в кратком виде; null — краткая панель не нужна (здесь самое дешёвое или не с чем сравнить). */
     private DealMath.Brief brief;
     private boolean loading;
+    private boolean marketPartial;
     private Double weekMedian;
     private Double trend;
     private List<SignMarket.Point> history = List.of();
@@ -229,7 +229,7 @@ final class DealPanel extends AbstractWidget {
         // Товар — тот, что написан на табличке. Содержимое бочки бывает декорацией (золотое яблоко
         // «нет в наличии», заполнитель для красоты), поэтому на него смотрим, только если название
         // не распознано, и при равных шансах предпочитаем то, что действительно лежит в бочке.
-        String chosen = SignProduct.dealKey(parts.name(), SignNames.index(), contents, SignNames::popularity);
+        String chosen = SignProduct.dealKey(parts.name(), offer, SignNames.index(), contents, SignNames::popularity);
         if (chosen == null) {
             status = Status.NO_ITEM;
             key = null;
@@ -259,7 +259,7 @@ final class DealPanel extends AbstractWidget {
                 }
             }
         }
-        int pack = offer == null ? -1 : offer.packSize(maxStack, slotSize);
+        int pack = offer == null ? -1 : offer.tradePackSize(maxStack, slotSize);
         if (offer == null || pack <= 0) {
             // Без цены на табличке сравнивать нечего: лоты и историю рынка не загружаем.
             loading = false;
@@ -270,17 +270,23 @@ final class DealPanel extends AbstractWidget {
         }
         SignMarket.Data entry = SignMarket.get(key);
         loading = entry.listings == null && !entry.listingsFailed;
+        marketPartial = !entry.listingsComplete;
         history = entry.history == null ? List.of() : entry.history;
         // Дешёвое (дешевле алмаза за штуку) показываем за стак: «1 алм/ст» читается лучше, чем «0.016 алм/шт».
         perStack = PriceDisplay.quantity(PriceUnit.AUTO, maxStack, offer.priceDiamonds() / pack) > 1;
+        String world = ru.sink_q.ppltrades.PepeLand.worldId();
+        var level = Minecraft.getInstance().level;
+        String dimension = level == null ? "" : level.dimension().identifier().toString();
         DealMath.Here here = new DealMath.Here(offer.priceDiamonds() / pack, pack, stock,
-                barrelPos.getX(), barrelPos.getY(), barrelPos.getZ());
-        verdict = DealMath.evaluate(here, SignMarket.dealLots(entry), player, weekMedian);
+                barrelPos.getX(), barrelPos.getY(), barrelPos.getZ(), world, dimension);
+        List<DealMath.Lot> localLots = SignMarket.dealLots(entry).stream()
+                .filter(lot -> world != null && lot.in(world, dimension)).toList();
+        verdict = DealMath.evaluate(here, localLots, player, weekMedian);
         brief = DealMath.brief(verdict);
         status = Status.READY;
-        if (!loading && !own) {
+        if (!loading && !marketPartial && !own) {
             if (stock >= pack) {
-                DealStats.record(barrelPos.toShortString() + "|" + key + "|" + here.unit(), key, verdict);
+                DealStats.record(world + "|" + dimension + "|" + barrelPos.toShortString() + "|" + key + "|" + here.unit(), key, verdict);
             }
         }
     }
@@ -457,6 +463,9 @@ final class DealPanel extends AbstractWidget {
     }
 
     private void readyRows(List<Row> rows, int inner) {
+        if (marketPartial && !loading) {
+            addText(rows, Component.translatable("ppltrades.market.partial"), C_WARN, 0, inner);
+        }
         DealMath.Verdict v = verdict;
         if (own) {
             addText(rows, tr("own"), C_INFO, 0, inner);
@@ -535,6 +544,9 @@ final class DealPanel extends AbstractWidget {
      * сейчас есть и почём, и общая картина рынка.
      */
     private void soldOutRows(List<Row> rows, int inner) {
+        if (marketPartial && !loading) {
+            addText(rows, Component.translatable("ppltrades.market.partial"), C_WARN, 0, inner);
+        }
         DealMath.Verdict v = verdict;
         int stock = v.here().stock();
         addText(rows, stock > 0 ? tr("short_stock", stock) : decor ? tr("sold_out_decor") : tr("sold_out"), C_WARN, 0, inner, 1, 3);
@@ -562,6 +574,9 @@ final class DealPanel extends AbstractWidget {
 
     /** Иконка + название, под ним цена с таблички, разделитель, плашка «переплата N%» и строка самого дешёвого лота. */
     private void miniRows(List<Row> rows, int inner, DealMath.Brief b) {
+        if (marketPartial && !loading) {
+            addText(rows, Component.translatable("ppltrades.market.partial"), C_WARN, 0, inner);
+        }
         rows.add(new Row(PanelKit.HEADER_H, 0, p -> drawMiniHeader(p, inner)));
         rows.add(new Row(PanelKit.DIVIDER_H, 0, p -> PanelKit.divider(g, p[0], p[1], inner)));
         rows.add(new Row(PanelKit.PILL_H, 0, p -> drawOverpayPill(p, inner, b)));
@@ -631,6 +646,9 @@ final class DealPanel extends AbstractWidget {
     }
 
     private void compactRows(List<Row> rows, int inner) {
+        if (marketPartial && !loading) {
+            addText(rows, Component.translatable("ppltrades.market.partial"), C_WARN, 0, inner);
+        }
         if (status != Status.READY || verdict == null) {
             return;
         }
@@ -1147,7 +1165,8 @@ final class DealPanel extends AbstractWidget {
         for (AltHit hit : altHits) {
             if (hit.rect().contains(x, y)) {
                 DealMath.Lot lot = hit.lot();
-                if (BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()))) {
+                if (BarrelHighlight.inCurrentWorld(lot.world(), lot.dimension())
+                        && BarrelHighlight.show(new BlockPos(lot.x(), lot.y(), lot.z()))) {
                     playDownSound(Minecraft.getInstance().getSoundManager());
                 }
                 return;

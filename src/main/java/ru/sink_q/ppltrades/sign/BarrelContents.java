@@ -54,17 +54,21 @@ record BarrelContents(Map<String, BarrelContents.Product> products, boolean obse
         return new BarrelContents(Collections.unmodifiableMap(products), true, hasUnclassifiedItems);
     }
 
-    boolean seenWithout(String productKey) {
+    Integer observedCount(String productKey) {
         if (!observed || hasUnclassifiedItems) {
-            return false;
+            return null;
         }
         if (productKey == null) {
-            return products.isEmpty();
+            return products.isEmpty() ? 0 : null;
         }
         if (productKey.indexOf('@') >= 0) {
-            return !products.containsKey(productKey);
+            var product = products.get(productKey);
+            return product == null ? 0 : product.count();
         }
-        return products.keySet().stream().noneMatch(key -> key.equals(productKey) || key.startsWith(productKey + "@"));
+        String variantPrefix = productKey + "@";
+        return products.entrySet().stream()
+                .filter(entry -> entry.getKey().equals(productKey) || entry.getKey().startsWith(variantPrefix))
+                .mapToInt(entry -> entry.getValue().count()).sum();
     }
 
     Map.Entry<String, Product> dominant() {

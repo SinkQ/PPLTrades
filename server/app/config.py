@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 PRICES_PER_MINUTE_PER_IP = 120
 SHOP_PER_MINUTE_PER_ACCOUNT = 60
@@ -63,6 +64,23 @@ class Settings:
     comments_per_minute_per_account: int = 5
     comments_per_minute_per_ip: int = 25
     comment_extra_blocked_words: tuple[str, ...] = ()
+    # Website login through a self-hosted mc-oauth-rs: the player joins the
+    # Minecraft server MC_OAUTH_SERVER and is kicked with a one-time code that
+    # the backend resolves at MC_OAUTH_URL (base, "/<code>" is appended).
+    # Empty URL = feature off.
+    mc_oauth_url: str = ""
+    mc_oauth_secret: str = ""
+    mc_oauth_server: str = ""
+    mc_oauth_timeout_seconds: float = 4.0
+
+    @property
+    def mc_oauth_enabled(self) -> bool:
+        return bool(self.mc_oauth_url)
+
+    @property
+    def mc_oauth_display_server(self) -> str:
+        """Server address shown to players (defaults to the mc-oauth host)."""
+        return self.mc_oauth_server or (urlsplit(self.mc_oauth_url).hostname or "")
 
     def __post_init__(self) -> None:
         if len(self.secret) < 16:
@@ -73,6 +91,15 @@ class Settings:
             raise ValueError("SHOP_EVENT_RETENTION_DAYS must be non-negative (0 disables automatic deletion)")
         if self.shop_max_events_per_owner < 0:
             raise ValueError("SHOP_MAX_EVENTS_PER_OWNER must be non-negative (0 disables the cap)")
+        if self.mc_oauth_url:
+            if not (self.mc_oauth_url.startswith("https://")
+                    or self.mc_oauth_url.startswith("http://127.0.0.1")
+                    or self.mc_oauth_url.startswith("http://localhost")):
+                raise ValueError("MC_OAUTH_URL must be https:// (or a loopback http:// URL)")
+            if not self.mc_oauth_secret:
+                raise ValueError("MC_OAUTH_SECRET is required when MC_OAUTH_URL is set")
+            if not 0 < self.mc_oauth_timeout_seconds <= 30:
+                raise ValueError("MC_OAUTH_TIMEOUT_SECONDS must be in (0, 30]")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -112,6 +139,10 @@ class Settings:
                 for word in os.environ.get("COMMENT_EXTRA_BLOCKED_WORDS", "").split(",")
                 if word.strip()
             ),
+            mc_oauth_url=os.environ.get("MC_OAUTH_URL", "").strip().rstrip("/"),
+            mc_oauth_secret=os.environ.get("MC_OAUTH_SECRET", "").strip(),
+            mc_oauth_server=os.environ.get("MC_OAUTH_SERVER", "").strip(),
+            mc_oauth_timeout_seconds=_float("MC_OAUTH_TIMEOUT_SECONDS", 4.0),
             trading_worlds=tuple(
                 w.strip().lower() for w in os.environ.get("TRADING_WORLDS", "").split(",") if w.strip()
             ),

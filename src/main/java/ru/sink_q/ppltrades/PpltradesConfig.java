@@ -25,6 +25,19 @@ public final class PpltradesConfig {
     /** Адрес бэкенда со статистикой цен. */
     public static final String DEFAULT_API_URL = "https://ppltrades.pages.dev";
     private static final String LEGACY_API_URL = "https://ppltrades.mooo.com";
+    /**
+     * Встроенные зеркала официального сервиса (тот же бэкенд без Cloudflare, поэтому токены и сессии
+     * действуют и там). Пробуются после {@link #mirrorUrls} пользователя и только при стандартном
+     * {@link #apiUrl}: токен своего бэкенда не должен уходить на наше зеркало. В конфиг не пишутся,
+     * так что доходят и до уже установленных клиентов.
+     */
+    public static final List<String> BUILTIN_MIRROR_URLS = List.of("https://ppltrades.chickenkiller.com");
+
+    /** Встроенные зеркала для данного основного адреса (пусто для своего бэкенда). */
+    public static List<String> builtinMirrorsFor(String primary) {
+        return primary != null && DEFAULT_API_URL.equalsIgnoreCase(normalizeApiUrl(primary))
+                ? BUILTIN_MIRROR_URLS : List.of();
+    }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     public static final int MAX_SIGN_ALIASES = 200;
@@ -54,7 +67,7 @@ public final class PpltradesConfig {
     /** Если товар выкупили, пока бочка была открыта, при закрытии сообщить, что она распродана. */
     public boolean reportSoldOutOnClose = true;
     /** В торговом мире читать таблички всех бочек вокруг и отправлять их цены (без остатка). */
-    public boolean scanSigns = false;
+    public volatile boolean scanSigns = false;
     /** Upload locked map images with filled-map shop reports. */
     @SerializedName("uploadPublicMapPreviews") // The release default did not record explicit consent.
     public boolean uploadMapPreviews = false;
@@ -95,6 +108,8 @@ public final class PpltradesConfig {
     public boolean signSearchClassicMode = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;
+    public boolean signSearchCategoryBeam = true;
+    public boolean signSearchCategoryBeamSound = true;
     /** Подсказка с товаром, ценой и проверкой формата при редактировании таблички на торговой бочке. */
     public boolean signHints = true;
     /** Оценка сделки рядом с открытой торговой бочкой: выгодна ли цена и где дешевле. */
@@ -151,7 +166,8 @@ public final class PpltradesConfig {
         }
     }
 
-    public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED }
+    /** EXACT: целые блоки, когда сумма делится на 9 без остатка, иначе алмазы. */
+    public enum PriceCurrency { DIAMONDS, BLOCKS, MIXED, EXACT }
 
     public enum LitematicaHighlightMode { WHITE, RAINBOW }
 
@@ -348,7 +364,18 @@ public final class PpltradesConfig {
 
     /** Apply editor changes to the latest configuration and publish only after an atomic write. */
     public static synchronized PpltradesConfig applyChanges(Consumer<PpltradesConfig> edits) throws IOException {
-        instance = writeChanges(configPath(), instance, edits);
+        PpltradesConfig previous = instance;
+        PpltradesConfig next = writeChanges(configPath(), previous, edits);
+        if (previous.collectPrices != next.collectPrices || previous.scanSigns != next.scanSigns
+                || previous.uploadMapPreviews != next.uploadMapPreviews
+                || !java.util.Objects.equals(previous.apiUrl, next.apiUrl)
+                || !java.util.Objects.equals(previous.mirrorUrls, next.mirrorUrls)) {
+            ru.sink_q.ppltrades.price.PriceApi.invalidateCollection();
+        }
+        if (previous.collectPrices != next.collectPrices) {
+            ru.sink_q.ppltrades.price.BarrelCollector.reset();
+        }
+        instance = next;
         return instance;
     }
 

@@ -8,28 +8,38 @@ import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
 import ru.sink_q.ppltrades.PriceDisplay;
 
 import java.util.List;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
 record SignSearchOffer(SignProduct product, int packSize, double payment) {
     private static final Pattern PLAYER_NAME = Pattern.compile("[A-Za-z0-9_]{3,16}");
     private static final Pattern DECIMAL_POINT = Pattern.compile("(?<=\\d)\\.(?=\\d)");
 
-    record Listing(SignSearchOffer offer, boolean observedEmpty, String seller, String productKey) {}
+    record Listing(SignSearchOffer offer, boolean observedEmpty, boolean observedInsufficient, String seller,
+                   String productKey) {
+        boolean hadEnoughStock() {
+            return !observedEmpty && !observedInsufficient;
+        }
+    }
 
-    static Listing inspect(List<String> side, BarrelContents contents, Function<String, SignProduct> findProduct) {
-        List<SignOfferParser.Offer> offers = SignOfferParser.searchOffers(side);
-        var first = offers.isEmpty() ? SignOfferParser.parse(side) : offers.getFirst();
+    static Listing inspect(List<String> side, BarrelContents contents,
+                           BiFunction<String, SignOfferParser.Offer, SignProduct> findProduct) {
+        var parsed = SignOfferParser.inspect(side);
+        var first = parsed.offers().isEmpty() ? parsed.first() : parsed.offers().getFirst();
         SignLint.Parts parts = SignLint.parts(side, first, null);
-        SignProduct product = findProduct.apply(parts.name());
-        return listing(side, parts, contents, product, offers);
+        SignProduct product = findProduct.apply(parts.name(), first);
+        return listing(side, parts, contents, product, parsed.offers());
     }
 
     static Listing listing(List<String> side, SignLint.Parts parts, BarrelContents contents,
                            SignProduct product, List<SignOfferParser.Offer> offers) {
         String seller = parts.nickLine() < 0 ? null : primarySeller(side.get(parts.nickLine()));
         String key = product == null ? null : product.key();
-        return new Listing(price(offers, product), contents.seenWithout(key), seller, key);
+        var price = price(offers, product);
+        Integer count = contents.observedCount(key);
+        boolean empty = count != null && count == 0;
+        boolean insufficient = count != null && count > 0 && price != null && count < price.packSize();
+        return new Listing(price, empty, insufficient, seller, key);
     }
 
     private static String primarySeller(String line) {
@@ -42,13 +52,14 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
             return null;
         }
         var first = offers.getFirst();
-        int pack = packSize(first, product);
+        int pack = first.tradePackSize(product.maxStack(), product.slotSize());
         if (pack <= 0) {
             return null;
         }
         double payment = first.priceDiamonds();
         for (var offer : offers) {
-            if (packSize(offer, product) != pack || Math.abs(offer.priceDiamonds() - payment) >= 1e-6) {
+            if (offer.tradePackSize(product.maxStack(), product.slotSize()) != pack
+                    || Math.abs(offer.priceDiamonds() - payment) >= 1e-6) {
                 return null;
             }
         }
@@ -57,14 +68,6 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
 
     double diamondsPerPiece() {
         return payment / packSize;
-    }
-
-    private static int packSize(SignOfferParser.Offer offer, SignProduct product) {
-        if (offer.form() == SignOfferParser.Form.NO_CURRENCY || !offer.wholePrice()
-                || offer.unit() == SignOfferParser.Unit.SLOT && product.slotSize() == null && product.maxStack() > 1) {
-            return -1;
-        }
-        return offer.packSize(product.maxStack(), product.slotSize());
     }
 
     record Label(ItemStack item, ItemStack currencyIcon, String price, int quantity, Component accessibleText) {
@@ -87,7 +90,7 @@ record SignSearchOffer(SignProduct product, int packSize, double payment) {
         ItemStack currencyIcon = switch (currency) {
             case DIAMONDS -> new ItemStack(Items.DIAMOND);
             case BLOCKS -> new ItemStack(Items.DIAMOND_BLOCK);
-            case MIXED -> ItemStack.EMPTY;
+            case MIXED, EXACT -> ItemStack.EMPTY;
         };
         String withUnit = DECIMAL_POINT.matcher(PriceDisplay.withUnit(diamonds, currency).getString())
                 .replaceAll(Character.toString(decimalSeparator));

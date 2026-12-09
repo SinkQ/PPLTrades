@@ -206,6 +206,15 @@ final class SignNames {
         return names;
     }
 
+    static int romanBookLevel(String numeral) {
+        for (int level = 1; level < ROMAN.length; level++) {
+            if (ROMAN[level].equals(numeral)) {
+                return level;
+            }
+        }
+        return 0;
+    }
+
     private static String enchantmentDescriptionKey(String enchantment) {
         return "enchantment." + (enchantment.contains(":") ? enchantment.replace(':', '.') : "minecraft." + enchantment);
     }

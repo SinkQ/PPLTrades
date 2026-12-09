@@ -106,6 +106,63 @@ public final class ItemVariants {
         return inside.isEmpty() ? List.of(stack) : inside;
     }
 
+    /** Сколько разных товаров шалкера передавать в раскладке бочки: превью ограничено, отчёт — 64 КБ на пачку. */
+    public static final int MAX_SHULKER_SUMMARY = 4;
+
+    /** Товар внутри шалкера: id без "minecraft:", вариант как в отчёте ({@link #reportVariant}) или null, количество. */
+    public record ShulkerItem(String item, String variant, int count) {
+    }
+
+    /**
+     * Содержимое шалкера для превью бочки у продавца.
+     * @param items ванильные товары по ключу отчёта, сначала самые многочисленные, не больше {@link #MAX_SHULKER_SUMMARY}
+     * @param more сколько предметов не попало в {@code items} (лишние виды и предметы модов)
+     */
+    public record ShulkerSummary(List<ShulkerItem> items, int more) {
+        public boolean isEmpty() {
+            return items.isEmpty() && more == 0;
+        }
+    }
+
+    /**
+     * Сводка содержимого шалкера с тем же ключом товара, что и кандидаты отчёта о цене, или null, если это
+     * не шалкер или его содержимое клиенту неизвестно (нет компонента — не путать с пустым шалкером).
+     */
+    public static ShulkerSummary shulkerSummary(ItemStack stack) {
+        if (!isShulkerBox(stack)) {
+            return null;
+        }
+        ItemContainerContents contents = stack.get(DataComponents.CONTAINER);
+        if (contents == null) {
+            return null;
+        }
+        java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        java.util.Map<String, ItemStack> samples = new java.util.HashMap<>();
+        int unknown = 0;
+        for (ItemStack inside : contents.nonEmptyItemCopyStream().limit(SHULKER_SLOTS).toList()) {
+            String key = reportKey(inside);
+            if (key == null) {
+                unknown += inside.getCount();
+                continue;
+            }
+            counts.merge(key, inside.getCount(), Integer::sum);
+            samples.putIfAbsent(key, inside);
+        }
+        List<java.util.Map.Entry<String, Integer>> sorted = new ArrayList<>(counts.entrySet());
+        sorted.sort(java.util.Map.Entry.<String, Integer>comparingByValue().reversed());
+        List<ShulkerItem> items = new ArrayList<>();
+        int more = unknown;
+        for (var e : sorted) {
+            if (items.size() < MAX_SHULKER_SUMMARY) {
+                ItemStack sample = samples.get(e.getKey());
+                items.add(new ShulkerItem(TradeCategories.marketItemPath(sample), reportVariant(sample), e.getValue()));
+            } else {
+                more += e.getValue();
+            }
+        }
+        return new ShulkerSummary(List.copyOf(items), more);
+    }
+
     private static String name(Holder<?> holder) {
         return holder.unwrapKey()
                 .map(ResourceKey::identifier)

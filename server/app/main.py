@@ -15,15 +15,17 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator
+from typing import Annotated, Any, AsyncIterator, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -45,14 +47,18 @@ from .db import Database
 from .market import NICK_RE, key_analysis, market_stats
 from .players import PROFILE_LOOKBACK, build_profiles, profile_details
 from .matching import EMPTY_ITEM, resolve_offer
-from .sign_scan import MAX_SCANS_PER_REQUEST, SCANS_PER_HOUR_PER_ACCOUNT, SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan
+from .sign_scan import (MAX_SCANS_PER_REQUEST, MAX_SIGN_LISTINGS, SCANS_PER_HOUR_PER_ACCOUNT,
+                        SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan)
+from .observations import (ACK_VERSION, RETRY_SECONDS, LegacyDeliveryError, capture_ms, observed_at,
+                           record_outcome, window_for)
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
 from .ratelimit import RateLimiter
-from .shop import ShopStore
+from .shop import ShopStore, shulker_blind
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
 from .paper import Action as PaperAction, PaperStore
-from .stats import HISTORY_RANGES, WINDOWS, compute_stats, history, history_updates
+from .stats import (HISTORY_RANGES, MAX_UPDATE_ROWS, WINDOWS, HistoryLimit, compute_stats, history,
+                    history_updates)
 from .vault import EmptyIn as VaultEmptyIn, MemberIn as VaultMemberIn, OperationIn as VaultOperationIn
 from .vault import MAX_SAFE_INTEGER, VaultStore, value_vault
 from .vault import PlayerWithdrawalIn
@@ -69,6 +75,9 @@ SERVER_ID_RE = re.compile(r"^[0-9a-f]{40}$")
 CLIENT_NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_MAP_PREVIEW_CHARS = 32_768
 MAX_MAP_PREVIEW_BYTES = MAX_MAP_PREVIEW_CHARS // 4 * 3
+# Shulker contents in a barrel slot preview: a few distinct goods, at most 27 stacks of 99.
+MAX_SLOT_CONTENTS = 8
+MAX_SHULKER_ITEMS = 27 * 99
 
 
 # --- request models --------------------------------------------------------------
@@ -110,6 +119,10 @@ class SlotIn(BaseModel):
     slot: int = Field(ge=0, le=53)
     item: str
     count: int = Field(ge=1, le=99)
+    # Newer mods, shulker boxes only: what is inside ([] = an empty box). Missing = unknown (old mods).
+    # Purely a preview: malformed entries are dropped instead of rejecting the whole report.
+    contents: list[dict] | None = None
+    contentsMore: int | None = None
 
     @field_validator("item")
     @classmethod
@@ -119,8 +132,52 @@ class SlotIn(BaseModel):
             raise ValueError("invalid item")
         return v
 
+    @field_validator("contents", mode="before")
+    @classmethod
+    def _contents(cls, v: Any) -> list[dict] | None:
+        if not isinstance(v, list):
+            return None
+        out: list[dict] = []
+        for entry in v[:MAX_SLOT_CONTENTS]:
+            if not isinstance(entry, dict):
+                continue
+            item, variant, count = entry.get("item"), entry.get("variant", ""), entry.get("count")
+            if not isinstance(item, str) or not isinstance(variant, str) or isinstance(count, bool) \
+                    or not isinstance(count, int) or not 1 <= count <= MAX_SHULKER_ITEMS:
+                continue
+            item = item.removeprefix("minecraft:")
+            if not ITEM_RE.match(item) or len(variant) > 160 or (variant and not VARIANT_RE.match(variant)):
+                continue
+            out.append({"item": item, "variant": variant, "count": count} if variant
+                       else {"item": item, "count": count})
+        return out
 
-class ReportIn(BaseModel):
+    @field_validator("contentsMore", mode="before")
+    @classmethod
+    def _contents_more(cls, v: Any) -> int | None:
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            return None
+        return min(v, MAX_SHULKER_ITEMS)
+
+
+class CaptureIn(BaseModel):
+    captureClock: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    captureMs: int | None = Field(default=None, ge=0, le=2**53-1, strict=True)
+    ageMs: int | None = Field(default=None, ge=0, le=60 * 86400 * 1000, strict=True)
+
+    def capture(self, now_ms: int, modern: bool) -> dict | None:
+        if modern and self.observationId and self.observationId.startswith("v3-"):
+            if self.captureClock is None or self.captureMs is None or self.ageMs is None:
+                return None
+            at = now_ms - self.ageMs
+            return {"capture_ms": self.captureMs, "capture_scope": self.captureClock,
+                    "estimated_ms": at, "observed_at": at // 1000}
+        captured = capture_ms(self.observationId)
+        at = observed_at(now_ms // 1000, self.age, captured)
+        return {"capture_ms": captured, "observed_at": at}
+
+
+class ReportIn(CaptureIn):
     dimension: str = Field(max_length=64)
     x: int = Field(ge=-30_000_000, le=30_000_000)
     y: int = Field(ge=-2048, le=2048)
@@ -148,6 +205,7 @@ class ReportIn(BaseModel):
     age: int = Field(default=0, ge=0, le=60 * 86400)
     # Generated once per collector observation and preserved across retries/offline queue copies.
     observationId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    openObservationId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
     @model_validator(mode="after")
     def _empty_or_stocked(self) -> "ReportIn":
@@ -200,22 +258,31 @@ class ReportsIn(BaseModel):
     reports: list[ReportIn] = Field(min_length=1, max_length=50)
 
 
-class SignScanIn(BaseModel):
+class SignScanIn(CaptureIn):
     """One barrel seen only from outside: its signs and the product the mod recognized by name."""
 
     x: int = Field(ge=-30_000_000, le=30_000_000)
     y: int = Field(ge=-2048, le=2048)
     z: int = Field(ge=-30_000_000, le=30_000_000)
-    item: str
+    item: str = EMPTY_ITEM
     variant: str = Field(default="", max_length=160)
-    maxStack: int = Field(ge=1, le=99)
-    signs: list[list[str]] = Field(min_length=1, max_length=4)
+    maxStack: int = Field(default=64, ge=1, le=99)
+    signs: list[list[str]] = Field(max_length=4)
+    withdrawn: bool = False
+    age: int = Field(default=0, ge=0, le=60 * 86400)
+    observationId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+    @model_validator(mode="after")
+    def _offer_or_withdrawal(self) -> "SignScanIn":
+        if not self.withdrawn and (not self.signs or self.item == EMPTY_ITEM or "maxStack" not in self.model_fields_set):
+            raise ValueError("a sign offer requires item, maxStack and signs")
+        return self
 
     @field_validator("item")
     @classmethod
     def _item(cls, v: str) -> str:
         v = v.removeprefix("minecraft:")
-        if not ITEM_RE.match(v) or v == EMPTY_ITEM:
+        if not ITEM_RE.match(v):
             raise ValueError("invalid item")
         return v
 
@@ -323,6 +390,9 @@ class SiteLoginStartIn(SiteLoginEmptyIn):
 
 class SiteLoginCodeIn(SiteLoginEmptyIn):
     code: str
+
+
+MC_OAUTH_CODE_RE = re.compile(r"^[0-9]{6}$")
 
 
 # --- helpers ---------------------------------------------------------------------
@@ -665,82 +735,91 @@ class SiteSessionGuard:
             await JSONResponse({"error": f"{feature} temporarily unavailable"}, status_code=500)(scope, receive, send)
 
 
-class PricesCache:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._value: dict | None = None
-        self._at = 0.0
-
-    def get(self, max_age: int) -> dict | None:
-        with self._lock:
-            if self._value is not None and time.monotonic() - self._at < max_age:
-                return self._value
-            return None
-
-    def set(self, value: dict) -> None:
-        with self._lock:
-            self._value = value
-            self._at = time.monotonic()
-
-    def invalidate(self) -> None:
-        with self._lock:
-            self._value = None
+def _json_weight(value: Any) -> int:
+    """Estimate retained Python JSON objects, charging even for shared values."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(_json_weight(k) + _json_weight(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return size + sum(map(_json_weight, value))
+    return size
 
 
 class KeyedCache:
-    """Small TTL cache for public read endpoints (history/listings/overview).
-
-    Bounded by entry count AND by an approximate byte budget: listings pages with inline map
-    previews weigh up to ~1 MB each and the key includes the cursor, so a count limit alone let
-    anyone fill memory by walking cursors. Stale entries are dropped first, then the oldest.
-    """
+    """Bounded LRU by approximate retained bytes; one loader per key and cache generation."""
 
     MAX_ENTRIES = 2000
     MAX_BYTES = 32 * 1024 * 1024
-    DEFAULT_SIZE = 4096  # rough weight of an ordinary JSON response
 
-    def __init__(self, stale_after: int = 600) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._stale_after = stale_after
-        # insertion order = age; value: (stored at, payload, approximate size in bytes)
         self._values: OrderedDict[tuple, tuple[float, dict, int]] = OrderedDict()
+        self._inflight: dict[tuple, Future[dict]] = {}
         self._bytes = 0
 
-    def get(self, key: tuple, max_age: int) -> dict | None:
+    def get_or_compute(self, key: tuple, max_age: int, loader: Callable[[], dict]) -> dict:
         with self._lock:
             hit = self._values.get(key)
-            if hit is None:
-                return None
-            if time.monotonic() - hit[0] >= max_age:
+            if hit is not None:
+                if time.monotonic() - hit[0] < max_age:
+                    self._values.move_to_end(key)
+                    return hit[1]
                 self._drop(key)
-                return None
-            return hit[1]
-
-    def set(self, key: tuple, value: dict, size: int | None = None) -> None:
-        size = max(1, size if size is not None else self.DEFAULT_SIZE)
-        if size > self.MAX_BYTES:
-            return  # never cache something bigger than the whole budget
-        with self._lock:
-            if key in self._values:
-                self._drop(key)
-            now = time.monotonic()
-            # stale entries first: nobody can read them any more
-            while self._values:
-                oldest_key, (stored, _, _) = next(iter(self._values.items()))
-                if now - stored < self._stale_after:
-                    break
-                self._drop(oldest_key)
-            while self._values and (len(self._values) >= self.MAX_ENTRIES or self._bytes + size > self.MAX_BYTES):
-                self._drop(next(iter(self._values)))
-            self._values[key] = (now, value, size)
-            self._bytes += size
+            flight = self._inflight.get(key)
+            if flight is None:
+                flight = self._inflight[key] = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return flight.result()  # never wait under the cache lock
+        try:
+            value = loader()
+            if max_age > 0:
+                # Charge container/ordering overhead in addition to the payload and key.
+                size = _json_weight(key) + _json_weight(value) + 256
+                with self._lock:
+                    if size <= self.MAX_BYTES and self._inflight.get(key) is flight:
+                        while self._values and (len(self._values) >= self.MAX_ENTRIES
+                                                or self._bytes + size > self.MAX_BYTES):
+                            self._drop(next(iter(self._values)))
+                        self._values[key] = (time.monotonic(), value, size)
+                        self._bytes += size
+            flight.set_result(value)
+            return value
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is flight:
+                    self._inflight.pop(key, None)
 
     def _drop(self, key: tuple) -> None:
         _, _, size = self._values.pop(key)
         self._bytes -= size
 
+    def invalidate_listings(self, keys: set[tuple[str, str]]) -> None:
+        """Drop per-key entries for changed offers. Aggregates (prices, stats, overview)
+        deliberately stay on their TTL so ingestion traffic cannot defeat their cache."""
+        if not keys:
+            return
+        names = {f"{item}@{variant}" if variant else item for item, variant in keys}
+        def invalid(key):
+            return key[0] in {"listings", "analysis", "history", "history-updates"} and key[1] in names
+
+        with self._lock:
+            for key in list(self._values):
+                if invalid(key):
+                    self._drop(key)
+            # Current callers still receive their result, but it cannot become a cache hit.
+            for key in list(self._inflight):
+                if invalid(key):
+                    self._inflight.pop(key, None)
+
     def clear(self) -> None:
         with self._lock:
+            self._inflight.clear()
             self._values.clear()
             self._bytes = 0
 
@@ -752,6 +831,7 @@ PRICE_KEY_RE = re.compile(r"^(?P<item>[a-z0-9_./-]{1,64})(?:@(?P<variant>[a-z0-9
 LISTINGS_DEFAULT_LIMIT = 200
 LISTINGS_MAX_LIMIT = 250
 LISTINGS_PREVIEW_MAX_LIMIT = 30
+LOCAL_SITE_DIRECTORY = Path(__file__).resolve().parent.parent / "site"
 
 
 # --- application -----------------------------------------------------------------
@@ -776,9 +856,7 @@ def create_app(
     vault_point = os.environ.get("PPLTRADES_VAULT_POINT", "").strip()[:120] or None
     challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
     limiter = RateLimiter()
-    cache = PricesCache()
-    # the longest TTL read through this cache is max(prices_cache_seconds, 300)
-    public_cache = KeyedCache(stale_after=2 * max(settings.prices_cache_seconds, 300))
+    public_cache = KeyedCache()
     avatars = AvatarService()
 
     def purge() -> None:
@@ -786,10 +864,10 @@ def create_app(
         if settings.retention_days > 0:
             cutoff = int(time.time()) - settings.retention_days * 86400
             deleted = db.purge_older_than(cutoff)
-            sign_scans.purge_older_than(cutoff)
+            deleted += sign_scans.purge_older_than(cutoff)
         shop_store.purge()
+        db.purge_public_capture_clocks(int(time.time()) - 2 * RETRY_SECONDS)
         if deleted:
-            cache.invalidate()
             public_cache.clear()
             log.info("purged %d old reports", deleted)
 
@@ -829,6 +907,14 @@ def create_app(
     async def http_error(_: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code,
                             headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(LegacyDeliveryError)
+    async def legacy_delivery_error(_: Request, exc: LegacyDeliveryError) -> JSONResponse:
+        reason = str(exc)
+        if reason == "protocol_upgrade_required":  # a v3 (1.1+) ID sent to the old endpoint
+            return JSONResponse({"error": "legacy observation uploads require an upgraded client", "reason": reason},
+                                status_code=426)
+        return JSONResponse({"error": "legacy observation not delivered", "reason": reason}, status_code=409)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -981,6 +1067,58 @@ def create_app(
         clear_site_cookie(request, response, session=True)
         return {"ok": True}
 
+    @app.post("/v1/site-login/mc-code")
+    async def site_login_mc_code(body: SiteLoginCodeIn, request: Request, response: Response) -> dict:
+        """Website login with a one-time code from the mc-oauth Minecraft server."""
+        if not settings.mc_oauth_enabled:
+            raise HTTPException(404, "Not Found")
+        rate_limit("site-mc-code-ip", client_ip(request), 10, 60)
+        code = body.code.strip()
+        if not MC_OAUTH_CODE_RE.fullmatch(code):
+            raise HTTPException(400, "invalid or expired code")
+        code_key = hmac.new(settings.secret.encode(), b"mc-code\0" + code.encode(),
+                            hashlib.sha256).hexdigest()
+        # The code space is small (10^6): bound guesses per code and globally,
+        # so distributed guessing cannot cover a meaningful share of live codes.
+        if not limiter.hit_all([
+            ("site-mc-code-code", code_key, 5, 300),
+            ("site-mc-code-global", "all", 300, 60),
+        ]):
+            raise HTTPException(429, "rate limit exceeded")
+        try:
+            resp = await request.app.state.http.get(
+                f"{settings.mc_oauth_url}/code/{code}",
+                headers={"X-MC-OAuth-Secret": settings.mc_oauth_secret},
+                timeout=settings.mc_oauth_timeout_seconds,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            log.warning("mc-oauth request failed", exc_info=True)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        if resp.status_code in (400, 404, 410):
+            raise HTTPException(400, "invalid or expired code")
+        if resp.status_code != 200:
+            log.warning("mc-oauth returned HTTP %d", resp.status_code)
+            raise HTTPException(503, "Minecraft login server unavailable")
+        try:
+            data = resp.json()
+            nickname = str(data["nickname"])
+            uuid = normalize_uuid(str(data["UUID"]))
+            if not USERNAME_RE.fullmatch(nickname):
+                raise ValueError("invalid nickname")
+        except (ValueError, KeyError, TypeError, HTTPException):
+            log.warning("mc-oauth returned a malformed profile")
+            raise HTTPException(503, "Minecraft login server unavailable")
+        pairing, session = site_cookies(request)
+        secret = await asyncio.to_thread(
+            site_logins.create_verified_session, uuid, nickname, pairing, session,
+        )
+        if secret is None:
+            raise HTTPException(403, "banned")
+        clear_site_cookie(request, response)
+        set_site_cookie(request, response, secret, session=True)
+        return {"status": "authenticated", "account": {"uuid": uuid, "nickname": nickname}}
+
     @app.post("/v1/site-login/inspect", dependencies=[Depends(site_mod_ip_limit)])
     def site_login_inspect(
         body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
@@ -1010,6 +1148,9 @@ def create_app(
         if settings.latest_mod_version and settings.mod_download_url.startswith("https://"):
             result["latestVersion"] = settings.latest_mod_version
             result["downloadUrl"] = settings.mod_download_url
+        if settings.mc_oauth_enabled:
+            # The website shows "login through the Minecraft server" only when set.
+            result["mcAuthServer"] = settings.mc_oauth_display_server
         return result
 
     @app.get("/v1/auth/challenge")
@@ -1049,8 +1190,26 @@ def create_app(
             raise HTTPException(403, "banned")
         exp = int(time.time()) + settings.token_ttl_seconds
         return {"token": issue_token(settings.secret, uuid, name, exp), "expiresAt": exp,
-                "uuid": uuid, "name": name}
+                "uuid": uuid, "name": name, "expiresIn": settings.token_ttl_seconds}
 
+    @app.get("/v2/observation-window")
+    def observation_window(request: Request, ident: Annotated[Identity, Depends(require_identity)]) -> dict:
+        rate_limit("observation-window", ident.uuid, 60, 60)
+        return {"ackVersion": ACK_VERSION, "window": window_for(settings.secret, ident.uuid, int(time.time()))}
+
+    def delivery_outcomes(request: Request, rows: list) -> dict | None:
+        if not request.scope["route"].path.startswith("/v2/"):
+            return None
+        if any(row.observationId is None for row in rows):
+            raise HTTPException(400, "versioned observation uploads require observationId")
+        return {}
+
+    def with_outcomes(result: dict, outcomes: dict | None) -> dict:
+        if outcomes is not None:
+            result.update(ackVersion=ACK_VERSION, outcomes=list(outcomes.values()))
+        return result
+
+    @app.post("/v2/reports")
     @app.post("/v1/reports")
     def reports(
         body: ReportsIn,
@@ -1067,7 +1226,9 @@ def create_app(
             cost=n,
         ):
             raise HTTPException(429, "rate limit exceeded")
-        now = int(time.time())
+        outcomes = delivery_outcomes(request, body.reports)
+        now_ms = int(time.time() * 1000)
+        now = now_ms // 1000
         # Seller statistics count unique buyers by this keyed hash; it is never returned by the API.
         buyer_hash = hmac.new(settings.secret.encode(), b"shop-buyer\0" + ident.uuid.encode(),
                               hashlib.sha256).hexdigest()[:32]
@@ -1076,6 +1237,12 @@ def create_app(
         for r in body.reports:
             if settings.trading_worlds and r.world and r.world not in settings.trading_worlds:
                 ignored += 1  # barrel outside the trading world: not stored at all
+                if outcomes is not None:
+                    record_outcome(outcomes, r.observationId, "rejected", "world_not_allowed")
+                continue
+            capture = r.capture(now_ms, outcomes is not None)
+            if capture is None:
+                record_outcome(outcomes, r.observationId, "rejected", "missing_capture")
                 continue
             candidates = [c.model_dump(exclude_none=True) for c in r.candidates]
             item, variant, count, max_stack, price, error = resolve_offer(
@@ -1094,14 +1261,22 @@ def create_app(
                 "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
                 "price_per_item": price, "parse_error": error,
                 "mod_version": body.modVersion,
-                "observed_at": now - r.age, "payment": r.payment, "phase": r.phase,
-                "observation_id": r.observationId,
+                **capture, "payment": r.payment, "phase": r.phase,
+                "observation_id": r.observationId, "open_observation_id": r.openObservationId,
                 "buyer": buyer_hash,
-                "slots_json": json.dumps([s.model_dump() for s in r.slots], separators=(",", ":"))
+                "slots_json": json.dumps([s.model_dump(exclude_none=True) for s in r.slots], separators=(",", ":"))
                 if r.slots is not None else None,
+                # Mods before 1.0.6.2 count a shulker box as itself, not its goods: their reading of
+                # a barrel with shulkers says nothing about the stock kept inside them.
+                "shulker_blind": shulker_blind(
+                    body.modVersion, [c["item"] for c in candidates] + [s.item for s in r.slots or []], item),
             })
-        accepted, duplicates, unparsed = shop_store.ingest(rows, settings.duplicate_window_seconds) \
-            if rows else (0, 0, 0)
+        changed_keys: set[tuple[str, str]] = set()
+        accepted, duplicates, unparsed = shop_store.ingest(
+            rows, settings.duplicate_window_seconds, changed_keys=changed_keys, outcomes=outcomes,
+            secret=settings.secret if outcomes is not None else None,
+        ) if rows else (0, 0, 0)
+        public_cache.invalidate_listings(changed_keys)
         result: dict[str, Any] = {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed,
                                   "ignored": ignored}
         # Optional (mod 1.0.7+): the reporter's own seller state, so the mod polls /v1/shop/events only
@@ -1110,8 +1285,9 @@ def create_app(
             result["shop"] = shop_store.state(ident.uuid)
         except sqlite3.Error:
             log.warning("shop state lookup failed", exc_info=True)
-        return result
+        return with_outcomes(result, outcomes)
 
+    @app.post("/v2/sign-scans")
     @app.post("/v1/sign-scans")
     def post_sign_scans(
         body: SignScansIn,
@@ -1129,40 +1305,52 @@ def create_app(
             cost=n,
         ):
             raise HTTPException(429, "rate limit exceeded")
+        outcomes = delivery_outcomes(request, body.scans)
         if settings.trading_worlds and body.world not in settings.trading_worlds:
-            return {"accepted": 0, "changed": 0, "ignored": n}
-        now = int(time.time())
+            if outcomes is not None:
+                for scan in body.scans:
+                    record_outcome(outcomes, scan.observationId, "rejected", "world_not_allowed")
+            return with_outcomes({"accepted": 0, "changed": 0, "ignored": n}, outcomes)
+        now_ms = int(time.time() * 1000)
         rows = []
         for scan in body.scans:
-            price = resolve_scan(scan.item, scan.variant, scan.maxStack, scan.signs)
-            if price is None:
+            capture = scan.capture(now_ms, outcomes is not None)
+            if capture is None:
+                record_outcome(outcomes, scan.observationId, "rejected", "missing_capture")
                 continue
+            price = None if scan.withdrawn else resolve_scan(scan.item, scan.variant, scan.maxStack, scan.signs)
+            # A legacy, now-unparseable update can supersede an earlier offer at a
+            # known place without occupying storage for arbitrary new non-offers.
             rows.append({
                 "world": body.world, "dimension": body.dimension, "x": scan.x, "y": scan.y, "z": scan.z,
-                "item": scan.item, "variant": scan.variant, "max_stack": scan.maxStack,
-                "signs_json": json.dumps(scan.signs, ensure_ascii=False), "price_per_item": price,
-                "ts": now, "uuid": ident.uuid,
+                "item": scan.item if price is not None else EMPTY_ITEM,
+                "variant": scan.variant if price is not None else "", "max_stack": scan.maxStack,
+                "signs_json": json.dumps(scan.signs, ensure_ascii=False), "price_per_item": price or 0.0,
+                **capture, "ts": capture["observed_at"], "received_at": now_ms // 1000,
+                "uuid": ident.uuid, "only_known": price is None and not scan.withdrawn,
+                "observation_id": scan.observationId,
             })
-        changed = sign_scans.upsert(rows) if rows else 0
-        return {"accepted": len(rows), "changed": changed, "ignored": n - len(rows)}
+        changed_keys: set[tuple[str, str]] = set()
+        accepted, changed = sign_scans.upsert(rows, changed_keys=changed_keys, outcomes=outcomes,
+                                              secret=settings.secret if outcomes is not None else None)
+        public_cache.invalidate_listings(changed_keys)
+        return with_outcomes({"accepted": accepted, "changed": changed, "ignored": n - accepted}, outcomes)
 
     def price_snapshot() -> dict:
         """Shared canonical statistics/cache; internal consumers spend no public quota."""
-        cached = cache.get(settings.prices_cache_seconds)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        rows = db.price_rows_since(now - 2 * max(WINDOWS.values()))  # + previous periods
-        items = compute_stats(
-            rows,
-            now=now,
-            min_reporters=settings.min_reporters,
-            max_solo=settings.max_solo_listings_per_account,
-            outlier_factor=settings.outlier_factor,
-        )
-        result = {"generatedAt": now, "unit": "diamond_per_item", "items": items}
-        cache.set(result)
-        return result
+        def load() -> dict:
+            now = int(time.time())
+            rows = db.price_rows_since(now - 2 * max(WINDOWS.values()))  # + previous periods
+            items = compute_stats(
+                rows,
+                now=now,
+                min_reporters=settings.min_reporters,
+                max_solo=settings.max_solo_listings_per_account,
+                outlier_factor=settings.outlier_factor,
+            )
+            return {"generatedAt": now, "unit": "diamond_per_item", "items": items}
+
+        return public_cache.get_or_compute(("prices",), settings.prices_cache_seconds, load)
 
     @app.get("/v1/prices")
     def prices(request: Request) -> dict:
@@ -1406,16 +1594,15 @@ def create_app(
     @app.get("/v1/overview")
     def overview(request: Request) -> dict:
         rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
-        cached = public_cache.get(("overview",), settings.prices_cache_seconds)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        week = WINDOWS["week"]
-        prices_now = prices(request)["items"]  # cached; counts keys with week data
-        result = {"generatedAt": now, **db.overview(now - week),
-                  "items": sum(1 for v in prices_now.values() if "week" in v)}
-        public_cache.set(("overview",), result)
-        return result
+        def load() -> dict:
+            now = int(time.time())
+            week = WINDOWS["week"]
+            prices_now = price_snapshot()["items"]
+            result = {"generatedAt": now, **db.overview(now - week),
+                      "items": sum(1 for v in prices_now.values() if "week" in v)}
+            return result
+
+        return public_cache.get_or_compute(("overview",), settings.prices_cache_seconds, load)
 
     @app.get("/v1/history")
     def price_history(
@@ -1428,28 +1615,31 @@ def create_app(
         item, variant = parse_key(key)
         cache_key = (("history-updates", key, range) if resolution == "updates"
                      else ("history", key, range))
-        cached = public_cache.get(cache_key, settings.prices_cache_seconds)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        span, _, lookback = HISTORY_RANGES[range]
-        rows = db.price_rows_for_key(item, variant, now - span - lookback)
-        if resolution == "updates":
-            result = {"key": key, "range": range, "resolution": "updates", **history_updates(
-                rows, key=key, now=now, range_name=range,
-                min_reporters=settings.min_reporters,
-                max_solo=settings.max_solo_listings_per_account,
-                outlier_factor=settings.outlier_factor,
-            )}
-        else:
-            result = {"key": key, "range": range, **history(
-                rows, key=key, now=now, range_name=range,
-                min_reporters=settings.min_reporters,
-                max_solo=settings.max_solo_listings_per_account,
-                outlier_factor=settings.outlier_factor,
-            )}
-        public_cache.set(cache_key, result)
-        return result
+        def load() -> dict:
+            now = int(time.time())
+            span, _, lookback = HISTORY_RANGES[range]
+            limit = MAX_UPDATE_ROWS + 1 if resolution == "updates" else None
+            rows = db.price_rows_for_key(item, variant, now - span - lookback, max_rows=limit)
+            if resolution == "updates":
+                try:
+                    return {"key": key, "range": range, "resolution": "updates", **history_updates(
+                        rows, key=key, now=now, range_name=range,
+                        min_reporters=settings.min_reporters,
+                        max_solo=settings.max_solo_listings_per_account,
+                        outlier_factor=settings.outlier_factor,
+                    )}
+                except HistoryLimit as exc:
+                    raise HTTPException(422, "update history too large; request a shorter range or sampled resolution") from exc
+            else:
+                result = {"key": key, "range": range, **history(
+                    rows, key=key, now=now, range_name=range,
+                    min_reporters=settings.min_reporters,
+                    max_solo=settings.max_solo_listings_per_account,
+                    outlier_factor=settings.outlier_factor,
+                )}
+            return result
+
+        return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
 
     def encode_listings_cursor(
         key: str, after: tuple[float, str, str, int, int, int],
@@ -1524,34 +1714,36 @@ def create_app(
         )
         after = decode_listings_cursor(cursor, key) if cursor is not None else None
         cache_key = ("listings", key, page_limit, cursor, include_map_previews)
-        cached = public_cache.get(cache_key, settings.prices_cache_seconds)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        since = now - WINDOWS["week"]
-        sign_only = sign_scans.listings(item, variant, since) if cursor is None and not include_map_previews else []
-        rows, next_after = db.latest_listings(
-            item, variant, since, page_limit, after, include_map_previews, supersede_with_sign_scans=True,
-        )
-        result = {
-            "key": key,
-            "listings": rows,
-            "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
-        }
-        if sign_only:
-            # A report may arrive between the two reads. Prefer the resulting
-            # confirmed row and never return a second row for the same barrel.
-            def place(row: dict) -> tuple:
-                return row["dimension"], row.get("world", ""), row["x"], row["y"], row["z"]
+        def load() -> dict:
+            now = int(time.time())
+            since = now - WINDOWS["week"]
+            rows, next_after = db.latest_listings(
+                item, variant, since, page_limit, after, include_map_previews, supersede_with_sign_scans=True,
+            )
+            result = {
+                "key": key,
+                "listings": rows,
+                "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
+            }
+            if cursor is None and not include_map_previews:
+                # Barrels known only by their sign (price, unknown stock). A separate field, omitted when empty:
+                # older mods require a count for every entry of "listings".
+                sign_only = sign_scans.listings(item, variant, since, MAX_SIGN_LISTINGS + 1)
+                # A report may arrive between the two reads. Prefer the resulting
+                # confirmed row and never return a second row for the same barrel.
+                def place(row: dict) -> tuple:
+                    return row["dimension"], row.get("world", ""), row["x"], row["y"], row["z"]
 
-            confirmed = {place(row) for row in rows}
-            sign_only = [row for row in sign_only if place(row) not in confirmed]
-            if sign_only:
-                result["signListings"] = sign_only
-        # inline PNG previews dominate the size of such pages: count them in the cache budget
-        preview_bytes = sum(len(row.get("mapPreview", "")) for row in rows)
-        public_cache.set(cache_key, result, KeyedCache.DEFAULT_SIZE + preview_bytes)
-        return result
+                confirmed = {place(row) for row in rows}
+                sign_only = [row for row in sign_only if place(row) not in confirmed]
+                if sign_only:
+                    result["signListings"] = sign_only[:MAX_SIGN_LISTINGS]
+                    if len(sign_only) > MAX_SIGN_LISTINGS:
+                        result["signListingsPartial"] = True
+            return result
+
+        # The cache charges each result by its retained size (inline map previews included).
+        return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
 
     @app.get("/v1/comments")
     def get_comments(
@@ -1681,31 +1873,29 @@ def create_app(
     def market_stats_endpoint(request: Request) -> dict:
         rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
         ttl = max(settings.prices_cache_seconds, 300)  # heavier than the other endpoints, changes slowly
-        cached = public_cache.get(("stats",), ttl)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        result = market_stats(
-            db.market_rows_since(now - market_span), now=now,
-            min_reporters=settings.min_reporters,
-            max_solo=settings.max_solo_listings_per_account,
-            outlier_factor=settings.outlier_factor,
-        )
-        public_cache.set(("stats",), result)
-        return result
+        def load() -> dict:
+            now = int(time.time())
+            result = market_stats(
+                db.market_rows_since(now - market_span), now=now,
+                sign_generations=sign_scans.current_generations(now - WINDOWS["week"]),
+                min_reporters=settings.min_reporters,
+                max_solo=settings.max_solo_listings_per_account,
+                outlier_factor=settings.outlier_factor,
+            )
+            return result
+
+        return public_cache.get_or_compute(("stats",), ttl, load)
 
     if local_site or public_profiles:
         def player_snapshot() -> dict:
-            cached = public_cache.get(("players-preview",), settings.prices_cache_seconds)
-            if cached is not None:
-                return cached
-            now = int(time.time())
-            profiles = build_profiles(db.market_rows_since(now - PROFILE_LOOKBACK), now=now)
-            summary_keys = ("name", "activeListings", "sales7d", "sales30d")
-            directory = [{key: p[key] for key in summary_keys} for _, p in sorted(profiles.items())]
-            snapshot = {"asOf": now, "profiles": profiles, "directory": directory}
-            public_cache.set(("players-preview",), snapshot)
-            return snapshot
+            def load() -> dict:
+                now = int(time.time())
+                profiles = build_profiles(db.market_rows_since(now - PROFILE_LOOKBACK), now=now)
+                summary_keys = ("name", "activeListings", "sales7d", "sales30d")
+                directory = [{key: p[key] for key in summary_keys} for _, p in sorted(profiles.items())]
+                return {"asOf": now, "profiles": profiles, "directory": directory}
+
+            return public_cache.get_or_compute(("players-preview",), settings.prices_cache_seconds, load)
 
         @app.get("/v1/players", include_in_schema=False)
         def players_directory(request: Request) -> dict:
@@ -1727,21 +1917,18 @@ def create_app(
     def analysis(request: Request, key: Annotated[str, Query(max_length=230)]) -> dict:
         rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
         item, variant = parse_key(key)
-        cached = public_cache.get(("analysis", key), settings.prices_cache_seconds)
-        if cached is not None:
-            return cached
-        now = int(time.time())
-        result = key_analysis(
-            db.market_rows_since(now - market_span, item, variant), key=key, now=now,
-            min_reporters=settings.min_reporters,
-            max_solo=settings.max_solo_listings_per_account,
-            outlier_factor=settings.outlier_factor,
-        )
-        # New raw arrays may be much larger than the scalar analysis. Account for
-        # each row's dictionary and values in the cache's approximate memory budget.
-        rows_weight = 384 * (len(result["sales"]) + len(result["sellerActivity"]))
-        public_cache.set(("analysis", key), result, KeyedCache.DEFAULT_SIZE + rows_weight)
-        return result
+        def load() -> dict:
+            now = int(time.time())
+            result = key_analysis(
+                db.market_rows_since(now - market_span, item, variant), key=key, now=now,
+                sign_generations=sign_scans.current_generations(now - WINDOWS["week"]),
+                min_reporters=settings.min_reporters,
+                max_solo=settings.max_solo_listings_per_account,
+                outlier_factor=settings.outlier_factor,
+            )
+            return result
+
+        return public_cache.get_or_compute(("analysis", key), settings.prices_cache_seconds, load)
 
     # --- admin ---------------------------------------------------------------
 
@@ -1765,14 +1952,12 @@ def create_app(
             # bans under BEGIN IMMEDIATE. Release resting collateral immediately
             # so the existing operator custody flow can return physical items.
             spot_store.reconcile()
-        cache.invalidate()
         public_cache.clear()
         return {"ok": True, "uuid": uuid}
 
     @app.delete("/v1/admin/bans/{uuid}", dependencies=admin)
     def remove_ban(uuid: str) -> dict:
         removed = db.remove_ban(normalize_uuid(uuid))
-        cache.invalidate()
         public_cache.clear()
         return {"ok": True, "removed": removed}
 
@@ -1795,14 +1980,12 @@ def create_app(
     def delete_reports(uuid: str) -> dict:
         deleted = db.delete_reports_of(normalize_uuid(uuid))
         sign_scans.delete_of(normalize_uuid(uuid))
-        cache.invalidate()
         public_cache.clear()
         return {"deleted": deleted}
 
     @app.post("/v1/admin/reparse", dependencies=admin)
     def reparse() -> dict:
         counts = db.reparse_all()
-        cache.invalidate()
         public_cache.clear()
         return counts
 
@@ -1811,7 +1994,11 @@ def create_app(
         """Download a consistent copy of the whole SQLite database."""
         fd, path = tempfile.mkstemp(prefix="ppltrades-snapshot-", suffix=".db")
         os.close(fd)
-        db.snapshot(path)
+        try:
+            db.snapshot(path)
+        except BaseException:
+            Path(path).unlink(missing_ok=True)
+            raise
         name = time.strftime("ppltrades-%Y%m%d-%H%M%S.db", time.gmtime())
         return FileResponse(path, filename=name, media_type="application/vnd.sqlite3",
                             background=BackgroundTask(os.remove, path))
@@ -1856,8 +2043,7 @@ def create_app(
             return paper_store.snapshot(request.cookies.get("ppltrades_paper"), body)[1]
 
     if local_site:
-        site_path = Path(__file__).resolve().parent.parent / "site"
-        app.mount("/", StaticFiles(directory=site_path, html=True), name="local-site")
+        app.mount("/", StaticFiles(directory=LOCAL_SITE_DIRECTORY, html=True), name="local-site")
 
     return app
 

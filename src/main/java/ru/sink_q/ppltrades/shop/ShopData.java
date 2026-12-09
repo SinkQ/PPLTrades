@@ -35,8 +35,37 @@ public final class ShopData {
         static final Sales ZERO = new Sales(Totals.ZERO, Totals.ZERO, Totals.ZERO);
     }
 
-    public record Slot(int slot, String item, int count) {
+    /** Товар внутри шалкера в ячейке бочки. */
+    public record Content(String item, String variant, int count) {
     }
+
+    /**
+     * Ячейка бочки.
+     * @param contents содержимое шалкера: null — неизвестно (старый мод, старая запись), пустой список — пустой шалкер
+     * @param contentsMore сколько предметов шалкера не перечислено в {@code contents}
+     */
+    public record Slot(int slot, String item, int count, List<Content> contents, int contentsMore) {
+        public Slot(int slot, String item, int count) {
+            this(slot, item, count, null, 0);
+        }
+
+        /** Сколько всего предметов известно внутри шалкера (0 — пуст или неизвестно). */
+        public int contentsTotal() {
+            if (contents == null) {
+                return 0;
+            }
+            long total = contentsMore;
+            for (Content c : contents) {
+                total += c.count();
+            }
+            return (int) Math.min(total, Integer.MAX_VALUE);
+        }
+    }
+
+    /** Не больше стольких записей содержимого на ячейку: защищает экран от раздутого ответа. */
+    static final int MAX_CONTENTS = 8;
+    /** 27 ячеек шалкера по 99 предметов. */
+    static final int MAX_CONTENT_COUNT = 27 * 99;
 
     public record Cheapest(double price, int x, int y, int z, Integer count, Long lastSeen) {
     }
@@ -47,7 +76,10 @@ public final class ShopData {
      * @param undercutSince с какого времени кто-то дешевле (null — никто)
      */
     public record Competition(int offers, int cheaper, Integer rank, Double median, Cheapest cheapest,
-                              Long undercutSince) {
+                              Long undercutSince, boolean partial) {
+        public Competition(int offers, int cheaper, Integer rank, Double median, Cheapest cheapest, Long undercutSince) {
+            this(offers, cheaper, rank, median, cheapest, undercutSince, false);
+        }
         static final Competition NONE = new Competition(0, 0, null, null, null, null);
     }
 
@@ -166,7 +198,8 @@ public final class ShopData {
                     int index = (int) Json.numberOr(s, "slot", -1);
                     int count = (int) Json.numberOr(s, "count", 0);
                     if (slotItem != null && index >= 0 && index < MAX_SLOTS && count > 0 && count <= 99) {
-                        slots.add(new Slot(index, slotItem, count));
+                        slots.add(new Slot(index, slotItem, count, contents(s),
+                                (int) Math.max(0, Math.min(Json.numberOr(s, "contentsMore", 0), MAX_CONTENT_COUNT))));
                     }
                 }
             }
@@ -179,6 +212,30 @@ public final class ShopData {
                 (int) Json.numberOr(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
                 Json.bool(o, "soldOut"), (long) Json.numberOr(o, "lastSeen", 0), (long) Json.numberOr(o, "since", 0),
                 sales(Json.object(o, "sales")), competition(Json.object(o, "competition")));
+    }
+
+    /** Содержимое шалкера ячейки: null, если поля нет (неизвестно); некорректные записи пропускаются. */
+    static List<Content> contents(JsonObject slot) {
+        JsonArray array = Json.array(slot, "contents");
+        if (array == null) {
+            return null;
+        }
+        List<Content> contents = new ArrayList<>();
+        for (JsonElement element : array) {
+            if (contents.size() >= MAX_CONTENTS) {
+                break;
+            }
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject c = element.getAsJsonObject();
+            String item = Json.string(c, "item");
+            double count = Json.numberOr(c, "count", 0);
+            if (item != null && !item.isEmpty() && count >= 1) {
+                contents.add(new Content(item, Json.stringOrEmpty(c, "variant"), (int) Math.min(count, MAX_CONTENT_COUNT)));
+            }
+        }
+        return List.copyOf(contents);
     }
 
     private static Competition competition(JsonObject o) {
@@ -194,7 +251,7 @@ public final class ShopData {
         }
         return new Competition((int) Json.numberOr(o, "offers", 0), (int) Json.numberOr(o, "cheaper", 0),
                 Json.optInt(o, "rank"), Json.number(o, "median"),
-                cheapest, Json.optLong(o, "undercutSince"));
+                cheapest, Json.optLong(o, "undercutSince"), Json.bool(o, "partial"));
     }
 
     private static Event event(JsonObject o) {

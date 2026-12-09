@@ -21,6 +21,45 @@ final class QueueJson {
     private QueueJson() {
     }
 
+    static JsonObject parseRecord(String source) throws IOException {
+        try (JsonReader reader = new JsonReader(new StringReader(source))) {
+            reader.setNestingLimit(64);
+            JsonObject record = GSON.fromJson(reader, JsonObject.class);
+            if (record == null || !(record.get("report") instanceof JsonObject report)
+                    || !(report.get("observationId") instanceof com.google.gson.JsonPrimitive id) || !id.isString()
+                    || reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new IOException("invalid outbox record");
+            }
+            return record;
+        } catch (RuntimeException error) {
+            throw new IOException("invalid outbox record");
+        }
+    }
+
+    /** Stream legacy entries without keeping the parsed array in memory. */
+    static boolean forEachRecord(Path path, int maxEntries, java.util.function.Consumer<JsonObject> accept) throws IOException {
+        String source = PrivateJsonFiles.readIfExists(path, PrivateJsonFiles.QUEUE_MAX_BYTES);
+        if (source == null) return false;
+        try (JsonReader reader = new JsonReader(new StringReader(source))) {
+            reader.setStrictness(Strictness.LENIENT);
+            reader.setNestingLimit(64);
+            int count = 0;
+            reader.beginArray();
+            while (reader.hasNext()) {
+                if (count < maxEntries && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                    JsonObject entry = GSON.fromJson(reader, JsonObject.class);
+                    accept.accept(entry);
+                    count++;
+                } else reader.skipValue();
+            }
+            reader.endArray();
+            if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("invalid legacy outbox");
+        } catch (RuntimeException error) {
+            throw new IOException("invalid legacy outbox");
+        }
+        return true;
+    }
+
     /** Stage the bounded result before adding anything to the live queue. */
     static List<JsonObject> read(Path path, int maxEntries) throws IOException {
         try {

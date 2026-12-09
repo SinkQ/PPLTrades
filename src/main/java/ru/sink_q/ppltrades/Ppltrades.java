@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -83,6 +84,7 @@ public class Ppltrades implements ClientModInitializer {
         });
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            PriceApi.collectionContext(handler, PepeLand.worldId());
             ticks = 0;
             ru.sink_q.ppltrades.shop.ShopNotifier.onJoin();
             refreshVisiblePrices();
@@ -90,13 +92,22 @@ public class Ppltrades implements ClientModInitializer {
                 PriceApi.refreshConfig();
             }
         });
+        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client, next) -> {
+            PriceApi.invalidateCollection();
+            BarrelCollector.reset();
+        });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            PriceApi.invalidateCollection();
+            BarrelCollector.reset();
             ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
             ru.sink_q.ppltrades.price.SignScanner.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> PriceApi.saveQueue());
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            PriceApi.invalidateCollection();
+            PriceApi.finishQueue();
+        });
         PriceApi.loadQueue();
 
         ClientTickEvents.END_CLIENT_TICK.register(Ppltrades::onTick);
@@ -114,6 +125,7 @@ public class Ppltrades implements ClientModInitializer {
             ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc); // проверка уведомлений в одиночной игре
         }
         if (!isPriceTrackingActive()) {
+            PriceApi.invalidateCollection();
             return;
         }
         ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc);
@@ -127,6 +139,7 @@ public class Ppltrades implements ClientModInitializer {
             PriceApi.refreshConfig();
         }
         String world = PepeLand.worldId();
+        PriceApi.collectionContext(mc.getConnection(), world);
         if (world != null && !world.equals(lastWorld)) { // переход между мирами PepeLand
             lastWorld = world;
             LOGGER.info("Мир PepeLand: {} ({})", world,
