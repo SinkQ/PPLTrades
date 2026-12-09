@@ -169,6 +169,29 @@ def sign_mentions(signs: list[list[str]], name: str) -> bool:
     return any(pattern.search(line) for sign in signs for line in sign)
 
 
+# Mods from this version on count the goods inside shulker boxes of a barrel (candidates carry inShulker,
+# slots carry contents); older ones see only the boxes.
+SHULKER_AWARE_VERSION = (1, 0, 6, 2)
+
+
+def _mod_version(version: str) -> tuple[int, ...] | None:
+    match = re.match(r"(\d+(?:\.\d+)*)", version or "")
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def is_shulker_box(item: str) -> bool:
+    return item == "shulker_box" or item.endswith("_shulker_box")
+
+
+def shulker_blind(mod_version: str, items: list[str], product: str) -> bool:
+    """An old mod saw shulker boxes in a barrel whose product is something else: the goods may be
+    inside them, so its stock count (and "sold out") is unknown, not zero. Unknown versions are trusted."""
+    parsed = _mod_version(mod_version)
+    if parsed is None or parsed >= SHULKER_AWARE_VERSION or is_shulker_box(product):
+        return False
+    return any(is_shulker_box(item) for item in items)
+
+
 def _key(item: str, variant: str) -> str:
     return f"{item}@{variant}" if variant else item
 
@@ -286,7 +309,7 @@ class ShopStore:
         # change these without changing the observation; a mod upgrade can change its version.
         content = {k: v for k, v in r.items()
                    if k not in {"ts", "observed_at", "observation_id", "buyer", "mod_version",
-                                "observation_order", "capture_ms", "open_observation_id"}}
+                                "observation_order", "capture_ms", "open_observation_id", "shulker_blind"}}
         token = "legacy:" + hashlib.sha256(
             json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
         ).hexdigest()
@@ -415,6 +438,12 @@ class ShopStore:
         if prev["owner_uuid"] == r["uuid"]:
             # The owner restocks, collects diamonds or changes the signs: just a new baseline.
             self._store(conn, place, r, signs, ts, created_at=prev["created_at"], owner_name=r["name"])
+            return 0
+
+        if r.get("shulker_blind"):
+            # An old mod cannot see goods kept in shulker boxes: comparing its count with a modern
+            # baseline would report sales and "sold out" while the boxes are still full. Keep the
+            # baseline; the next modern reading compares against it.
             return 0
 
         events = 0

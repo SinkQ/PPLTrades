@@ -75,6 +75,40 @@ public final class ShopText {
         return name.append(" (").append(detail).append(")");
     }
 
+    /** Короткое число для угла ячейки: «960», «1.7k», «27k». */
+    public static String compactCount(int count) {
+        if (count < 1000) {
+            return Integer.toString(Math.max(count, 0));
+        }
+        if (count < 10_000) {
+            int tenths = count / 100;
+            return tenths % 10 == 0 ? (tenths / 10) + "k" : (tenths / 10) + "." + (tenths % 10) + "k";
+        }
+        return (count / 1000) + "k";
+    }
+
+    /** Строки подсказки шалкера в превью бочки: «960 × Золотая морковь», «пусто» или «неизвестно». */
+    public static java.util.List<Component> shulkerLines(ShopData.Slot slot) {
+        java.util.List<Component> lines = new java.util.ArrayList<>();
+        if (slot.contents() == null) {
+            lines.add(Component.translatable("ppltrades.shop.slot.contents_unknown").withStyle(ChatFormatting.DARK_GRAY));
+            return lines;
+        }
+        if (slot.contents().isEmpty() && slot.contentsMore() == 0) {
+            lines.add(Component.translatable("ppltrades.shop.slot.contents_empty").withStyle(ChatFormatting.GRAY));
+            return lines;
+        }
+        for (ShopData.Content c : slot.contents()) {
+            lines.add(Component.translatable("ppltrades.shop.slot.content", Integer.toString(c.count()),
+                    itemName(c.item(), c.variant())).withStyle(ChatFormatting.GRAY));
+        }
+        if (slot.contentsMore() > 0) {
+            lines.add(Component.translatable("ppltrades.shop.slot.contents_more", Integer.toString(slot.contentsMore()))
+                    .withStyle(ChatFormatting.DARK_GRAY));
+        }
+        return lines;
+    }
+
     /** Сумма в выбранной в настройках валюте; оценка по табличке помечается «≈». */
     public static MutableComponent money(double diamonds, boolean estimated) {
         MutableComponent amount = PriceDisplay.withUnit(diamonds, PpltradesConfig.get().priceCurrency);
