@@ -49,6 +49,7 @@ _TITLE_PREFIX = r"^\W*(?:(?:фулл?|full|чар(?:ованн(?:ый|ая|ые)
 _PRODUCT_TITLES = (
     (re.compile(_TITLE_PREFIX + r"трезуб(?:ец|цы|ца|цов)\b"), "trident"),
     (re.compile(_TITLE_PREFIX + r"булав(?:ау?|ы|у|ой)\b"), "mace"),
+    (re.compile(_TITLE_PREFIX + r"наблюдател(?:ь|и|я|ей)\b"), "observer"),
     (re.compile(_TITLE_PREFIX + r"(?:пузыр[её]к|пузырьк|бутыл(?:ка|ки|ок))"
                 r"(?:и|а|ов)?[\W_]+опыт[а-я]*\b"), "experience_bottle"),
     (re.compile(_TITLE_PREFIX + r"незеритов(?:ый|ые|ого|ых)[\W_]+меч(?:и|а|ей)?\b"), "netherite_sword"),
@@ -294,6 +295,19 @@ def _named_enchantment(words: list[str]) -> bool:
     return False
 
 
+def _explicit_book_enchantments(titles: list[str]) -> set[str]:
+    """Canonical enchantment labels, optionally prefixed by 'Книга' and followed by a level or price."""
+    names = _names()["enchantments"]
+    result = set()
+    for title in titles:
+        heading = re.sub(r"^(?:чародейская\s+)?книга\s+", "", _label(title))
+        for key, name in names.items():
+            label = _label(name)
+            if label and re.match(re.escape(label) + r"(?=$|\s+(?:\d|[ivx]+\b|шт\b|ст\b|слот\b))", heading):
+                result.add(key)
+    return result
+
+
 def detect_sold_out(candidates: list[dict], signs: list[list[str]], chosen_item: str) -> str | None:
     """Item id to record as sold out, or None if the barrel really holds the product.
 
@@ -476,6 +490,8 @@ _BUNDLE_TITLE = re.compile(
 _COMPOSITE_PRODUCT_TITLE = re.compile(
     r"(?=.*\bалм(?:аз[а-я]*)?\b)(?=.*\bсет(?:ы|ов)?\b)"
     r"|\bнастольн(?:ая\s+игра|ые\s+игры|ой\s+игры)\b"
+    r"|\bголов(?:а|ы|ок|ки)?\s+моб(?:а|ов)\b"
+    r"|^(?:конь|лошадь)(?:\s+(?:конь|лошадь))?(?=$|\s+\d)"
 )
 # «Настольная игра "Кости"»: a name in quotes is the seller's own product (a renamed item, a set, a game).
 # The vanilla item whose word it contains is only the material, so its price must not count for that item.
@@ -575,17 +591,30 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
             return item, variant, count, max_stack, None, error
         if count > 0:
             candidates = [fallback]
-    candidates = merge_dyed_families(candidates, signs)
-
     titles = _sign_titles(signs)
     headings = [_label(title) for title in titles]
+    box_ids = {c["item"] for c in candidates
+               if c["item"] == "shulker_box" or c["item"].endswith("_shulker_box")}
+    generic_box_title = bool(box_ids) and any(title in {"шалкер", "шулкер"} for title in headings)
+    catalog = None
+    if box_ids and not generic_box_title:
+        # A quantity written in shulkers is not evidence that the container is for sale.
+        catalog = _catalog_products(signs)
+        named_boxes = box_ids.intersection(item for group in catalog for item in group)
+        candidates = [c for c in candidates if c["item"] not in box_ids or c["item"] in named_boxes]
+    if not candidates and (item == "shulker_box" or item.endswith("_shulker_box")):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
+    candidates = merge_dyed_families(candidates, signs)
+
     # A kit/game is not a vanilla item, even if a component has a catalog name.
     # Check before catalog fallback or sold-out detection can attribute its price/stock.
     if any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     curated, _ = _titled_products(titles)
     phrases = _named_by_phrase(signs)
-    labels = _catalog_products(signs) if not curated and not phrases else []
+    labels = (catalog if catalog is not None else _catalog_products(signs)) if not curated and not phrases else []
+    if generic_box_title and not curated and not phrases:
+        labels.append(frozenset(box_ids))
     pool = candidates
     if labels:
         named = set().union(*labels)
@@ -601,6 +630,10 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
             return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     picked = choose(pool, signs) or fallback
     item, variant, count, max_stack = (picked["item"], picked.get("variant", ""), picked["count"], picked["maxStack"])
+    if item == "enchanted_book" and (expected := _explicit_book_enchantments(titles)):
+        actual = {part.split("=")[0].split(":")[-1] for part in variant.split(",")}
+        if not expected.intersection(actual):
+            return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     # A bare "Золото" names the material, not a golden food item left in a slot.
     if (not curated and not phrases and not labels and "золото" in headings
             and item not in {"gold_ingot", "gold_block", "gold_nugget", "raw_gold", "raw_gold_block"}):

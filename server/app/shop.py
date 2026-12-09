@@ -1,8 +1,8 @@
 """Seller dashboard: a player's own trade barrels, inferred purchases and notifications.
 
-A barrel belongs to the player whose nickname is written on one of its signs (PepeLand signs carry the
-seller's nickname). The owner's own mod claims it the first time it reports the barrel; from then on every
-observation of that barrel (from any PPLTrades user) is compared with the previous one:
+The first matching account claims a barrel using its sign's seller line. This is a client-reported
+claim, not independent proof of Minecraft ownership. A fresh observation from another account only
+updates the dashboard when the sign still identifies the same seller:
 
 * less of the same product than before, seen by someone else -> an inferred purchase (``sale`` event);
 * nothing left -> also a ``sold_out`` event, so the owner knows to restock;
@@ -15,10 +15,10 @@ barrel are only noticed on the next observation, so an event carries ``since`` (
 ``ts`` (when the change was seen). Events stay unread until the owner's mod acknowledges them, within
 the event-count and 90-day retention limits.
 
-Competition: every priced observation of another barrel with the same product is compared with the owners'
-prices. A cheaper offer creates an ``undercut`` event once per competitor (again only if it drops further), and
-``shop_undercuts`` remembers since when that competitor has been cheaper, so the dashboard can compare the sales
-rate before and after being undercut.
+Competition: priced observations of another barrel with the same product are compared with fresh owners'
+prices within bounded candidate/link limits. A cheaper offer creates an ``undercut`` event once per
+competitor (again only if it drops further). ``shop_undercuts`` remembers since when that competitor has
+been cheaper, so the dashboard can compare the sales rate before and after being undercut.
 
 Buyers stay anonymous: a purchase seen by the buyer's own mod (open -> close) stores only a keyed hash of the
 buyer, and the API returns per-response sequence numbers, which are enough for unique/returning buyer counts.
@@ -41,6 +41,7 @@ import time
 from typing import Any, Literal
 
 from .db import Database
+from .market import NICK_RE
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT
 
 SCHEMA = """
@@ -66,6 +67,8 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
+CREATE INDEX IF NOT EXISTS idx_shop_barrels_competition
+    ON shop_barrels(world, item, variant, last_seen DESC) WHERE count>0 AND price_per_item>0;
 CREATE TABLE IF NOT EXISTS shop_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_uuid TEXT NOT NULL,
@@ -148,18 +151,32 @@ HISTORY_SECONDS = 30 * 86400
 MAX_HISTORY_ROWS = 5000
 # Listings seen within this period count as current competitors.
 COMPETITION_SECONDS = 7 * 86400
+# Best-effort notification coverage, not an exhaustive product-wide join. Existing links take
+# priority over new candidates; both sides of the graph are capped, without evicting live links
+# just to admit a new competitor (which would allow notification churn).
+MAX_COMPETITION_TARGETS = 64
+MAX_UNDERCUTS_PER_BARREL = 32
 CLOCK_RETENTION_SECONDS = COMPETITION_SECONDS
 # Prices are floats per item: ignore differences below this relative tolerance.
 PRICE_EPSILON = 1e-6
-_NAME_CHARS = "A-Za-z0-9_"
+_OWNER_LINE = re.compile(r"(?:продавец|владелец|seller|owner)\s*:\s*([A-Za-z0-9_]{3,16})[.!]?", re.IGNORECASE)
 
 
-def sign_mentions(signs: list[list[str]], name: str) -> bool:
-    """The nickname stands on a sign as a whole word (case-insensitive)."""
-    if not name:
-        return False
-    pattern = re.compile(rf"(?<![{_NAME_CHARS}]){re.escape(name)}(?![{_NAME_CHARS}])", re.IGNORECASE)
-    return any(pattern.search(line) for sign in signs for line in sign)
+def sign_identifies_owner(signs: list[list[str]], name: str) -> bool:
+    """Prefer a unique explicit seller field, otherwise a unique trailing nickname."""
+    explicit = set()
+    trailing = set()
+    for sign in signs:
+        lines = [(i, line.strip()) for i, line in enumerate(sign) if line.strip()]
+        for _, line in lines:
+            if match := _OWNER_LINE.fullmatch(line):
+                explicit.add(match[1].casefold())
+        if lines and (lines[-1][0] >= 2 or len(lines) > 1):
+            for _, line in reversed(lines):
+                if not NICK_RE.fullmatch(line):
+                    break
+                trailing.add(line.casefold())
+    return bool(name) and (explicit or trailing) == {name.casefold()}
 
 
 def _key(item: str, variant: str) -> str:
@@ -289,7 +306,7 @@ class ShopStore:
             (r["uuid"], token, ts, r["ts"]),
         )
         if prev is not None:
-            if prev["owner_uuid"] != r["uuid"] and not sign_mentions(
+            if prev["owner_uuid"] != r["uuid"] and not sign_identifies_owner(
                 json.loads(r["signs_json"]), prev["owner_name"],
             ):
                 # Crowd observations do not authorize deleting/transferring another owner's claim.
@@ -312,7 +329,7 @@ class ShopStore:
         prev = conn.execute(
             "SELECT * FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
-        reporter_owns_sign = sign_mentions(signs, r["name"])
+        reporter_owns_sign = sign_identifies_owner(signs, r["name"])
 
         if prev is None:
             if not reporter_owns_sign:
@@ -409,13 +426,38 @@ class ShopStore:
              payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after),
         )
 
+    @staticmethod
+    def _competition_links(
+        conn: sqlite3.Connection, place: tuple, cutoff: int, price: float | None,
+    ) -> tuple[list[sqlite3.Row], bool]:
+        """Bounded, primary-key-prefix cleanup/admission check for one owner's barrel.
+
+        Pre-limit before checking freshness: even a legacy oversized/stale set cannot turn an
+        ingestion into an unbounded scan/delete. Oversized sets drain incrementally; never grow
+        them while there may be unseen rows.
+        """
+        rows = conn.execute(
+            "SELECT rowid AS link_id, price, last_seen "
+            "FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? LIMIT ?",
+            (*place, MAX_UNDERCUTS_PER_BARREL + 1),
+        ).fetchall()
+        kept = []
+        for i, link in enumerate(rows):
+            if (i >= MAX_UNDERCUTS_PER_BARREL or link["last_seen"] < cutoff or price is None
+                    or link["price"] >= price * (1 - PRICE_EPSILON)):
+                conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (link["link_id"],))
+            else:
+                kept.append(link)
+        return kept, len(rows) > MAX_UNDERCUTS_PER_BARREL
+
     def _competition(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
-        """Compare a priced observation with every tracked barrel selling the same product."""
+        """Refresh bounded links, then consider an indexed, bounded set of fresh targets."""
         world = r.get("world", "")
         competitor = (world, r["dimension"], r["x"], r["y"], r["z"])
         ts = r.get("observed_at", r["ts"])
+        cutoff = r["ts"] - COMPETITION_SECONDS
         price = r.get("price_per_item")
-        priced = price is not None and price > 0 and not _sold_out(r["item"], r["variant"]) \
+        priced = price is not None and price > 0 and r["count"] > 0 and not _sold_out(r["item"], r["variant"]) \
             and r["variant"] != UNRESOLVED_VARIANT
         own = conn.execute(
             "SELECT owner_uuid, price_per_item, count FROM shop_barrels "
@@ -423,50 +465,78 @@ class ShopStore:
         ).fetchone()
         if own is not None:
             # A tracked barrel changed: forget competitors that are no longer cheaper than its price.
-            if own["count"] <= 0 or own["price_per_item"] is None:
-                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=?",
-                             competitor)
-            else:
-                conn.execute(
-                    "DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? AND price>=?",
-                    (*competitor, own["price_per_item"] * (1 - PRICE_EPSILON)),
-                )
-        if not priced:
-            conn.execute("DELETE FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=?",
-                         competitor)
-            return 0
-        # A priced switch A -> B must end A's undercut period too. Also remove orphaned links
-        # and links to the competitor's own barrels after an authenticated claim.
-        conn.execute(
-            "DELETE FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=? "
-            "AND NOT EXISTS (SELECT 1 FROM shop_barrels b WHERE b.world=shop_undercuts.world "
-            "AND b.dimension=shop_undercuts.dimension AND b.x=shop_undercuts.x "
-            "AND b.y=shop_undercuts.y AND b.z=shop_undercuts.z AND b.item=? AND b.variant=? "
-            "AND b.count>0 AND b.owner_uuid<>?)",
-            (*competitor, r["item"], r["variant"], own["owner_uuid"] if own is not None else ""),
-        )
-        mine = conn.execute(
-            "SELECT * FROM shop_barrels WHERE world=? AND item=? AND variant=? AND count>0 "
-            "AND price_per_item IS NOT NULL AND owner_uuid<>? AND NOT (dimension=? AND x=? AND y=? AND z=?)",
-            (world, r["item"], r["variant"], own["owner_uuid"] if own is not None else "",
-             r["dimension"], r["x"], r["y"], r["z"]),
+            own_price = own["price_per_item"]
+            if own["count"] <= 0 or own_price is None or own_price <= 0:
+                own_price = None
+            self._competition_links(conn, competitor, cutoff, own_price)
+        competitor_owner = own["owner_uuid"] if own is not None else ""
+        links = conn.execute(
+            "SELECT rowid AS link_id, dimension, x, y, z, price, last_seen "
+            "FROM shop_undercuts WHERE world=? AND cdimension=? AND cx=? AND cy=? AND cz=? LIMIT ?",
+            (*competitor, MAX_COMPETITION_TARGETS + 1),
         ).fetchall()
-        events = 0
-        for barrel in mine:
-            key = (world, barrel["dimension"], barrel["x"], barrel["y"], barrel["z"],
-                   r["dimension"], r["x"], r["y"], r["z"])
-            if price >= barrel["price_per_item"] * (1 - PRICE_EPSILON):
-                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
-                             "AND cdimension=? AND cx=? AND cy=? AND cz=?", key)
-                continue
-            known = conn.execute(
-                "SELECT price, last_seen FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
-                "AND cdimension=? AND cx=? AND cy=? AND cz=?", key,
+        oversized = len(links) > MAX_COMPETITION_TARGETS
+        if oversized:
+            conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (links.pop()["link_id"],))
+        if not priced:
+            for link in links:
+                conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (link["link_id"],))
+            return 0
+        # Refresh existing links even if newer, unrelated barrels fill the candidate window.
+        # All reverse-link reads/deletes are bounded too, including pre-hardening databases.
+        columns = "world, dimension, x, y, z, owner_uuid, item, variant, count, price_per_item, last_seen"
+        mine = []
+        seen = set()
+        for link in links:
+            place = (world, link["dimension"], link["x"], link["y"], link["z"])
+            seen.add(place)
+            barrel = conn.execute(
+                f"SELECT {columns} FROM shop_barrels WHERE world=? AND dimension=? AND x=? AND y=? AND z=?",
+                place,
             ).fetchone()
-            if known is not None and ts - known["last_seen"] > COMPETITION_SECONDS:
-                conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=? "
-                             "AND cdimension=? AND cx=? AND cy=? AND cz=?", key)
+            if barrel is None:
+                conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (link["link_id"],))
+            else:
+                mine.append((barrel, link))
+        budget = MAX_COMPETITION_TARGETS - len(links)
+        if budget > 0 and not oversized:
+            # LIMIT must precede owner/price exclusions. Filtering those in SQL could walk
+            # arbitrarily many same-owner/non-undercut rows before satisfying the limit.
+            candidates = conn.execute(
+                f"SELECT {columns} FROM shop_barrels INDEXED BY idx_shop_barrels_competition "
+                "WHERE world=? AND item=? AND variant=? AND count>0 AND price_per_item>0 AND last_seen>=? "
+                "ORDER BY last_seen DESC LIMIT ?",
+                (world, r["item"], r["variant"], cutoff, MAX_COMPETITION_TARGETS),
+            ).fetchall()
+            for barrel in candidates:
+                place = (world, barrel["dimension"], barrel["x"], barrel["y"], barrel["z"])
+                if place not in seen:
+                    mine.append((barrel, None))
+                    budget -= 1
+                    if budget == 0:
+                        break
+        events = 0
+        for barrel, known in mine:
+            place = (world, barrel["dimension"], barrel["x"], barrel["y"], barrel["z"])
+            if (place == competitor or barrel["owner_uuid"] == competitor_owner
+                    or (barrel["item"], barrel["variant"]) != (r["item"], r["variant"])
+                    or barrel["last_seen"] < cutoff or barrel["count"] <= 0
+                    or barrel["price_per_item"] is None or barrel["price_per_item"] <= 0
+                    or price >= barrel["price_per_item"] * (1 - PRICE_EPSILON)):
+                # Product switches, price rises, owner claims and stale owners end a period.
+                if known is not None:
+                    conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (known["link_id"],))
+                continue
+            target_links, target_oversized = self._competition_links(
+                conn, place, cutoff, barrel["price_per_item"],
+            )
+            if known is not None and not any(link["link_id"] == known["link_id"] for link in target_links):
+                # A stale link starts a new period; a legacy overflow link is not re-admitted.
+                conn.execute("DELETE FROM shop_undercuts WHERE rowid=?", (known["link_id"],))
                 known = None
+            if known is None and (target_oversized or len(target_links) >= MAX_UNDERCUTS_PER_BARREL):
+                continue
+            key = (*place, r["dimension"], r["x"], r["y"], r["z"])
             if known is not None and price >= known["price"] * (1 - PRICE_EPSILON):
                 conn.execute(
                     "UPDATE shop_undercuts SET price=?, last_seen=? "
@@ -635,6 +705,28 @@ class ShopStore:
             since = [t for t in since if t is not None]
             result["undercutSince"] = min(since) if since else None
         return result
+
+    def site_snapshot(self, conn: sqlite3.Connection, uuid: str) -> dict:
+        """Only the signed-in owner's stock and sold-out events; independent of mod acknowledgements."""
+        barrels = conn.execute(
+            "SELECT item, variant, dimension, x, y, z, count, price_per_item, last_seen FROM shop_barrels "
+            "WHERE owner_uuid=? ORDER BY last_seen DESC, dimension, x, y, z LIMIT 200", (uuid,),
+        )
+        result = [
+            {"item": r["item"], "key": _key(r["item"], r["variant"]), "dimension": r["dimension"],
+             "x": r["x"], "y": r["y"], "z": r["z"],
+             "soldOut": r["count"] == 0 and r["variant"] != UNRESOLVED_VARIANT,
+             "stock": None if r["variant"] == UNRESOLVED_VARIANT else r["count"],
+             "price": r["price_per_item"], "lastSeen": r["last_seen"]} for r in barrels
+        ]
+        events = conn.execute(
+            "SELECT id, item, variant, dimension, x, y, z, ts FROM shop_events "
+            "WHERE owner_uuid=? AND kind='sold_out' ORDER BY id DESC LIMIT 50", (uuid,),
+        )
+        return {"barrels": result, "sellouts": [
+            {"id": r["id"], "item": r["item"], "key": _key(r["item"], r["variant"]),
+             "dimension": r["dimension"], "x": r["x"], "y": r["y"], "z": r["z"], "ts": r["ts"]} for r in events
+        ]}
 
     def events(self, uuid: str, *, after: int, limit: int, unread_only: bool) -> list[dict]:
         sql = "SELECT * FROM shop_events WHERE owner_uuid=? AND id>?"

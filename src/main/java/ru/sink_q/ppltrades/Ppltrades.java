@@ -53,6 +53,7 @@ public class Ppltrades implements ClientModInitializer {
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_F7, KEY_CATEGORY));
         SiteLoginCommand.register();
         ru.sink_q.ppltrades.shop.ShopScreen.register();
+        ru.sink_q.ppltrades.exchange.ExchangeScreen.register();
         BarrelHighlight.register();
         ru.sink_q.ppltrades.sign.SignHints.register();
         if (LitematicaMixinPlugin.supported()) {
@@ -108,6 +109,7 @@ public class Ppltrades implements ClientModInitializer {
             }
         }
         ru.sink_q.ppltrades.shop.ShopScreen.tick(mc);
+        ru.sink_q.ppltrades.exchange.ExchangeScreen.tickOpen(mc);
         if (PriceApi.localBackend() && !PepeLand.isConnected()) {
             ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc); // проверка уведомлений в одиночной игре
         }

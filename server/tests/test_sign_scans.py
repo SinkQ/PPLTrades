@@ -99,11 +99,39 @@ def test_new_sign_after_the_last_opening_is_shown(client: TestClient) -> None:
         db._conn.execute("UPDATE reports SET ts=ts-60")
     client.post("/v1/sign-scans", json=scans(scan(sign=["Редстоун", "1 ст - 1 алм", "", "MrGrand434"])),
                 headers=token())
-    [lot] = listings(client)["signListings"]
+    data = listings(client)
+    [lot] = data["signListings"]
     assert lot["price"] == pytest.approx(1 / 64)
+    assert data["listings"] == []
+    with db._lock:
+        assert db._conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 1
     # the same text as the opened barrel: the opened state already tells more
     client.post("/v1/sign-scans", json=scans(scan()), headers=token())
-    assert "signListings" not in listings(client)
+    data = listings(client)
+    assert "signListings" not in data and data["listings"][0]["count"] == 1280
+
+
+def test_stale_report_is_filtered_before_pagination_even_after_product_changes(client: TestClient) -> None:
+    for x in (10, 11, 12):
+        assert client.post("/v1/reports", json=report(x=x), headers=token()).status_code == 200
+    db = client.app.state.db
+    with db._lock:
+        db._conn.execute("UPDATE reports SET ts=ts-60")
+    other_item = scan(sign=["Алмазная кирка", "1 шт - 5 алм"], item="diamond_pickaxe")
+    r = client.post("/v1/sign-scans", json=scans(other_item), headers=token(OTHER))
+    assert r.status_code == 200 and r.json()["accepted"] == 1
+    params = {"key": "redstone", "limit": 1}
+    page = client.get("/v1/listings", params=params).json()
+    assert [row["x"] for row in page["listings"]] == [11]
+    assert "signListings" not in page
+    assert page["nextCursor"] is not None
+    second = client.get("/v1/listings", params=params | {"cursor": page["nextCursor"]}).json()
+    assert [row["x"] for row in second["listings"]] == [12]
+    assert second["nextCursor"] is None
+    assert client.get("/v1/listings", params={"key": "diamond_pickaxe"}).json()["signListings"][0]["x"] == 10
+    # When the scan is removed by a ban, the last real report is visible again.
+    client.post("/v1/admin/bans", json={"uuid": OTHER}, headers={"X-Admin-Token": "admin"}).raise_for_status()
+    assert [row["x"] for row in listings(client)["listings"]] == [10, 11, 12]
 
 
 def test_sign_scans_require_a_token_and_an_allowed_server(client: TestClient) -> None:

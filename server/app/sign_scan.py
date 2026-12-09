@@ -116,9 +116,10 @@ class SignScanStore:
                 "SELECT s.dimension, s.world, s.x, s.y, s.z, s.price_per_item, s.max_stack, s.signs_json, s.ts "
                 "FROM sign_scans s "
                 f"WHERE s.item=? AND s.variant=? AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans){where} "
-                "AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.dimension=s.dimension AND r.world=s.world "
+                "AND COALESCE((SELECT r.ts<s.ts AND r.signs_json<>s.signs_json FROM reports r "
+                "WHERE r.dimension=s.dimension AND r.world=s.world "
                 "AND r.x=s.x AND r.y=s.y AND r.z=s.z AND r.ts>=? AND r.uuid NOT IN (SELECT uuid FROM bans) "
-                "AND (r.ts>=s.ts OR r.signs_json=s.signs_json)) "
+                "ORDER BY r.ts DESC, r.id DESC LIMIT 1), 1) "
                 "ORDER BY s.price_per_item, s.dimension, s.world, s.x, s.y, s.z LIMIT ?",
                 (item, variant, since, *params, since, limit),
             ).fetchall()

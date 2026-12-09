@@ -16,6 +16,7 @@ from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT
 from .stats import CURRENCY_ITEMS, HISTORY_RANGES, PriceRow, current_state, history, round_sig, window_stats
 
 DAY = 86400
+ANALYSIS_MAX_SALES = 5000  # newest raw sales sent by /v1/analysis
 WEEK = 7 * DAY
 SOLD_OUT_GLITCH_SECONDS = 5
 SAME_MOMENT_SECONDS = 1  # goods then "sold out" from one player: a real purchase takes longer
@@ -60,7 +61,7 @@ def is_hidden_market_item(item: str, variant: str = "") -> bool:
     """Hide bundle listings except the client's canonical map-art bundle variant."""
     if item == "bundle" and variant == "map_art":
         return False
-    return item == "bundle" or item.endswith("_bundle")
+    return item in {"bundle", "shulker_box"} or item.endswith(("_bundle", "_shulker_box"))
 
 
 def is_gallery_item(row: MarketRow) -> bool:
@@ -396,6 +397,7 @@ def market_stats(
             "week": week,
             "prev": _revenue_summary(prev_sellers, prev_total),
             "top": top_earners(sales, week_start, end),
+            "topDay": top_earners(sales, now - DAY, end),
         },
         "activity": grid,
         "activityWeeks": weeks,
@@ -435,12 +437,28 @@ def key_analysis(
 
     # items sold per day over the last 14 days (or since the first observation, if more recent)
     since = now - 2 * WEEK
-    sold = sum(s.items for s in estimate_sales(rows) if s.key == key and since <= s.ts <= now)
+    key_sales = [s for s in estimate_sales(rows) if s.key == key and s.ts <= now]
+    sold = sum(s.items for s in key_sales if since <= s.ts)
     covered = max(1.0, min(14.0, (now - rows[0].ts) / DAY)) if rows else 14.0
     sold_per_day = sold / covered if sold else None
 
+    # Raw material for the client, which derives its own figures (sales and revenue per day, per seller,
+    # any window) without a backend update: every estimated sale and when each seller listed the key.
+    activity: dict[str, list[int]] = {}
+    for r in rows:
+        if r.ts <= now and is_goods(r) and r.key == key and (s := seller_of(r.signs)):
+            seen = activity.setdefault(s, [r.ts, r.ts])
+            seen[1] = r.ts
+    raw_sales = [{"t": s.ts, "seller": s.seller, "items": s.items, "price": round_sig(s.revenue / s.items, 6)}
+                 for s in key_sales[-ANALYSIS_MAX_SALES:]]
+
     return {
         "key": key,
+        "observedSince": rows[0].ts if rows else None,
+        "sales": raw_sales,
+        "salesTruncated": len(key_sales) > ANALYSIS_MAX_SALES,
+        "sellerActivity": [{"seller": nick, "first": first, "last": last}
+                           for nick, (first, last) in sorted(activity.items())],
         "vsAvg": _pct(vs_avg),
         "spread": _pct(spread),
         "volatility": _pct(volatility),

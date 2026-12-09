@@ -76,23 +76,19 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         return (CATEGORY_COUNT + 2) / 3;
     }
 
-    /**
-     * «Мои бочки» в правой части шапки. Если подпись не помещается правее заголовка, остаётся только иконка.
-     *
-     * @param fullWidth ширина кнопки с подписью
-     * @param titleEnd  правый край заголовка
-     */
-    Rect myBarrels(int fullWidth, int titleEnd) {
-        int right = panel.right() - 12;
-        // слева от «Мои бочки» ещё квадратная кнопка настроек
-        int reserved = CONTROL_HEIGHT + GAP;
-        int width = right - fullWidth - reserved >= titleEnd + GAP * 2 ? fullWidth : CONTROL_HEIGHT;
-        return new Rect(Math.max(close.right() + GAP + reserved, right - width), close.y(), width, CONTROL_HEIGHT);
-    }
+    record HeaderActions(Rect settings, Rect exchange, Rect barrels) {}
 
-    /** Квадратная кнопка настроек сразу слева от «Мои бочки». */
-    Rect settings(Rect myBarrels) {
-        return new Rect(myBarrels.x() - GAP - CONTROL_HEIGHT, myBarrels.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
+    /** Labels give way to icons on narrow screens. */
+    HeaderActions headerActions(int exchangeWidth, int barrelsWidth, int titleEnd) {
+        int right = panel.right() - 12;
+        int extra = right - titleEnd - 3 * CONTROL_HEIGHT - 4 * GAP;
+        int exchange = extra >= exchangeWidth - CONTROL_HEIGHT ? exchangeWidth : CONTROL_HEIGHT;
+        extra -= exchange - CONTROL_HEIGHT;
+        int barrels = extra >= barrelsWidth - CONTROL_HEIGHT ? barrelsWidth : CONTROL_HEIGHT;
+        Rect b = new Rect(right - barrels, close.y(), barrels, CONTROL_HEIGHT);
+        Rect e = new Rect(b.x() - GAP - exchange, close.y(), exchange, CONTROL_HEIGHT);
+        Rect s = new Rect(e.x() - GAP - CONTROL_HEIGHT, close.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
+        return new HeaderActions(s, e, b);
     }
 
     int contentWidth() {

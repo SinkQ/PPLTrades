@@ -53,6 +53,28 @@ def position(browser, asset, quantity, **kwargs):
                        headers=kwargs.pop("headers", SITE_HEADERS), **kwargs)
 
 
+def test_site_shop_is_private_and_shows_sellouts_even_after_mod_ack(client):
+    endpoint = "/v1/site-shop"
+    assert client.get(endpoint, headers=bearer()).status_code == 401
+    with client.app.state.db._conn as conn:
+        for uuid, x in [(ACCOUNT, 10), (OTHER, 20)]:
+            conn.execute(
+                "INSERT INTO shop_barrels (world,dimension,x,y,z,owner_uuid,owner_name,item,variant,count,signs_json,created_at,last_seen)"
+                " VALUES ('','overworld',?,0,0,?,'Steve','white_wool','',0,'[]',1,2)", (x, uuid),
+            )
+            conn.execute(
+                "INSERT INTO shop_events (owner_uuid,ts,kind,world,dimension,x,y,z,item,delivered)"
+                " VALUES (?,2,'sold_out','','overworld',?,0,0,'wool',1)", (uuid, x),
+            )
+    login(client)
+    response = client.get(endpoint)
+    assert response.headers["cache-control"] == "no-store"
+    assert [r["x"] for r in response.json()["barrels"]] == [10]
+    assert response.json()["barrels"][0]["soldOut"] is True
+    assert [r["x"] for r in response.json()["sellouts"]] == [10]
+    assert client.get(endpoint, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+
 def asset(browser, code, **overrides):
     body = {"name": "Example share", "kind": "stock", "priceDiamonds": "12.5", **overrides}
     return browser.put(f"{ASSETS}/{code}", headers=ADMIN, json=body)

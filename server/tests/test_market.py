@@ -166,6 +166,18 @@ def test_market_stats_kpis_and_revenue() -> None:
          "topItemCount": 64, "topItemPrice": 0.5}]
 
 
+def test_daily_top_excludes_sales_older_than_24_hours() -> None:
+    now = int(time.time())
+    stats = market_stats([
+        row(now - 90010, count=64), row(now - 90000, count=40),
+        row(now - 86410, count=40), row(now - 86400, count=38),
+        row(now, count=34),
+    ], now=now)
+    assert stats["revenue"]["top"][0]["revenue"] == 15
+    entry = stats["revenue"]["topDay"][0]
+    assert (entry["revenue"], entry["sales"], entry["topItemCount"]) == (3, 2, 6)
+
+
 def test_top_earners() -> None:
     def sale(ts: int, seller: str | None, key: str, revenue: float) -> Sale:
         return Sale(ts, seller, key, 1, revenue)
@@ -199,9 +211,27 @@ def test_key_analysis() -> None:
     assert a["spread"] == pytest.approx(33.3, abs=0.1)  # median 0.75, min 0.5
     assert a["top3"] == 100.0
     assert a["soldPerDay"] is not None and a["supplyDays"] is not None
+    assert [(s["items"], s["price"]) for s in a["sales"]] == [(10, 1.0), (10, 1.0), (10, 2.0), (10, 1.0)]
+    assert all(s["seller"] == "MrGrand434" for s in a["sales"]) and not a["salesTruncated"]
+    assert a["observedSince"] == rows[0].ts
+    assert [(s["seller"], s["first"], s["last"]) for s in a["sellerActivity"]] == [
+        ("Kiozort", now - 30, now - 30), ("MrGrand434", rows[0].ts, rows[4].ts),
+    ]
     empty = key_analysis([], key="nothing", now=now)
-    assert empty == {"key": "nothing", "vsAvg": None, "spread": None, "volatility": None, "stock": 0,
+    assert empty == {"key": "nothing", "observedSince": None, "sales": [], "salesTruncated": False,
+                     "sellerActivity": [], "vsAvg": None, "spread": None, "volatility": None, "stock": 0,
                      "soldPerDay": None, "supplyDays": None, "sellers": 0, "top3": None, "days": 0}
+
+
+def test_analysis_truncates_only_raw_sales(monkeypatch) -> None:
+    now = int(time.time())
+    rows = [row(now - 1000 + i * 60, x=5, count=10 - i) for i in range(5)]
+    full = key_analysis(rows, key="redstone", now=now)
+    monkeypatch.setattr("app.market.ANALYSIS_MAX_SALES", 2)
+    short = key_analysis(rows, key="redstone", now=now)
+    assert len(full["sales"]) == 4 and short["sales"] == full["sales"][-2:]
+    assert short["salesTruncated"] is True
+    assert short["soldPerDay"] == full["soldPerDay"] and short["sellerActivity"] == full["sellerActivity"]
 
 
 # --- API -----------------------------------------------------------------------------
@@ -224,7 +254,7 @@ def test_stats_endpoint(client: TestClient) -> None:
     assert set(stats) == STATS_KEYS
     assert stats["kpi"]["listings"] == 1 and stats["stock"] == {"glass": 1280}
     assert stats["revenue"]["week"]["total"] == 10.0  # 1280 redstone at 2 stacks per diamond sold out
-    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top"}
+    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top", "topDay"}
     assert all(set(t) == {"nick", "revenue", "sales", "topItem", "topItemShare",
                                      "topItemCount", "topItemPrice"} for t in stats["revenue"]["top"])
     assert client.get("/v1/stats").json() == stats  # cached
@@ -241,9 +271,10 @@ def test_analysis_endpoint(client: TestClient) -> None:
     client.post("/v1/reports", headers=token(), json=body(report(x=1), report(x=2, sign=SIGN[:3] + ["Kiozort"])))
     a = client.get("/v1/analysis", params={"key": "redstone"}).json()
     assert set(a) == {"key", "vsAvg", "spread", "volatility", "stock", "soldPerDay", "supplyDays",
-                      "sellers", "top3", "days"}
+                      "sellers", "top3", "days", "observedSince", "sales", "salesTruncated", "sellerActivity"}
     assert a["key"] == "redstone" and a["stock"] == 2560 and a["sellers"] == 2 and a["days"] == 1
     assert a["spread"] == 0.0 and a["soldPerDay"] is None
+    assert a["sales"] == [] and {s["seller"] for s in a["sellerActivity"]} == {"MrGrand434", "Kiozort"}
     assert client.get("/v1/analysis", params={"key": "redstone"}).json() == a
 
     unknown = client.get("/v1/analysis", params={"key": "enchanted_book@mending=1"})

@@ -133,6 +133,8 @@ class Database:
             self._migrate()
 
     def _migrate(self) -> None:
+        if "reporter_nickname" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(comment_reports)")}:
+            self._conn.execute("ALTER TABLE comment_reports ADD COLUMN reporter_nickname TEXT")
         """Columns added after the first release (CREATE TABLE IF NOT EXISTS doesn't add them)."""
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(reports)")}
         if "variant" not in columns:
@@ -241,7 +243,8 @@ class Database:
     # stats key: "enchanted_book@sharpness=1" for items with a variant, else the item id
     _KEY_SQL = "CASE WHEN variant='' THEN item ELSE item || '@' || variant END"
     # Keep hidden observations as barrel state changes, but do not expose their prices.
-    _HIDDEN_MARKET_SQL = "((item='bundle' AND variant<>'map_art') OR item GLOB '*_bundle')"
+    _HIDDEN_MARKET_SQL = ("((item='bundle' AND variant<>'map_art') OR item GLOB '*_bundle' "
+                          "OR item='shulker_box' OR item GLOB '*_shulker_box')")
     _PUBLIC_PRICE_SQL = f"CASE WHEN {_HIDDEN_MARKET_SQL} THEN NULL ELSE price_per_item END"
     # A barrel is identified by world + dimension + position: all PepeLand worlds are "minecraft:overworld",
     # so the same coordinates in two worlds are two different barrels.
@@ -316,6 +319,8 @@ class Database:
         limit: int,
         after: tuple[float, str, str, int, int, int] | None = None,
         include_map_previews: bool = False,
+        *,
+        supersede_with_sign_scans: bool = False,
     ) -> tuple[list[dict], tuple[float, str, str, int, int, int] | None]:
         """Barrels whose CURRENT state (latest observation at the position, any item) sells this key.
 
@@ -330,6 +335,13 @@ class Database:
             return [], None
         where, params = self._world_filter("r")
         args: list[Any] = [since, item, variant, since, *params, since]
+        # Only the public current-lots view uses sign-only data, not seller competition.
+        scan_sql = (
+            "AND NOT EXISTS (SELECT 1 FROM sign_scans s WHERE s.dimension=r.dimension AND s.world=r.world "
+            "AND s.x=r.x AND s.y=r.y AND s.z=r.z AND s.ts>r.ts AND s.signs_json<>r.signs_json "
+            "AND s.uuid NOT IN (SELECT uuid FROM bans)) "
+            if supersede_with_sign_scans else ""
+        )
         after_sql = ""
         if after is not None:
             after_sql = (
@@ -350,7 +362,7 @@ class Database:
                 "AND r.id = (SELECT id FROM reports t WHERE t.dimension=r.dimension AND t.world=r.world "
                 "AND t.x=r.x AND t.y=r.y AND t.z=r.z AND t.ts>=? AND t.uuid NOT IN (SELECT uuid FROM bans) "
                 "ORDER BY t.ts DESC, t.id DESC LIMIT 1) "
-                f"{after_sql}"
+                f"{scan_sql}{after_sql}"
                 "ORDER BY r.price_per_item, r.dimension, r.world, r.x, r.y, r.z LIMIT ?",
                 args,
             )
@@ -522,8 +534,15 @@ class Database:
 
     def create_comment(
         self, key: str, uuid: str, nickname: str, text: str, created_at: int
-    ) -> dict:
-        return self._tx(lambda conn: self._insert_comment(conn, key, uuid, nickname, text, created_at))
+    ) -> dict | None:
+        def run(conn: sqlite3.Connection) -> dict | None:
+            if conn.execute("SELECT 1 FROM bans WHERE uuid=?", (uuid,)).fetchone() is not None:
+                return None
+            return self._insert_comment(conn, key, uuid, nickname, text, created_at)
+
+        # Acquire the write lock before checking the ban so a ban cannot commit between
+        # this check and the insert.
+        return self._tx(run, immediate=True)
 
     @staticmethod
     def _insert_comment(
@@ -569,7 +588,8 @@ class Database:
         )
 
     def create_comment_report(
-        self, comment_id: int, reporter_fingerprint: str, reason: str, created_at: int
+        self, comment_id: int, reporter_fingerprint: str, reason: str, created_at: int,
+        *, reporter_nickname: str | None = None,
     ) -> bool:
         """Persist one report per comment and reporter; return False for a missing comment."""
         def run(conn: sqlite3.Connection) -> bool:
@@ -577,9 +597,9 @@ class Database:
                 return False
             conn.execute(
                 "INSERT INTO comment_reports "
-                "(comment_id, reporter_fingerprint, reason, created_at) VALUES (?, ?, ?, ?) "
+                "(comment_id, reporter_fingerprint, reason, created_at, reporter_nickname) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(comment_id, reporter_fingerprint) DO NOTHING",
-                (comment_id, reporter_fingerprint, reason, created_at),
+                (comment_id, reporter_fingerprint, reason, created_at, reporter_nickname),
             )
             return True
 
@@ -588,7 +608,7 @@ class Database:
     def list_comment_reports(self, limit: int) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT cr.id, cr.comment_id, cr.created_at AS reported_at, cr.reason, "
+                "SELECT cr.id, cr.comment_id, cr.created_at AS reported_at, cr.reason, cr.reporter_nickname, "
                 "c.item_key, c.uuid, c.nickname, c.text, c.created_at AS comment_created_at "
                 "FROM comment_reports cr JOIN comments c ON c.id=cr.comment_id "
                 "ORDER BY cr.created_at DESC, cr.id DESC LIMIT ?",
@@ -600,6 +620,7 @@ class Database:
                 "commentId": row["comment_id"],
                 "reportedAt": row["reported_at"],
                 "reason": row["reason"],
+                "reporterNickname": row["reporter_nickname"],
                 "comment": {
                     "id": row["comment_id"],
                     "key": row["item_key"],

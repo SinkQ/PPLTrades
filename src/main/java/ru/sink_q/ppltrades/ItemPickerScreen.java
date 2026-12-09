@@ -126,14 +126,19 @@ public final class ItemPickerScreen extends Screen {
         Component closeLabel = Component.translatable("ppltrades.config.close");
         addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
         Component barrelsLabel = text("my_barrels");
-        Rect barrelsRect = layout.myBarrels(font.width(barrelsLabel) + 30, titleX() + font.width(title));
-        barrels = addButton(barrelsRect,
+        Component exchangeLabel = text("exchange");
+        var actions = layout.headerActions(font.width(exchangeLabel) + 30, font.width(barrelsLabel) + 30,
+                titleX() + font.width(title));
+        barrels = addButton(actions.barrels(),
                 barrelsLabel, Control.BARRELS, null,
                 () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.shop.ShopScreen(this)));
         barrels.setTooltip(Tooltip.create(Component.translatable("ppltrades.picker.my_barrels.tooltip",
                 ru.sink_q.ppltrades.shop.ShopScreen.keyName())));
+        addButton(actions.exchange(), exchangeLabel, Control.EXCHANGE, null,
+                () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.exchange.ExchangeScreen(this)))
+                .setTooltip(Tooltip.create(text("exchange.tooltip")));
         Component settingsLabel = text("settings");
-        settings = addButton(layout.settings(barrelsRect), settingsLabel, Control.SETTINGS, null,
+        settings = addButton(actions.settings(), settingsLabel, Control.SETTINGS, null,
                 () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen(this)));
         settings.setTooltip(Tooltip.create(settingsLabel));
         Rect field = layout.search();
@@ -794,7 +799,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, SETTINGS
+        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, EXCHANGE, SETTINGS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
@@ -843,7 +848,7 @@ public final class ItemPickerScreen extends Screen {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
-                case PRICE, BARRELS, SETTINGS -> ButtonStyle.STANDARD;
+                case PRICE, BARRELS, EXCHANGE, SETTINGS -> ButtonStyle.STANDARD;
             };
             boolean marked = control == Control.TOGGLE || selected;
             var colors = buttonColors(style, marked, isHovered(), active, false);
@@ -868,6 +873,17 @@ public final class ItemPickerScreen extends Screen {
                 }
                 case CATEGORY -> drawCategory(g, color);
                 case SETTINGS -> g.item(settingsIcon, getX() + (getWidth() - 16) / 2, getY() + (getHeight() - 16) / 2);
+                case EXCHANGE -> {
+                    boolean iconOnly = getWidth() <= getHeight();
+                    int x = iconOnly ? getX() + (getWidth() - 11) / 2 : getX() + 7;
+                    int bottom = getY() + (getHeight() + 10) / 2;
+                    g.fill(x, bottom - 4, x + 3, bottom, color);
+                    g.fill(x + 4, bottom - 7, x + 7, bottom, color);
+                    g.fill(x + 8, bottom - 10, x + 11, bottom, color);
+                    if (!iconOnly) {
+                        g.text(font, fit(getMessage(), getWidth() - 26), getX() + 23, y, color, false);
+                    }
+                }
                 case BARRELS -> {
                     boolean iconOnly = getWidth() <= getHeight();
                     int iconX = iconOnly ? getX() + (getWidth() - 16) / 2 : getX() + 4;

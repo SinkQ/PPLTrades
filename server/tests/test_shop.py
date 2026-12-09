@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.shop import sign_mentions
+from app.shop import sign_identifies_owner
 from tests.test_api import MOJANG_URL, SECRET, mojang_handler, token
 
 SELLER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -59,11 +59,16 @@ def events(client: TestClient, **params) -> list[dict]:
     return resp.json()["events"]
 
 
-def test_sign_mentions_whole_word_only() -> None:
-    assert sign_mentions([["", "", "", "seller_1"]], "Seller_1")
-    assert sign_mentions([["Продавец: Seller_1!"]], "Seller_1")
-    assert not sign_mentions([["Seller_12"]], "Seller_1")
-    assert not sign_mentions([["xSeller_1"]], "Seller_1")
+def test_seller_must_be_named_in_an_unambiguous_owner_field() -> None:
+    assert sign_identifies_owner([["", "", "", "seller_1"]], "Seller_1")
+    assert sign_identifies_owner([["Продавец: Seller_1!"]], "Seller_1")
+    assert not sign_identifies_owner([["Seller_12"]], "Seller_1")
+    assert not sign_identifies_owner([["xSeller_1"]], "Seller_1")
+    sign = ["Голова Seller_1", "1 шт - 1 алм", "", "ActualSeller"]
+    assert not sign_identifies_owner([sign], "Seller_1")
+    assert sign_identifies_owner([sign], "ActualSeller")
+    assert not sign_identifies_owner([sign, ["Продавец: OtherSeller", "Owner: Seller_1"]], "Seller_1")
+    assert not sign_identifies_owner([sign, ["Другой товар", "1 алм", "", "OtherSeller"]], "ActualSeller")
 
 
 def test_owner_claims_barrel_and_sees_preview(client: TestClient) -> None:
@@ -169,11 +174,13 @@ def test_third_party_sign_change_cannot_drop_or_take_the_claim(client: TestClien
 
 def test_other_named_player_cannot_take_over(client: TestClient) -> None:
     both = ["Незерит 1 шт - 9 алм", "", "Seller_1", "Other"]
-    send(client, SELLER, "Seller_1", barrel(10, sign=both))
-    send(client, OTHER, "Other", barrel(7, sign=both))
-    assert len(shop(client)["barrels"]) == 1
+    send(client, OTHER, "Other", barrel(10, sign=both))
     assert shop(client, OTHER, "Other")["barrels"] == []
-    assert events(client)[0]["quantity"] == 3
+    send(client, SELLER, "Seller_1", barrel(10))
+    send(client, OTHER, "Other", barrel(7, sign=both))
+    assert [b["count"] for b in shop(client)["barrels"]] == [10]
+    assert shop(client, OTHER, "Other")["barrels"] == []
+    assert events(client) == []
 
 
 def test_remove_stops_tracking(client: TestClient) -> None:

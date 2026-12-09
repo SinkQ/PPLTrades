@@ -42,7 +42,8 @@ from .auth import ChallengeStore, Identity, derive_session_server_id, issue_toke
 from .comment_moderation import contains_blocked_word
 from .config import Settings
 from .db import Database
-from .market import key_analysis, market_stats
+from .market import NICK_RE, key_analysis, market_stats
+from .players import PROFILE_LOOKBACK, build_profiles, profile_details
 from .matching import EMPTY_ITEM, resolve_offer
 from .sign_scan import MAX_SCANS_PER_REQUEST, SCANS_PER_HOUR_PER_ACCOUNT, SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan
 from .portfolio import AssetIn, PortfolioStore, PositionIn, validate_asset_id, value_portfolio
@@ -50,6 +51,7 @@ from .ratelimit import RateLimiter
 from .shop import ShopStore
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
+from .paper import Action as PaperAction, PaperStore
 from .stats import HISTORY_RANGES, WINDOWS, compute_stats, history, history_updates
 from .vault import EmptyIn as VaultEmptyIn, MemberIn as VaultMemberIn, OperationIn as VaultOperationIn
 from .vault import MAX_SAFE_INTEGER, VaultStore, value_vault
@@ -429,9 +431,10 @@ class BodySizeLimit:
 class SiteSessionGuard:
     """CSRF/content-type policy and no-store even on validation/limit failures."""
 
-    def __init__(self, app: ASGIApp, local_site: bool) -> None:
+    def __init__(self, app: ASGIApp, local_site: bool, public_profiles: bool = False) -> None:
         self.app = app
         self.local_site = local_site
+        self.public_profiles = public_profiles
         self.origins = {config.SITE_LOGIN_ORIGIN}
         if local_site:
             self.origins.add(config.SITE_LOGIN_LOCAL_ORIGIN)
@@ -443,13 +446,16 @@ class SiteSessionGuard:
         path = scope["path"]
         login = path == "/v1/site-login" or path.startswith("/v1/site-login/")
         comment = path == "/v1/comments" and scope["method"] == "POST"
-        portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/")
+        portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/") or path == "/v1/site-shop"
         admin_portfolio = path == "/v1/admin/portfolio/assets" or path.startswith("/v1/admin/portfolio/assets/")
         vault = path == "/v1/vault" or path.startswith("/v1/vault/")
+        paper = path == "/v1/site-paper"
         admin_vault = path == "/v1/admin/vault" or path.startswith("/v1/admin/vault/")
+        admin_api = path == "/v1/admin" or path.startswith("/v1/admin/")
+        players = path == "/v1/players" or path.startswith("/v1/players/")
         shop = path == "/v1/shop" or path.startswith("/v1/shop/")
         if (not login and not comment and not portfolio and not admin_portfolio and not vault
-                and not admin_vault and not shop):
+                and not admin_api and not shop and not players and not paper):
             await self.app(scope, receive, send)
             return
 
@@ -481,8 +487,14 @@ class SiteSessionGuard:
                     scope, receive, no_store,
                 )
             return
-        if vault or admin_vault:
-            await self._vault(scope, receive, no_store)
+        if players and self.public_profiles:
+            await self.app(scope, receive, no_store)
+            return
+        if paper:
+            await self._local_preview(scope, receive, no_store, vault=True)
+            return
+        if vault or admin_vault or players:
+            await self._local_preview(scope, receive, no_store, vault=not players)
             return
         if admin_portfolio:
             # Admin credentials are not browser cookies; never expose these
@@ -495,6 +507,9 @@ class SiteSessionGuard:
                     scope, receive, no_store,
                 )
                 return
+            await self.app(scope, receive, no_store)
+            return
+        if admin_api:
             await self.app(scope, receive, no_store)
             return
         # Only cookie-based posts need CSRF checks; the existing mod uses
@@ -531,7 +546,7 @@ class SiteSessionGuard:
             return
         await self.app(scope, receive, no_store)
 
-    async def _vault(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def _local_preview(self, scope: Scope, receive: Receive, send: Send, *, vault: bool) -> None:
         """Fail closed before routing/body parsing; forwarded headers are not authority."""
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
@@ -563,7 +578,7 @@ class SiteSessionGuard:
         ):
             await JSONResponse({"error": "same local origin required"}, status_code=403)(scope, receive, send)
             return
-        if scope["method"] == "POST":
+        if vault and scope["method"] == "POST":
             if (
                 sum(k == b"content-type" for k, _ in raw_headers) != 1
                 or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
@@ -645,8 +660,9 @@ class SiteSessionGuard:
             # failures here so its generic 500 cannot lose the no-store policy.
             if started:
                 raise
-            log.exception("local vault request failed")
-            await JSONResponse({"error": "vault temporarily unavailable"}, status_code=500)(scope, receive, send)
+            feature = "vault" if vault else "players"
+            log.exception("local %s request failed", feature)
+            await JSONResponse({"error": f"{feature} temporarily unavailable"}, status_code=500)(scope, receive, send)
 
 
 class PricesCache:
@@ -753,8 +769,10 @@ def create_app(
                            max_events_per_owner=settings.shop_max_events_per_owner)
     sign_scans = SignScanStore(db)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
+    public_profiles = os.environ.get("PPLTRADES_PUBLIC_PROFILES") == "1"
     vault_store = VaultStore(db) if local_site else None
     spot_store = SpotStore(db) if vault_store is not None else None
+    paper_store = PaperStore() if local_site else None
     vault_point = os.environ.get("PPLTRADES_VAULT_POINT", "").strip()[:120] or None
     challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
     limiter = RateLimiter()
@@ -797,7 +815,7 @@ def create_app(
     app = FastAPI(title="PPLTrades", lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url=None)
     app.add_middleware(BodySizeLimit, limit=config.MAX_BODY_BYTES)
-    app.add_middleware(SiteSessionGuard, local_site=local_site)
+    app.add_middleware(SiteSessionGuard, local_site=local_site, public_profiles=public_profiles)
     app.state.settings = settings
     app.state.db = db
     app.state.avatars = avatars
@@ -820,14 +838,29 @@ def create_app(
         ]
         return JSONResponse({"error": "invalid request", "details": details}, status_code=400)
 
+    trusted_proxies = tuple(ipaddress.ip_network(net) for net in settings.trusted_proxy_networks)
+    if any(net.prefixlen == 0 for net in trusted_proxies):
+        raise ValueError("TRUSTED_PROXY_NETWORKS must not trust the entire Internet")
+
+    def parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        if len(value) > 45 or "%" in value:
+            return None
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            return None
+        return (addr.ipv4_mapped or addr) if isinstance(addr, ipaddress.IPv6Address) else addr
+
     def client_ip(request: Request) -> str:
-        if settings.trust_proxy_headers:
-            fwd = request.headers.get("x-forwarded-for")
-            if fwd:
-                first = fwd.split(",")[0].strip()
-                if first:
-                    return first[:64]
-        return request.client.host if request.client else "unknown"
+        peer = parse_ip(request.client.host) if request.client else None
+        if settings.trust_proxy_headers and peer is not None and any(peer in net for net in trusted_proxies):
+            forwarded = request.headers.getlist("x-forwarded-for")
+            if len(forwarded) == 1:
+                # The last proxy must replace this field with exactly one client address.
+                client = parse_ip(forwarded[0].strip())
+                if client is not None:
+                    return str(client)
+        return str(peer) if peer is not None else "unknown"
 
     def rate_limit(bucket: str, key: str, limit: int, window: int, cost: int = 1) -> None:
         if not limiter.hit(bucket, key, limit, window, cost):
@@ -1168,6 +1201,20 @@ def create_app(
         place = (body.world, body.dimension, body.x, body.y, body.z)
         return {"removed": shop_store.remove(ident.uuid, place)}
 
+    @app.get("/v1/site-shop")
+    def site_shop(request: Request) -> dict:
+        rate_limit("site-shop-ip", client_ip(request), 120, 60)
+        _, session = site_cookies(request)
+
+        def read(conn, account: dict) -> dict:
+            rate_limit("site-shop-account", account["uuid"], 30, 60)
+            return shop_store.site_snapshot(conn, account["uuid"])
+
+        result = site_logins.with_session(session, read)
+        if result is None:
+            raise HTTPException(401, "website login required")
+        return result
+
     # --- private website portfolio -------------------------------------------
 
     @app.get("/v1/portfolio")
@@ -1481,18 +1528,24 @@ def create_app(
         if cached is not None:
             return cached
         now = int(time.time())
+        since = now - WINDOWS["week"]
+        sign_only = sign_scans.listings(item, variant, since) if cursor is None and not include_map_previews else []
         rows, next_after = db.latest_listings(
-            item, variant, now - WINDOWS["week"], page_limit, after, include_map_previews,
+            item, variant, since, page_limit, after, include_map_previews, supersede_with_sign_scans=True,
         )
         result = {
             "key": key,
             "listings": rows,
             "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
         }
-        if cursor is None and not include_map_previews:
-            # Barrels known only by their sign (price, unknown stock). A separate field, omitted when empty:
-            # older mods require a count for every entry of "listings".
-            sign_only = sign_scans.listings(item, variant, now - WINDOWS["week"])
+        if sign_only:
+            # A report may arrive between the two reads. Prefer the resulting
+            # confirmed row and never return a second row for the same barrel.
+            def place(row: dict) -> tuple:
+                return row["dimension"], row.get("world", ""), row["x"], row["y"], row["z"]
+
+            confirmed = {place(row) for row in rows}
+            sign_only = [row for row in sign_only if place(row) not in confirmed]
             if sign_only:
                 result["signListings"] = sign_only
         # inline PNG previews dominate the size of such pages: count them in the cache budget
@@ -1565,6 +1618,8 @@ def create_app(
             ident = require_identity(authorization[0])
             check(ident.uuid)
             comment = db.create_comment(body.key, ident.uuid, ident.name, body.text, int(time.time()))
+            if comment is None:
+                raise HTTPException(403, "banned")
         else:
             _, session = site_cookies(request)
             comment = site_logins.create_comment(session, body.key, body.text, check)
@@ -1587,13 +1642,33 @@ def create_app(
             raise HTTPException(403, "cross-origin report not allowed")
         ip = client_ip(request)
         rate_limit("comment-reports", ip, COMMENT_REPORTS_PER_MINUTE_PER_IP, 60)
+        authorization = request.headers.getlist("authorization")
+        nickname = None
+        uuid = None
+        if authorization:
+            if len(authorization) != 1:
+                raise HTTPException(401, "invalid token")
+            identity = require_identity(authorization[0])
+            nickname, uuid = identity.name, identity.uuid
+        else:
+            origins = request.headers.getlist("origin")
+            allowed = {config.SITE_LOGIN_ORIGIN}
+            if local_site:
+                allowed.add(config.SITE_LOGIN_LOCAL_ORIGIN)
+            if origins and (len(origins) != 1 or origins[0] not in allowed):
+                raise HTTPException(403, "cross-origin report not allowed")
+            _, session = site_cookies(request)
+            account = site_logins.session(session)
+            if account is not None:
+                nickname, uuid = account["nickname"], account["uuid"]
+        principal = b"comment-report-account\0" + uuid.encode() if uuid else b"comment-report-ip\0" + ip.encode()
         fingerprint = hmac.new(
             settings.secret.encode("utf-8"),
-            b"comment-report-ip\0" + ip.encode("utf-8"),
+            principal,
             hashlib.sha256,
         ).hexdigest()
         exists = db.create_comment_report(
-            comment_id, fingerprint, body.reason.value, int(time.time())
+            comment_id, fingerprint, body.reason.value, int(time.time()), reporter_nickname=nickname,
         )
         if not exists:
             raise HTTPException(404, "comment not found")
@@ -1619,6 +1694,35 @@ def create_app(
         public_cache.set(("stats",), result)
         return result
 
+    if local_site or public_profiles:
+        def player_snapshot() -> dict:
+            cached = public_cache.get(("players-preview",), settings.prices_cache_seconds)
+            if cached is not None:
+                return cached
+            now = int(time.time())
+            profiles = build_profiles(db.market_rows_since(now - PROFILE_LOOKBACK), now=now)
+            summary_keys = ("name", "activeListings", "sales7d", "sales30d")
+            directory = [{key: p[key] for key in summary_keys} for _, p in sorted(profiles.items())]
+            snapshot = {"asOf": now, "profiles": profiles, "directory": directory}
+            public_cache.set(("players-preview",), snapshot)
+            return snapshot
+
+        @app.get("/v1/players", include_in_schema=False)
+        def players_directory(request: Request) -> dict:
+            rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+            snapshot = player_snapshot()
+            return {"asOf": snapshot["asOf"], "players": snapshot["directory"]}
+
+        @app.get("/v1/players/{nick}", include_in_schema=False)
+        def player_profile(request: Request, nick: str) -> dict:
+            rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+            if not NICK_RE.fullmatch(nick):
+                raise HTTPException(404, "player not found")
+            profile = player_snapshot()["profiles"].get(nick.lower())
+            if profile is None:
+                raise HTTPException(404, "player not found")
+            return profile_details(profile)
+
     @app.get("/v1/analysis")
     def analysis(request: Request, key: Annotated[str, Query(max_length=230)]) -> dict:
         rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
@@ -1633,7 +1737,10 @@ def create_app(
             max_solo=settings.max_solo_listings_per_account,
             outlier_factor=settings.outlier_factor,
         )
-        public_cache.set(("analysis", key), result)
+        # New raw arrays may be much larger than the scalar analysis. Account for
+        # each row's dictionary and values in the cache's approximate memory budget.
+        rows_weight = 384 * (len(result["sales"]) + len(result["sellerActivity"]))
+        public_cache.set(("analysis", key), result, KeyedCache.DEFAULT_SIZE + rows_weight)
         return result
 
     # --- admin ---------------------------------------------------------------
@@ -1734,6 +1841,19 @@ def create_app(
         report_id: Annotated[int, ApiPath(gt=0, le=2**63 - 1)],
     ) -> dict:
         return {"ok": True, "removed": db.delete_comment_report(report_id)}
+
+    if paper_store is not None:
+        @app.get("/v1/site-paper", include_in_schema=False)
+        def paper_state(request: Request, response: Response) -> dict:
+            rate_limit("paper", client_ip(request), 240, 60)
+            token, state = paper_store.snapshot(request.cookies.get("ppltrades_paper"))
+            response.set_cookie("ppltrades_paper", token, httponly=True, samesite="strict", path="/v1/site-paper")
+            return state
+
+        @app.post("/v1/site-paper", include_in_schema=False)
+        def paper_action(request: Request, body: PaperAction) -> dict:
+            rate_limit("paper", client_ip(request), 240, 60)
+            return paper_store.snapshot(request.cookies.get("ppltrades_paper"), body)[1]
 
     if local_site:
         site_path = Path(__file__).resolve().parent.parent / "site"

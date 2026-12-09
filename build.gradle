@@ -282,7 +282,20 @@ tasks.register('signSearchCoverage', JavaExec) {
     }
 }
 
+tasks.register('testNativeExchange', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.exchange.ExchangeTest'
+}
+
+tasks.register('testPaperClient', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.exchange.PaperClientTest'
+}
+
 tasks.named('test') {
+    dependsOn 'testNativeExchange', 'testPaperClient'
     // Проверки запускаются обычными Java main, без зависимости от JUnit.
     failOnNoDiscoveredTests = false
     dependsOn 'testSignSearchMasks', 'testSignSearchCommands', 'testSignSearchWorld', 'testBarrelHudHighlight',

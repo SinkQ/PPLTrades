@@ -13,6 +13,16 @@ import java.util.List;
  * Разбор терпит отсутствующие поля: неизвестная бочка или событие пропускается, а не роняет экран.
  */
 public final class ShopData {
+    // Same bounds as the shop API; configured price mirrors are not trusted inputs.
+    private static final int MAX_BARRELS = 200;
+    private static final int MAX_HISTORY = 5000;
+    private static final int MAX_EVENTS = 200;
+    private static final int MAX_SIGNS = 4;
+    private static final int MAX_SIGN_LINES = 4;
+    private static final int MAX_LINE_UTF16 = 180; // 90 server-side Unicode code points
+    private static final int MAX_SLOTS = 54;
+    private static final int MAX_ITEM = 80;
+
     private ShopData() {
     }
 
@@ -75,7 +85,8 @@ public final class ShopData {
         List<Barrel> barrels = new ArrayList<>();
         JsonArray list = Json.array(root, "barrels");
         if (list != null) {
-            for (JsonElement element : list) {
+            for (int i = 0, end = Math.min(list.size(), MAX_BARRELS); i < end; i++) {
+                JsonElement element = list.get(i);
                 Barrel barrel = element.isJsonObject() ? barrel(element.getAsJsonObject()) : null;
                 if (barrel != null) {
                     barrels.add(barrel);
@@ -85,7 +96,8 @@ public final class ShopData {
         List<Sale> history = new ArrayList<>();
         JsonArray sales = Json.array(root, "history");
         if (sales != null) {
-            for (JsonElement element : sales) {
+            for (int i = 0, end = Math.min(sales.size(), MAX_HISTORY); i < end; i++) {
+                JsonElement element = sales.get(i);
                 if (element.isJsonObject()) {
                     JsonObject o = element.getAsJsonObject();
                     history.add(new Sale((long) Json.numberOr(o, "ts", 0), (int) Json.numberOr(o, "barrel", -1),
@@ -104,7 +116,8 @@ public final class ShopData {
         List<Event> events = new ArrayList<>();
         JsonArray list = Json.array(root, "events");
         if (list != null) {
-            for (JsonElement element : list) {
+            for (int i = 0, end = Math.min(list.size(), MAX_EVENTS); i < end; i++) {
+                JsonElement element = list.get(i);
                 Event event = element.isJsonObject() ? event(element.getAsJsonObject()) : null;
                 if (event != null) {
                     events.add(event);
@@ -115,19 +128,27 @@ public final class ShopData {
     }
 
     private static Barrel barrel(JsonObject o) {
-        String item = Json.string(o, "item");
-        String dimension = Json.string(o, "dimension");
-        if (item == null || dimension == null || !o.has("x") || !o.has("y") || !o.has("z")) {
+        String item = Json.string(o, "item", MAX_ITEM);
+        String dimension = Json.string(o, "dimension", 64);
+        String world = Json.stringOrEmpty(o, "world");
+        String variant = Json.stringOrEmpty(o, "variant");
+        if (item == null || dimension == null || world.length() > 16 || variant.length() > 160
+                || !o.has("x") || !o.has("y") || !o.has("z")) {
             return null;
         }
         List<List<String>> signs = new ArrayList<>();
         JsonArray signArray = Json.array(o, "signs");
         if (signArray != null) {
-            for (JsonElement sign : signArray) {
+            for (int i = 0, end = Math.min(signArray.size(), MAX_SIGNS); i < end; i++) {
+                JsonElement sign = signArray.get(i);
                 if (sign.isJsonArray()) {
                     List<String> lines = new ArrayList<>();
-                    for (JsonElement line : sign.getAsJsonArray()) {
-                        lines.add(line.isJsonPrimitive() ? line.getAsString() : "");
+                    JsonArray text = sign.getAsJsonArray();
+                    for (int j = 0, lineEnd = Math.min(text.size(), MAX_SIGN_LINES); j < lineEnd; j++) {
+                        JsonElement line = text.get(j);
+                        String value = line.isJsonPrimitive() && line.getAsJsonPrimitive().isString()
+                                ? line.getAsString() : "";
+                        lines.add(value.length() <= MAX_LINE_UTF16 ? value : "");
                     }
                     signs.add(List.copyOf(lines));
                 }
@@ -137,13 +158,14 @@ public final class ShopData {
         JsonArray slotArray = Json.array(o, "slots");
         if (slotArray != null) {
             slots = new ArrayList<>();
-            for (JsonElement element : slotArray) {
+            for (int i = 0, end = Math.min(slotArray.size(), MAX_SLOTS); i < end; i++) {
+                JsonElement element = slotArray.get(i);
                 if (element.isJsonObject()) {
                     JsonObject s = element.getAsJsonObject();
-                    String slotItem = Json.string(s, "item");
+                    String slotItem = Json.string(s, "item", MAX_ITEM);
                     int index = (int) Json.numberOr(s, "slot", -1);
                     int count = (int) Json.numberOr(s, "count", 0);
-                    if (slotItem != null && index >= 0 && index < 54 && count > 0) {
+                    if (slotItem != null && index >= 0 && index < MAX_SLOTS && count > 0 && count <= 99) {
                         slots.add(new Slot(index, slotItem, count));
                     }
                 }
@@ -152,8 +174,8 @@ public final class ShopData {
         }
         Integer payment = Json.optInt(o, "payment");
         Double price = Json.number(o, "price");
-        return new Barrel(Json.stringOrEmpty(o, "world"), dimension, (int) Json.numberOr(o, "x", 0), (int) Json.numberOr(o, "y", 0),
-                (int) Json.numberOr(o, "z", 0), item, Json.stringOrEmpty(o, "variant"), (int) Json.numberOr(o, "count", 0),
+        return new Barrel(world, dimension, (int) Json.numberOr(o, "x", 0), (int) Json.numberOr(o, "y", 0),
+                (int) Json.numberOr(o, "z", 0), item, variant, (int) Json.numberOr(o, "count", 0),
                 (int) Json.numberOr(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
                 Json.bool(o, "soldOut"), (long) Json.numberOr(o, "lastSeen", 0), (long) Json.numberOr(o, "since", 0),
                 sales(Json.object(o, "sales")), competition(Json.object(o, "competition")));
@@ -176,17 +198,21 @@ public final class ShopData {
     }
 
     private static Event event(JsonObject o) {
-        String kind = Json.string(o, "kind");
-        String item = Json.string(o, "item");
-        if (kind == null || item == null || !o.has("id")) {
+        String kind = Json.string(o, "kind", 32);
+        String item = Json.string(o, "item", MAX_ITEM);
+        String world = Json.stringOrEmpty(o, "world");
+        String dimension = Json.stringOrEmpty(o, "dimension");
+        String variant = Json.stringOrEmpty(o, "variant");
+        if (kind == null || item == null || world.length() > 16 || dimension.length() > 64
+                || variant.length() > 160 || !o.has("id")) {
             return null;
         }
         Long since = Json.optLong(o, "since");
         Double revenue = Json.number(o, "revenue");
         JsonObject c = Json.object(o, "competitor");
         return new Event((long) Json.numberOr(o, "id", 0), (long) Json.numberOr(o, "ts", 0), since, kind,
-                Json.stringOrEmpty(o, "world"), Json.stringOrEmpty(o, "dimension"), (int) Json.numberOr(o, "x", 0),
-                (int) Json.numberOr(o, "y", 0), (int) Json.numberOr(o, "z", 0), item, Json.stringOrEmpty(o, "variant"),
+                world, dimension, (int) Json.numberOr(o, "x", 0),
+                (int) Json.numberOr(o, "y", 0), (int) Json.numberOr(o, "z", 0), item, variant,
                 (int) Json.numberOr(o, "quantity", 0), revenue, Json.bool(o, "estimated"),
                 Json.number(o, "price"), Json.number(o, "myPrice"),
                 Json.optInt(c, "x"),

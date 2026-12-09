@@ -52,7 +52,8 @@ class Settings:
     shop_event_retention_days: int = 0
     shop_max_events_per_owner: int = 0  # 0 = no per-owner cap
     prices_cache_seconds: int = 60
-    trust_proxy_headers: bool = True
+    trust_proxy_headers: bool = False
+    trusted_proxy_networks: tuple[str, ...] = ()
     mojang_has_joined_url: str = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
     # World ids (hashed seed, hex) of the trading world. Empty = accept every world (discovery mode).
     trading_worlds: tuple[str, ...] = ()
@@ -94,7 +95,10 @@ class Settings:
             shop_event_retention_days=_int("SHOP_EVENT_RETENTION_DAYS", 0),
             shop_max_events_per_owner=_int("SHOP_MAX_EVENTS_PER_OWNER", 0),
             prices_cache_seconds=_int("PRICES_CACHE_SECONDS", 60),
-            trust_proxy_headers=_bool("TRUST_PROXY_HEADERS", True),
+            trust_proxy_headers=_bool("TRUST_PROXY_HEADERS", False),
+            trusted_proxy_networks=tuple(
+                net.strip() for net in os.environ.get("TRUSTED_PROXY_NETWORKS", "").split(",") if net.strip()
+            ),
             mojang_has_joined_url=(
                 os.environ.get("MOJANG_HAS_JOINED_URL", "").strip()
                 or "https://sessionserver.mojang.com/session/minecraft/hasJoined"
