@@ -301,8 +301,14 @@ tasks.register('testPaperClient', JavaExec) {
     mainClass = 'ru.sink_q.ppltrades.exchange.PaperClientTest'
 }
 
+tasks.register('testSpotExchange', JavaExec) {
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ru.sink_q.ppltrades.exchange.SpotExchangeTest'
+}
+
 tasks.named('test') {
-    dependsOn 'testNativeExchange', 'testPaperClient'
+    dependsOn 'testNativeExchange', 'testPaperClient', 'testSpotExchange'
     // Проверки запускаются обычными Java main, без зависимости от JUnit.
     failOnNoDiscoveredTests = false
     dependsOn 'testSignSearchMasks', 'testSignSearchCommands', 'testSignSearchWorld', 'testBarrelHudHighlight',

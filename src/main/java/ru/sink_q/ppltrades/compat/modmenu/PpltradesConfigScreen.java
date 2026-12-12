@@ -19,6 +19,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.TooltipHandler;
 import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.TradeEditBox;
@@ -364,10 +365,6 @@ public final class PpltradesConfigScreen extends Screen {
         Field field = new Field(setting, -1, false);
         Supplier<Component> description = () -> {
             Component explanation = text(setting.key() + ".tooltip");
-            if (setting == ADDRESS) {
-                return text("restart").copy().withColor(NOTE).append(" · ")
-                        .append(explanation.copy().withColor(MUTED));
-            }
             return draft.editable(setting) ? explanation : explanation.copy().withColor(DISABLED_TEXT);
         };
 
@@ -534,6 +531,13 @@ public final class PpltradesConfigScreen extends Screen {
             fieldError(field);
         }
         addListActions(MIRRORS, rows.size(), "");
+        list.label(() -> text("mirrors.official", String.join(", ", PpltradesConfig.BUILTIN_MIRROR_URLS)), MUTED, 0);
+        list.label(() -> text("network.queue", PriceApi.pendingReports(), PriceApi.pendingScans()), MUTED, 0);
+        list.label(() -> {
+            long age = PriceApi.priceAgeMinutes();
+            return age < 0 ? text("network.no_prices") : text("network.price_age", age);
+        }, MUTED, 0);
+        list.label(() -> PriceApi.deliveryProtocolUnavailable() ? text("network.no_window") : null, ERROR);
     }
 
     private void buildMirrorPages(int rowCount) {

@@ -9,6 +9,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import ru.sink_q.ppltrades.SignSearchCommands;
+import ru.sink_q.ppltrades.price.BarrelCollector;
 import ru.sink_q.ppltrades.sign.BarrelMemory;
 
 @Mixin(ClientPacketListener.class)
@@ -31,5 +32,6 @@ abstract class ClientPacketListenerMixin {
     @Inject(method = "handleContainerContent", at = @At("RETURN"))
     private void ppltrades$observeContainer(ClientboundContainerSetContentPacket packet, CallbackInfo ci) {
         BarrelMemory.onContentsReceived(Minecraft.getInstance(), packet.containerId());
+        BarrelCollector.onContentsReceived(Minecraft.getInstance(), packet.containerId());
     }
 }

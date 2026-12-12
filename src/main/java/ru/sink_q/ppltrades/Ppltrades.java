@@ -87,6 +87,7 @@ public class Ppltrades implements ClientModInitializer {
             PriceApi.collectionContext(handler, PepeLand.worldId());
             ticks = 0;
             ru.sink_q.ppltrades.shop.ShopNotifier.onJoin();
+            ru.sink_q.ppltrades.exchange.WalletNotifier.reset();
             refreshVisiblePrices();
             if (isPriceTrackingActive()) {
                 PriceApi.refreshConfig();
@@ -100,6 +101,7 @@ public class Ppltrades implements ClientModInitializer {
             PriceApi.invalidateCollection();
             BarrelCollector.reset();
             ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
+            ru.sink_q.ppltrades.exchange.WalletNotifier.reset();
             ru.sink_q.ppltrades.price.SignScanner.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
@@ -129,6 +131,7 @@ public class Ppltrades implements ClientModInitializer {
             return;
         }
         ru.sink_q.ppltrades.shop.ShopNotifier.tick(mc);
+        ru.sink_q.ppltrades.exchange.WalletNotifier.tick(mc);
         ticks++;
         boolean retry = PriceApi.retryDue(); // после сбоя связи — и цены, и настройки
         if (retry || ticks % PRICES_REFRESH_TICKS == 0) {
@@ -167,7 +170,7 @@ public class Ppltrades implements ClientModInitializer {
     }
 
     /** Бочки читаются только в торговом мире (список миров сервер отдаёт в /v1/config). */
-    private static boolean isCollectingActive() {
+    public static boolean isCollectingActive() {
         return isPriceTrackingActive() && PpltradesConfig.get().collectPrices
                 && PriceApi.isTradingWorld(PepeLand.worldId());
     }

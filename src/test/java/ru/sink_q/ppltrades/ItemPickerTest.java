@@ -397,23 +397,28 @@ public final class ItemPickerTest {
                     check(!layout.results().contains(cell.x(), cell.y()), "Fixed control is in the scroll viewport");
                 }
             }
-            var actions = layout.headerActions(62, 80, layout.close().right() + 8 + 50);
+            var actions = layout.headerActions(38, 62, 80, layout.close().right() + 8 + 50);
             Rect barrels = actions.barrels();
             check(barrels.y() + barrels.height() <= layout.bodyTop() && barrels.x() >= layout.close().right()
                     && barrels.right() <= layout.panel().right(), "My barrels button left the header or covers Close");
-            var icons = layout.headerActions(62, 80, layout.panel().right());
+            var icons = layout.headerActions(38, 62, 80, layout.panel().right());
             check(icons.barrels().width() == TradeScreenTheme.CONTROL_HEIGHT
+                            && icons.wallet().width() == TradeScreenTheme.CONTROL_HEIGHT
                             && icons.exchange().width() == TradeScreenTheme.CONTROL_HEIGHT,
                     "Header buttons should shrink to icons when the labels do not fit");
             Rect settings = actions.settings(), exchange = actions.exchange();
-            check(settings.right() < exchange.x() && exchange.right() < barrels.x()
+            check(settings.right() < actions.wallet().x() && actions.wallet().right() < exchange.x() && exchange.right() < barrels.x()
                     && settings.x() >= layout.close().right() && settings.y() == barrels.y()
                     && exchange.y() == barrels.y(), "Header actions must not overlap");
             check(!layout.results().contains(layout.search().x(), layout.search().y()), "Search scrolls with results");
             check(!layout.results().contains(layout.price().x(), layout.price().y()), "Price filter scrolls with results");
         }
 
-        check(wide.headerActions(62, 80, wide.close().right() + 58).exchange().width() == 62,
+        check(wide.headerActions(0, 62, 80, wide.close().right() + 58).wallet().width() == TradeScreenTheme.CONTROL_HEIGHT,
+                "Empty balance only needs a diamond icon");
+        check(wide.headerActions(38, 62, 80, wide.close().right() + 58).wallet().width() >= TradeScreenTheme.CONTROL_HEIGHT + 38,
+                "The wallet must fit the available balance");
+        check(wide.headerActions(38, 62, 80, wide.close().right() + 58).exchange().width() == 62,
                 "The exchange label should be shown when it fits");
         var start = wide.positionResults(10, 300, 9, 17, 0);
         var resized = narrow.positionResults(10, 300, 9, 17, 0);

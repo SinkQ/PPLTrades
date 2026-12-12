@@ -5,12 +5,27 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.regex.Pattern;
 
 final class AuthProof {
     static final int VERSION = 2;
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Pattern BEARER = Pattern.compile("[A-Za-z0-9._~+/-]++=*");
 
     private AuthProof() {}
+
+    static boolean validBearer(String token) {
+        return token != null && token.length() <= 4096 && BEARER.matcher(token).matches();
+    }
+
+    static final class Failure extends Exception {
+        final int status;
+
+        Failure(int status, String stage) {
+            super(stage);
+            this.status = status;
+        }
+    }
 
     static String newNonce() {
         byte[] bytes = new byte[32];

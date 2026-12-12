@@ -4,6 +4,7 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.network.chat.Component;
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeScreenTheme;
 
 final class SignSearchHud {
@@ -17,14 +18,19 @@ final class SignSearchHud {
     private SignSearchHud() {}
 
     static void draw(GuiGraphicsExtractor graphics, Font font, SignSearchSession.ItemSummary summary, KeyMapping mode,
-                     KeyMapping throughBlocks, KeyMapping highlights, boolean showingThroughBlocks, boolean showingHighlights) {
+                     KeyMapping throughBlocks, KeyMapping highlights, KeyMapping clear, PpltradesConfig config) {
         int y = summary == null ? MARGIN : drawSummary(graphics, font, summary) + 3;
         int spacing = Math.round(font.lineHeight * HINT_SCALE) + 2;
+        if ((summary != null || config.signSearchKeyHints) && !clear.isUnbound()) {
+            drawHint(graphics, font, clear, "Enter", y, TradeScreenTheme.MUTED);
+            y += spacing;
+        }
+        if (!config.signSearchKeyHints) return;
         drawHint(graphics, font, mode, "[", y, TradeScreenTheme.MUTED);
         drawHint(graphics, font, throughBlocks, "]", y + spacing,
-                showingThroughBlocks ? TradeScreenTheme.ACCENT_TEXT : TradeScreenTheme.MUTED);
+                config.signSearchThroughBlocks ? TradeScreenTheme.ACCENT_TEXT : TradeScreenTheme.MUTED);
         drawHint(graphics, font, highlights, "+", y + spacing * 2,
-                showingHighlights ? TradeScreenTheme.ACCENT_TEXT : TradeScreenTheme.MUTED);
+                config.signSearchHighlights ? TradeScreenTheme.ACCENT_TEXT : TradeScreenTheme.MUTED);
     }
 
     private static void drawHint(GuiGraphicsExtractor graphics, Font font, KeyMapping key, String defaultName,

@@ -46,7 +46,7 @@ import java.util.function.Predicate;
  * Tracks explicitly selected barrels and draws depth-tested barrels for all search actions.
  *
  * The box rendering is based on Pochatok's SignBoxRenderer (MIT License,
- * Copyright (c) 2024 TheEvilM, https://modrinth.com/mod/pochatok).
+ * Copyright (c) 2024 TheEvilM).
  */
 public final class BarrelHighlight {
     private static final long DURATION_MS = 5 * 60_000;

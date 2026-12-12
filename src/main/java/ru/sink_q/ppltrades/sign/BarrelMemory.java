@@ -13,6 +13,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 
@@ -93,6 +94,12 @@ public final class BarrelMemory {
             open.synchronizedContents = true;
             save(mc);
         }
+    }
+
+    /** Use the barrel clicked to open this menu, even if the player moved the crosshair. */
+    public static BlockPos openedBarrel(Level current, ChestMenu menu) {
+        return current != null && current == level && open != null && open.menu == menu && !open.barrel.isRemoved()
+                ? open.barrel.getBlockPos().immutable() : null;
     }
 
     private static void save(Minecraft mc) {

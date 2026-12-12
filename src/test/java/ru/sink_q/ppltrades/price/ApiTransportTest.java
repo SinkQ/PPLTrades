@@ -13,6 +13,7 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -59,8 +60,12 @@ public final class ApiTransportTest {
         expect("http://:80", null);
         testMojangUsesConfiguredHttpProxy();
         testBuiltinMirror();
+        testOfficialLoginOrigins();
         testReorderedMirrors();
+        testHttpGatewayFallback();
         testSendBytesLimit();
+        testSpotPilotPinning();
+        FinancialAuthTest.run();
 
         InetSocketAddress system = ApiTransport.detectSystemProxy();
         System.out.println("system proxy on this machine: " + (system == null ? "none" : system));
@@ -71,11 +76,81 @@ public final class ApiTransportTest {
         System.out.println("ApiTransportTest: OK");
     }
 
+    private static void testSpotPilotPinning() throws Exception {
+        String pilot = "https://trade-beta.example";
+        if (!pilot.equals(SpotPilotTarget.normalize(" HTTPS://TRADE-BETA.EXAMPLE:443/ "))) {
+            throw new AssertionError("Wrong pilot origin normalization");
+        }
+        for (String invalid : List.of(
+                "", PpltradesConfig.DEFAULT_API_URL, PpltradesConfig.BUILTIN_MIRROR_URLS.getFirst(),
+                "http://trade-beta.example", "https://trade-beta.example:0", "https://trade-beta.example:65536",
+                "https://user@trade-beta.example", pilot + "/v1/exchange", pilot + "?x=y", pilot + "#x")) {
+            if (!SpotPilotTarget.normalize(invalid).isEmpty()) {
+                throw new AssertionError("Invalid pilot origin accepted: " + invalid);
+            }
+        }
+        var configDir = Files.createTempDirectory("ppltrades-pilot-config-");
+        var file = configDir.resolve(SpotPilotTarget.FILE);
+        try {
+            if (!PpltradesConfig.DEFAULT_API_URL.equals(SpotPilotTarget.configured(configDir, null))) {
+                throw new AssertionError("A fresh installation must use the pinned official exchange");
+            }
+            Files.writeString(file, pilot + System.lineSeparator());
+            if (!pilot.equals(SpotPilotTarget.configured(configDir, null))
+                    || !SpotPilotTarget.configured(configDir, "http://wrong.example").isEmpty()) {
+                throw new AssertionError("Unexpected pilot config precedence or fallback");
+            }
+            Files.writeString(file, pilot + " ".repeat(512));
+            if (!SpotPilotTarget.configured(configDir, null).isEmpty()) {
+                throw new AssertionError("Oversized pilot configuration was accepted");
+            }
+        } finally {
+            Files.deleteIfExists(file);
+            Files.delete(configDir);
+        }
+        if (!SpotPilotTarget.allows("/v1/exchange/preview", true)
+                || !SpotPilotTarget.allows("/v1/config", false)
+                || !SpotPilotTarget.allows("/v1/exchange/wallet", false)
+                || !SpotPilotTarget.allows("/v1/exchange/wallet/withdrawals", true)
+                || !SpotPilotTarget.allows("/v1/exchange/offerings/1/preview", true)
+                || !SpotPilotTarget.allows("/v1/exchange/offerings/2/buy", true)
+                || SpotPilotTarget.allows("/v1/exchange/offerings/0/buy", true)
+                || SpotPilotTarget.allows("/v1/exchange/offerings/2/buy", false)
+                || SpotPilotTarget.allows("/v1/exchange/wallet/deposits", true)
+                || SpotPilotTarget.allows("/v1/admin/exchange/custody", true)
+                || !SpotPilotTarget.allows("/v1/exchange/account", false)
+                || SpotPilotTarget.allows("/v1/exchange/account", true)
+                || !SpotPilotTarget.allows("/v1/exchange/orders", true)
+                || !SpotPilotTarget.allows("/v1/exchange/orders/1/cancel", true)
+                || !SpotPilotTarget.allows("/v1/exchange/market?symbol=YLW&depth=10", false)
+                || !SpotPilotTarget.allows("/v1/exchange/candles?symbol=YLW&interval=1h&limit=200", false)
+                || !SpotPilotTarget.allows("/v1/exchange/orders?limit=20", false)
+                || !SpotPilotTarget.publicRead("/v1/exchange/candles?symbol=YLW&interval=1h")
+                || !SpotPilotTarget.publicRead("/v1/exchange/instruments")
+                || SpotPilotTarget.publicRead("/v1/exchange/market?symbol=YLW&depth=10")
+                || SpotPilotTarget.publicRead("/v1/exchange/wallet")
+                || SpotPilotTarget.allows("/v1/admin/exchange/orders/1/cancel", true)
+                || SpotPilotTarget.allows("/v1/exchange/candles?symbol=YLW&interval=1h", true)
+                || SpotPilotTarget.allows("/v1/exchange/orders/1/cancel?target=other", true)) {
+            throw new AssertionError("Invalid pilot request scope");
+        }
+        try {
+            ApiTransport.sendSpotPilot(pilot, ignored -> HttpRequest.newBuilder(
+                    URI.create("https://another.example/v1/exchange/orders")).GET().build());
+            throw new AssertionError("A request changing origin was accepted");
+        } catch (IOException expected) {
+            if (!expected.getMessage().contains("changed origin")) {
+                throw expected;
+            }
+        }
+    }
+
     private static void testBuiltinMirror() {
         var config = PpltradesConfig.get();
         String builtin = "https://ppltrades.chickenkiller.com";
         String user = "https://user-mirror.example.org";
         List<String> oldMirrors = config.mirrorUrls;
+        String oldApi = config.apiUrl;
         try {
             if (!PpltradesConfig.DEFAULT_API_URL.equals(PpltradesConfig.activeApiUrl())) {
                 throw new AssertionError("Test expects the default apiUrl");
@@ -99,8 +174,83 @@ public final class ApiTransportTest {
                     || !PpltradesConfig.builtinMirrorsFor(null).isEmpty()) {
                 throw new AssertionError("Built-in mirror must follow only the official apiUrl");
             }
+            config.apiUrl = builtin + "/";
+            config.mirrorUrls = List.of();
+            if (!ApiTransport.baseUrls().equals(List.of(builtin)) || !builtin.equals(PpltradesConfig.activeApiUrl())) {
+                throw new AssertionError("An in-game primary URL change should work without reloading");
+            }
         } finally {
             config.mirrorUrls = oldMirrors;
+            config.apiUrl = oldApi;
+        }
+    }
+
+    private static void testOfficialLoginOrigins() {
+        var config = PpltradesConfig.get();
+        String oldApi = config.apiUrl;
+        List<String> oldMirrors = config.mirrorUrls;
+        String official = PpltradesConfig.DEFAULT_API_URL;
+        String mirror = PpltradesConfig.BUILTIN_MIRROR_URLS.getFirst();
+        String arbitrary = "https://not-official.example";
+        try {
+            ApiTransport.resetRoutes();
+            config.apiUrl = mirror + "/";
+            config.mirrorUrls = List.of(arbitrary, official + "/");
+            if (!ApiTransport.siteLoginBases().equals(List.of(mirror, official))
+                    || !PriceApi.validSiteLoginTarget(official, mirror, false)
+                    || !PriceApi.validSiteLoginTarget(mirror, official, false)
+                    || PriceApi.validSiteLoginTarget(official, mirror + ".example", false)
+                    || PriceApi.validSiteLoginTarget(arbitrary, mirror, false)
+                    || PriceApi.validSiteLoginTarget(official, mirror, true)
+                    || !PriceApi.validSiteLoginTarget(ApiTransport.PREVIEW_BASE, ApiTransport.PREVIEW_BASE, true)) {
+                throw new AssertionError("Untrusted login origin or unavailable verified mirror");
+            }
+        } finally {
+            config.apiUrl = oldApi;
+            config.mirrorUrls = oldMirrors;
+        }
+    }
+
+    private static void testHttpGatewayFallback() throws Exception {
+        var config = PpltradesConfig.get();
+        String oldProxy = config.proxy;
+        List<String> oldMirrors = config.mirrorUrls;
+        String primary = PpltradesConfig.DEFAULT_API_URL;
+        String mirror = PpltradesConfig.BUILTIN_MIRROR_URLS.getFirst();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                if (path.equals("/blocked")) exchange.getResponseHeaders().set("Content-Type", "text/html");
+                if (path.equals("/forbidden")) exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(path.equals("/ok") ? 200 : 403, -1);
+            }
+        });
+        server.start();
+        try {
+            config.proxy = "none";
+            config.mirrorUrls = List.of();
+            String loopback = "http://127.0.0.1:" + server.getAddress().getPort();
+            ApiTransport.resetRoutes();
+            var read = ApiTransport.send(null, base -> HttpRequest.newBuilder(
+                    URI.create(loopback + (base.equals(primary) ? "/blocked" : "/ok"))).GET().build());
+            if (!mirror.equals(read.base()) || read.http().statusCode() != 200) {
+                throw new AssertionError("Gateway challenge should move public reads to the mirror");
+            }
+            ApiTransport.resetRoutes();
+            var denied = ApiTransport.send(null, base -> HttpRequest.newBuilder(
+                    URI.create(loopback + (base.equals(primary) ? "/forbidden" : "/ok"))).GET().build());
+            var authenticated = ApiTransport.send(null, base -> HttpRequest.newBuilder(
+                    URI.create(loopback + (base.equals(primary) ? "/blocked" : "/ok")))
+                    .header("Authorization", "Bearer test").GET().build());
+            if (denied.http().statusCode() != 403 || authenticated.http().statusCode() != 403) {
+                throw new AssertionError("A real denial or authenticated request must not fall through");
+            }
+        } finally {
+            server.stop(0);
+            config.proxy = oldProxy;
+            config.mirrorUrls = oldMirrors;
+            ApiTransport.resetRoutes();
         }
     }
 

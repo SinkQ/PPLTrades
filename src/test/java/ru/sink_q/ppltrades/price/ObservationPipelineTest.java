@@ -3,7 +3,13 @@ package ru.sink_q.ppltrades.price;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.entity.EntityEquipment;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.item.ItemStack;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -18,13 +24,53 @@ public final class ObservationPipelineTest {
         retrySingleReportWithoutOptionalFields();
         permanentFailuresDoNotBlockValidSuffix();
         outageAndRecoveryRespectAllLimits();
+        saturatedQueueWarningsAreAggregated();
         scanDuplicatesAndDurableBinding();
         versionedAcknowledgements();
         largeOutboxAndLegacyImport();
+        partialLegacyMigrationPreservesBackup();
+        legacyEntryLimitPreservesBackup();
         staleDispatchIsDenied();
         listingPageBounds();
         adjacentChunksMustBeLoaded();
+        initialBarrelPacketWithZeroState();
         System.out.println("ObservationPipelineTest: OK");
+    }
+
+    private static void saturatedQueueWarningsAreAggregated() throws Exception {
+        Path dir = Files.createTempDirectory("ppl-overflow-warning");
+        try {
+            var limits = new ReportOutbox.Limits(1, 100_000, 100_000, 2, 3000);
+            var queue = new ReportOutbox(dir.resolve("legacy.json"), "spool", limits, false);
+            check(queue.add("server", "player", report(1)) == ReportOutbox.Admission.STORED, "initial admission");
+            check(queue.add("server", "player", report(2)) == ReportOutbox.Admission.FULL, "saturated admission");
+            check(queue.drainOverflowWarning(0) == 1, "first warning must be immediate");
+            for (int tick = 0; tick < 100; tick++) {
+                queue.add("server", "player", report(3 + tick));
+                check(queue.drainOverflowWarning(tick + 1L) == 0, "overflow warning was emitted every tick");
+            }
+            long due = ReportOutbox.OVERFLOW_WARNING_INTERVAL_NS;
+            check(queue.drainOverflowWarning(due) == 100 && queue.drainOverflowWarning(due + 1) == 0,
+                    "suppressed warning counts must be aggregated, not lost or repeated");
+            check(queue.size() == 1, "warning suppression changed accepted observations");
+        } finally {
+            Files.deleteIfExists(dir);
+        }
+    }
+
+    private static void initialBarrelPacketWithZeroState() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        Inventory inventory = new Inventory(null, new EntityEquipment());
+        ChestMenu incoming = ChestMenu.threeRows(12, inventory);
+        ChestMenu other = ChestMenu.threeRows(12, inventory);
+        incoming.initializeContents(0, java.util.Collections.nCopies(incoming.slots.size(), ItemStack.EMPTY), ItemStack.EMPTY);
+        var waiting = new BarrelCollector.Pending(incoming, new BlockPos(28, 3, -43), null);
+        check(incoming.getStateId() == 0 && waiting.matches(incoming, null, 12),
+                "The full initial packet must trigger capture even with state ID zero");
+        check(!waiting.matches(incoming, null, 13) && !waiting.matches(other, null, 12)
+                        && !waiting.matches(null, null, 12),
+                "Packets for another container, a reused menu ID, or a closed menu must not trigger capture");
     }
 
     private static void utf8AndServer413SplitInOrder() throws Exception {
@@ -114,6 +160,64 @@ public final class ObservationPipelineTest {
             check(restored.size() == 156 && ids(restored, "server").equals(ids(box, "server")),
                     "A backlog larger than the former whole-file limit did not round-trip");
             check(!Files.exists(dir.resolve("legacy.json")), "Migrated records would be loaded again");
+        } finally {
+            cleanup(dir);
+        }
+    }
+
+    private static void partialLegacyMigrationPreservesBackup() throws Exception {
+        Path dir = Files.createTempDirectory("ppl-outbox-partial");
+        try {
+            Path legacy = dir.resolve("legacy.json");
+            var original = List.of(report(1), report(2), report(3), report(4));
+            QueueJson.write(legacy, original, 10);
+            Path previousBackup = dir.resolve("legacy.json.overflow-backup");
+            Files.writeString(previousBackup, "keep this older backup");
+
+            var limits = new ReportOutbox.Limits(2, 100_000, 100_000, 2, 3000);
+            var box = new ReportOutbox(legacy, "spool", limits, false);
+            box.load(10);
+            check(!Files.exists(legacy), "A partially imported legacy file remained on the auto-import path");
+            check(ids(box, "server").equals(List.of("r1", "r2")) && box.drainOverflow() == 2,
+                    "Legacy overflow did not retain only the fitting FIFO prefix");
+            check(Files.readString(previousBackup).equals("keep this older backup"),
+                    "A previous recovery backup was overwritten");
+            Path backup = dir.resolve("legacy.json.overflow-backup-1");
+            check(Files.exists(backup) && QueueJson.read(backup, 10).stream()
+                            .map(entry -> entry.get("observationId").getAsString()).toList()
+                            .equals(List.of("r1", "r2", "r3", "r4")),
+                    "The complete legacy source was not preserved in a distinct backup");
+
+            var restarted = new ReportOutbox(legacy, "spool", limits, false);
+            restarted.load(10);
+            check(ids(restarted, "server").equals(List.of("r1", "r2")),
+                    "Restart repeated a partial legacy import");
+        } finally {
+            cleanup(dir);
+        }
+    }
+
+    private static void legacyEntryLimitPreservesBackup() throws Exception {
+        Path dir = Files.createTempDirectory("ppl-outbox-legacy-limit");
+        try {
+            Path legacy = dir.resolve("legacy.json");
+            QueueJson.write(legacy, List.of(report(1), report(2), report(3)), 10);
+            var limits = new ReportOutbox.Limits(10, 100_000, 100_000, 2, 3000);
+            var box = new ReportOutbox(legacy, "spool", limits, false);
+            box.load(2);
+            check(box.drainOverflow() == 1, "The QueueJson entry limit did not report truncated legacy data");
+            check(!Files.exists(legacy) && ids(box, "server").equals(List.of("r1", "r2")),
+                    "A maxEntries-limited migration did not preserve the imported prefix");
+            Path backup = dir.resolve("legacy.json.overflow-backup");
+            check(QueueJson.read(backup, 10).stream()
+                            .map(entry -> entry.get("observationId").getAsString()).toList()
+                            .equals(List.of("r1", "r2", "r3")),
+                    "Legacy entries beyond maxEntries were not preserved");
+
+            var restarted = new ReportOutbox(legacy, "spool", limits, false);
+            restarted.load(10);
+            check(ids(restarted, "server").equals(List.of("r1", "r2")),
+                    "The backup was auto-imported after restart");
         } finally {
             cleanup(dir);
         }

@@ -8,6 +8,7 @@ import ru.sink_q.ppltrades.PrivateJsonFiles;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -32,6 +33,7 @@ final class ReportOutbox {
     private static final int MAX_RECORD_BYTES = 256 * 1024;
     private static final int RECOVERY_BUFFER_BYTES = 1024 * 1024;
     private static final int BORROW_BYTES = 256 * 1024;
+    static final long OVERFLOW_WARNING_INTERVAL_NS = java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
     static final Limits DEFAULT_LIMITS = new Limits(2_000, 24 * 1024 * 1024, 32 * 1024 * 1024, 64, 2 * 1024 * 1024);
 
     record Limits(int count, long diskBytes, long retainedBytes, int rejectedCount, long rejectedBytes) {}
@@ -66,6 +68,8 @@ final class ReportOutbox {
     private long retainedBytes;
     private long sequence;
     private long overflow;
+    private boolean overflowWarned;
+    private long lastOverflowWarningNs;
     private boolean recovering;
     private boolean recoveryFailed;
 
@@ -89,6 +93,16 @@ final class ReportOutbox {
         return count;
     }
 
+    /** Report the first refusal immediately, and aggregate subsequent refusals. */
+    synchronized long drainOverflowWarning(long nowNs) {
+        if (overflow == 0 || (overflowWarned && nowNs - lastOverflowWarningNs < OVERFLOW_WARNING_INTERVAL_NS)) {
+            return 0;
+        }
+        overflowWarned = true;
+        lastOverflowWarningNs = nowNs;
+        return drainOverflow();
+    }
+
     /** Scan a pre-limit spool in the I/O worker, retaining only a bounded FIFO prefix. */
     void load(int legacyLimit) throws IOException {
         synchronized (disk) {
@@ -103,6 +117,7 @@ final class ReportOutbox {
             boolean scanned = false;
             var migrated = new ArrayList<Payload>();
             boolean hadLegacy = false;
+            boolean partialLegacy = false;
             try {
                 if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
                     checkDirectory(directory);
@@ -149,7 +164,7 @@ final class ReportOutbox {
                 long[] available = {limits.diskBytes() - bytes, limits.retainedBytes() - memory};
                 long[] legacyOverflow = {0};
                 try {
-                    hadLegacy = QueueJson.forEachRecord(legacy, legacyLimit, report -> {
+                    QueueJson.LegacyRead legacyRead = QueueJson.forEachRecord(legacy, legacyLimit, report -> {
                         int entryIndex = index[0]++;
                         if (text(report, "observationId").isEmpty()) {
                             String source = "legacy:" + entryIndex + ":" + report;
@@ -166,8 +181,12 @@ final class ReportOutbox {
                         available[1] -= item.retainedBytes();
                         migrated.add(item);
                     });
+                    hadLegacy = legacyRead.exists();
+                    partialLegacy = legacyRead.truncatedEntries() > 0;
+                    rejected += legacyRead.truncatedEntries();
                 } finally {
                     rejected += legacyOverflow[0];
+                    partialLegacy |= legacyOverflow[0] > 0;
                 }
             } finally {
                 synchronized (this) {
@@ -188,7 +207,8 @@ final class ReportOutbox {
             }
             if (hadLegacy) {
                 sync();
-                PrivateJsonFiles.delete(legacy);
+                if (partialLegacy) preserveLegacyBackup();
+                else PrivateJsonFiles.delete(legacy);
             }
             if (failed) throw new IOException("some outbox records could not be recovered");
         }
@@ -362,6 +382,21 @@ final class ReportOutbox {
     }
 
     private void quarantine(Path file) throws IOException { quarantine(file, "recovery overflow or invalid record"); }
+
+    /** Keep an incomplete import recoverable, but move it away from the auto-import path. */
+    private void preserveLegacyBackup() throws IOException {
+        String base = legacy.getFileName() + ".overflow-backup";
+        for (long suffix = 0; ; suffix++) {
+            String name = suffix == 0 ? base : base + "-" + suffix;
+            try {
+                // Deliberately omit REPLACE_EXISTING: an older manual-recovery copy is immutable.
+                Files.move(legacy, legacy.resolveSibling(name));
+                return;
+            } catch (FileAlreadyExistsException alreadySaved) {
+                // Pick the next name rather than replacing an earlier backup.
+            }
+        }
+    }
 
     private void quarantine(Path file, String reason) throws IOException {
         checkDirectory(diagnostics);

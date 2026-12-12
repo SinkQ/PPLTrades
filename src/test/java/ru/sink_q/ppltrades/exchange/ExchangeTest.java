@@ -57,7 +57,8 @@ public final class ExchangeTest {
                         && s.form().longSide().height() > t.form().longSide().height(),
                 "simple mode uses larger buttons");
         check(t.pickerRow() == ExchangeLayout.ROW_TALL, "two-line instrument rows when there is room");
-        check(ExchangeLayout.fit(640, 360, true, N).pickerRow() == ExchangeLayout.ROW_SHORT, "compact rows at 640x360");
+        check(ExchangeLayout.fit(640, 360, true, 4).pickerRow() == ExchangeLayout.ROW_TALL, "four company names fit at 640x360");
+        check(ExchangeLayout.fit(640, 360, true, 7).pickerRow() == ExchangeLayout.ROW_SHORT, "compact rows for a larger market");
 
         int[] widths = {240, 320, 427, 480, 640, 683, 854, 960, 1280};
         for (int w : widths) {
@@ -193,7 +194,8 @@ public final class ExchangeTest {
 
     private static void testSim() {
         var sim = new PaperSim();
-        check(PaperSim.INSTRUMENTS.size() >= 5, "several demo instruments");
+        check(PaperSim.INSTRUMENTS.stream().map(PaperSim.Instrument::symbol).toList()
+                .equals(List.of("YLW", "RED", "BLU", "GRN")), "website company order");
         check(PaperSim.INSTRUMENTS.stream().map(PaperSim.Instrument::symbol).distinct().count() == PaperSim.INSTRUMENTS.size(),
                 "unique tickers");
         var quotes = sim.quotes();
@@ -210,64 +212,63 @@ public final class ExchangeTest {
         }
         check(sim.get("NOPE").status() == 404, "unknown instrument");
 
-        // Open on NETH; ELYT must stay flat and untouched, balance is shared.
-        var opened = sim.post("NETH", open("long", 10, 2, null));
-        check(opened.status() == 200 && opened.snapshot().position() != null, "open NETH");
-        long margin = PaperSim.marginAt(10, 412, 2);
+        // The available balance is shared, but positions are independent.
+        var opened = sim.post("YLW", open("long", 10, 2, null));
+        check(opened.status() == 200 && opened.snapshot().position() != null, "open YLW");
+        long margin = PaperSim.marginAt(10, 500, 2);
         check(opened.snapshot().balance() == PaperSim.START_BALANCE - margin, "shared balance debited");
-        var elyt = sim.get("ELYT").snapshot();
-        check(elyt.position() == null && elyt.orders().isEmpty() && elyt.events().isEmpty(), "ELYT isolated");
-        check(elyt.balance() == PaperSim.START_BALANCE - margin, "ELYT sees the shared balance");
-        check(elyt.equity() == PaperSim.START_BALANCE, "equity counts the NETH margin");
-        check(sim.post("NETH", open("short", 1, 1, null)).status() == 409, "one position per instrument");
-        check(sim.post("ELYT", open("short", 1, 1, null)).status() == 200, "other instrument can trade at once");
+        var red = sim.get("RED").snapshot();
+        check(red.position() == null && red.orders().isEmpty() && red.events().isEmpty(), "RED isolated");
+        check(red.balance() == PaperSim.START_BALANCE - margin, "RED sees the shared balance");
+        check(red.equity() == PaperSim.START_BALANCE, "equity counts the YLW margin");
+        check(sim.post("YLW", open("short", 1, 1, null)).status() == 409, "one position per instrument");
+        check(sim.post("RED", open("short", 1, 1, null)).status() == 200, "other instrument can trade at once");
 
-        // A tick on TRID moves only TRID.
-        check(sim.post("TRID", tick(300)).snapshot().mark() == 300, "tick TRID");
-        check(sim.get("NETH").snapshot().mark() == 412 && sim.get("TOTM").snapshot().mark() == 96, "tick isolated");
-        var tq = sim.quotes().stream().filter(q -> q.symbol().equals("TRID")).findFirst().orElseThrow();
+        check(sim.post("BLU", tick(300)).snapshot().mark() == 300, "tick BLU");
+        check(sim.get("YLW").snapshot().mark() == 500 && sim.get("GRN").snapshot().mark() == 600, "tick isolated");
+        var tq = sim.quotes().stream().filter(q -> q.symbol().equals("BLU")).findFirst().orElseThrow();
         check(tq.mark() == 300 && tq.changePercent() != 0, "quote reflects tick");
-        check(sim.quotes().stream().filter(q -> q.symbol().equals("NETH")).findFirst().orElseThrow().position(),
+        check(sim.quotes().stream().filter(q -> q.symbol().equals("YLW")).findFirst().orElseThrow().position(),
                 "quote marks the open position");
 
-        // Pending limit on SHLK, cancel returns the locked margin.
-        var limit = sim.post("SHLK", open("long", 5, 1, 50L));
+        // Cancel returns the locked margin.
+        var limit = sim.post("BLU", open("long", 5, 1, 50L));
         check(limit.status() == 200 && limit.snapshot().orders().size() == 1, "pending limit");
         long before = limit.snapshot().balance();
         var body = new com.google.gson.JsonObject();
         body.addProperty("action", "cancel");
         body.addProperty("orderId", limit.snapshot().orders().getFirst().id());
-        check(sim.post("SHLK", body).snapshot().balance() == before + PaperSim.marginAt(5, 50, 1), "cancel refunds");
+        check(sim.post("BLU", body).snapshot().balance() == before + PaperSim.marginAt(5, 50, 1), "cancel refunds");
 
-        // Profit on close: NETH 412 -> 420, long 10.
-        sim.post("NETH", tick(420));
+        // Profit on close: YLW 500 -> 508, long 10.
+        sim.post("YLW", tick(508));
         var closeBody = new com.google.gson.JsonObject();
         closeBody.addProperty("action", "close");
-        var closed = sim.post("NETH", closeBody);
+        var closed = sim.post("YLW", closeBody);
         check(closed.snapshot().position() == null && closed.snapshot().events().getFirst().pnl() == 80, "close pnl");
 
         // Liquidation stays on its instrument.
-        sim.post("TOTM", open("long", 10, 5, null));
-        var liq = sim.post("TOTM", tick(70));
+        sim.post("GRN", open("long", 10, 5, null));
+        var liq = sim.post("GRN", tick(440));
         check(liq.snapshot().position() == null && "liquidated".equals(liq.snapshot().events().getFirst().kind()),
                 "liquidation");
-        check(sim.get("ELYT").snapshot().position() != null, "liquidation isolated");
+        check(sim.get("RED").snapshot().position() != null, "liquidation isolated");
 
         // Bad bodies.
         var extra = open("long", 1, 1, null);
-        extra.addProperty("symbol", "NETH");
-        check(sim.post("NETH", extra).status() == 422, "unexpected field rejected");
-        check(sim.post("NETH", open("long", 1, 4, null)).status() == 422, "unsupported leverage");
+        extra.addProperty("symbol", "YLW");
+        check(sim.post("YLW", extra).status() == 422, "unexpected field rejected");
+        check(sim.post("YLW", open("long", 1, 4, null)).status() == 422, "unsupported leverage");
 
         // Auto steps keep every book valid; reset restores all instruments and the balance.
         var rng = new java.util.Random(7);
         for (int i = 0; i < 200; i++) sim.step(rng);
         for (var q : sim.quotes()) check(q.mark() >= 1 && q.mark() <= PaperSim.MAX_PRICE, "step bounds");
-        check(sim.get("DEMO").snapshot().candles().size() == 96, "history stays bounded");
+        check(sim.get("RED").snapshot().candles().size() == 96, "history stays bounded");
         var resetBody = new com.google.gson.JsonObject();
         resetBody.addProperty("action", "reset");
-        var after = sim.post("TRID", resetBody).snapshot();
-        check(after.balance() == PaperSim.START_BALANCE && after.mark() == 236, "reset balance and mark");
+        var after = sim.post("BLU", resetBody).snapshot();
+        check(after.balance() == PaperSim.START_BALANCE && after.mark() == 800, "reset balance and mark");
         for (var q : sim.quotes()) check(!q.position() && !q.order(), "reset clears every instrument");
     }
 

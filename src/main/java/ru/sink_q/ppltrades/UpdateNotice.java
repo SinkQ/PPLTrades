@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
  */
 public final class UpdateNotice {
     private static final Pattern LATEST_VERSION_CHARS = Pattern.compile("[A-Za-z0-9.+-]{1,64}");
-    static final URI MODRINTH_VERSIONS = URI.create("https://modrinth.com/mod/ppltrades/versions");
+    static final URI GITHUB_RELEASES = URI.create("https://github.com/SinkQ/PPLTrades/releases/latest");
     private static String notifiedVersion;
 
     private UpdateNotice() {
@@ -39,8 +39,8 @@ public final class UpdateNotice {
             Component link = Component.translatable("ppltrades.update.download").withStyle(style -> style
                     .withColor(ChatFormatting.AQUA)
                     .withUnderlined(true)
-                    .withClickEvent(new ClickEvent.OpenUrl(MODRINTH_VERSIONS))
-                    .withHoverEvent(new HoverEvent.ShowText(Component.literal(MODRINTH_VERSIONS.toString()))));
+                    .withClickEvent(new ClickEvent.OpenUrl(GITHUB_RELEASES))
+                    .withHoverEvent(new HoverEvent.ShowText(Component.literal(GITHUB_RELEASES.toString()))));
             mc.player.sendSystemMessage(Component.translatable("ppltrades.update.available",
                             Component.literal(latestVersion).withStyle(ChatFormatting.WHITE),
                             Component.literal(currentVersion()).withStyle(ChatFormatting.GRAY))

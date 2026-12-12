@@ -19,8 +19,8 @@ public final class MapPreviewTest {
     }
 
     static void run() throws Exception {
-        if (new PpltradesConfig().uploadMapPreviews) {
-            throw new AssertionError("Public map uploads must require enabling the setting");
+        if (!new PpltradesConfig().uploadMapPreviews) {
+            throw new AssertionError("New installations should upload public map previews by default");
         }
         testPreviewEncoding();
         testBatchPreviewTrimming();

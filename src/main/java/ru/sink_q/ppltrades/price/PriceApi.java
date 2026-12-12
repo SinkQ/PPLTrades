@@ -18,6 +18,8 @@ import java.nio.file.Path;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -46,7 +48,6 @@ public final class PriceApi {
     private static final int MAX_LEGACY_QUEUE = 2000;
     private static final int MAX_BATCH = 50;
     private static final long AUTH_RETRY_DELAY_MS = 3 * 60 * 1000L;
-    private static final Pattern BEARER_TOKEN = Pattern.compile("[A-Za-z0-9._~+/-]++=*");
     private static final Pattern SITE_LOGIN_CODE = Pattern.compile("[A-HJ-NP-Z2-9]{12}");
 
     private static final class LocalFiles {
@@ -86,18 +87,29 @@ public final class PriceApi {
     /** Момент загрузки текущих цен; для данных из кэша — момент их сохранения. 0 — цен нет. */
     private static volatile long pricesFetchedAtMs;
     private static volatile boolean pricesFromCache;
+    private static volatile boolean deliveryProtocolUnavailable;
+
+    public static boolean deliveryProtocolUnavailable() { return deliveryProtocolUnavailable; }
+    public static int pendingReports() { return LocalFiles.REPORTS.size(); }
+    public static int pendingScans() { return LocalFiles.SCANS.size(); }
+
+    public static long priceAgeMinutes() {
+        long fetched = pricesFetchedAtMs;
+        return fetched <= 0 ? -1 : Math.max(0, (System.currentTimeMillis() - fetched) / 60_000L);
+    }
 
     // доступ только из сетевого потока
     private record Session(String base, String token, long expiresAtMs) {
         Session {
             // HttpRequest includes an invalid header value in its diagnostic; reject it first.
-            if (token == null || token.length() > 4096 || !BEARER_TOKEN.matcher(token).matches()) {
+            if (!AuthProof.validBearer(token)) {
                 throw new IllegalArgumentException("Некорректный токен сервиса цен");
             }
         }
     }
     private static Session session;
     private static long authBlockedUntilMs;
+    private static final FinancialAuth FINANCIAL_AUTH = new FinancialAuth(System::nanoTime);
     private static boolean unreachableNotified;
 
     private PriceApi() {
@@ -179,6 +191,29 @@ public final class PriceApi {
         COLLECTION.invalidate();
     }
 
+    private static final java.util.concurrent.atomic.AtomicLong TRANSPORT_GENERATION =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** Called after the new connection settings are saved and published. */
+    public static void onTransportChanged() {
+        deliveryProtocolUnavailable = false;
+        long generation = TRANSPORT_GENERATION.incrementAndGet();
+        ApiTransport.resetRoutes();
+        EXECUTOR.execute(() -> {
+            if (generation != TRANSPORT_GENERATION.get()) return;
+            ApiTransport.resetRoutes(); // an older in-flight request may have finished meanwhile
+            authBlockedUntilMs = 0;
+            if (session != null && !ApiTransport.baseUrls().contains(session.base())) {
+                session = null;
+                deliveryWindow = null;
+            }
+            if (!ApiTransport.baseUrls().isEmpty()) {
+                refreshConfig();
+                refreshPrices();
+            }
+        });
+    }
+
     public static void saveQueue() {
         scheduleSync(LocalFiles.REPORTS);
         scheduleSync(LocalFiles.SCANS);
@@ -246,10 +281,11 @@ public final class PriceApi {
     }
 
     private static void warnOverflow(ReportOutbox outbox) {
-        long refused = outbox.drainOverflow();
+        long refused = outbox.drainOverflowWarning(System.nanoTime());
         if (refused > 0) {
-            Ppltrades.LOGGER.warn("Очередь наблюдений PPLTrades: {} новых или восстановленных записей не поместились; "
-                    + "ранее принятые наблюдения имеют приоритет", refused);
+            String queue = outbox == LocalFiles.SCANS ? "таблички" : "бочки";
+            Ppltrades.LOGGER.warn("Очередь наблюдений PPLTrades ({}): не принято записей: {}. "
+                    + "Ранее принятые записи имеют приоритет; повторные предупреждения объединяются.", queue, refused);
         }
     }
 
@@ -257,16 +293,16 @@ public final class PriceApi {
         enqueue(LocalFiles.REPORTS, report);
     }
 
-    static boolean enqueueSignScan(JsonObject scan) {
+    static ReportOutbox.Admission enqueueSignScan(JsonObject scan) {
         return enqueue(LocalFiles.SCANS, scan);
     }
 
-    private static boolean enqueue(ReportOutbox outbox, JsonObject report) {
+    private static ReportOutbox.Admission enqueue(ReportOutbox outbox, JsonObject report) {
         String server = ru.sink_q.ppltrades.PepeLand.currentAddress();
-        if (server == null) return false;
+        if (server == null) return ReportOutbox.Admission.FULL;
         var result = outbox.add(server, Minecraft.getInstance().getUser().getProfileId().toString(), report);
         scheduleSync(outbox);
-        return result == ReportOutbox.Admission.STORED || result == ReportOutbox.Admission.COALESCED;
+        return result;
     }
 
     public static boolean hasQueued() {
@@ -312,8 +348,10 @@ public final class PriceApi {
         String value = Json.stringOrEmpty(json, "window");
         if (json == null || !(json.get("ackVersion") instanceof com.google.gson.JsonPrimitive v)
                 || !v.isNumber() || !"1".equals(v.getAsString()) || !ObservationId.validWindow(value)) {
+            deliveryProtocolUnavailable = response.statusCode() == 404 || response.statusCode() == 200;
             throw new IOException("observation delivery protocol unavailable (HTTP " + response.statusCode() + ")");
         }
+        deliveryProtocolUnavailable = false;
         deliveryWindow = new DeliveryWindow(current.base(), current.token(), value,
                 System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(15));
         return value;
@@ -516,9 +554,11 @@ public final class PriceApi {
         if (!CONFIG_FETCHING.compareAndSet(false, true)) {
             return;
         }
+        long generation = TRANSPORT_GENERATION.get();
         EXECUTOR.execute(() -> {
             try {
                 HttpResponse<String> response = get("/v1/config");
+                if (generation != TRANSPORT_GENERATION.get()) return;
                 if (response.statusCode() == 200) {
                     Set<String> worlds = new HashSet<>();
                     JsonObject config = JsonParser.parseString(response.body()).getAsJsonObject();
@@ -551,9 +591,11 @@ public final class PriceApi {
         if (!FETCHING.compareAndSet(false, true)) {
             return;
         }
+        long generation = TRANSPORT_GENERATION.get();
         EXECUTOR.execute(() -> {
             try {
                 HttpResponse<String> response = get("/v1/prices");
+                if (generation != TRANSPORT_GENERATION.get()) return;
                 if (response.statusCode() != 200) {
                     Ppltrades.LOGGER.warn("Сервер цен ответил {}", response.statusCode());
                     loadPricesCache();
@@ -837,35 +879,64 @@ public final class PriceApi {
      * В режиме предпросмотра всё (кроме самого Mojang) идёт только на локальный {@link ApiTransport#PREVIEW_BASE}.
      */
     private static Session authenticate(boolean preview) throws Exception {
-        return authenticate(preview, null);
+        return authenticate(Minecraft.getInstance().getUser(), preview ? AuthRoute.PREVIEW : AuthRoute.PRICE, null);
     }
 
-    private static Session authenticate(boolean preview, String pinnedBase) throws Exception {
-        java.util.function.Function<String, HttpRequest> challengeRequest =
-                base -> request(base, "/v1/auth/challenge").GET().build();
+    private enum AuthRoute {
+        PRICE, PREVIEW, SPOT_PILOT
+    }
+
+    private record VerifiedProof(String base, JsonObject result) {}
+
+    private static Session authenticate(User user, AuthRoute route, String pinnedBase) throws Exception {
+        VerifiedProof verified = verifyMojang(user, route, pinnedBase, false, () -> {});
+        JsonObject result = verified.result();
+        if ("financial".equals(Json.stringOrEmpty(result, "scope"))) {
+            throw new AuthProof.Failure(502, "unexpected financial session");
+        }
+        long expiresAt = Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L);
+        if (result.get("expiresIn") instanceof com.google.gson.JsonPrimitive ttl && ttl.isNumber()) {
+            expiresAt = Math.addExact(System.currentTimeMillis(), Math.multiplyExact(ttl.getAsLong(), 1000L));
+        }
+        return new Session(verified.base(), result.get("token").getAsString(), expiresAt);
+    }
+
+    @FunctionalInterface
+    private interface ProofGuard {
+        void check() throws AuthProof.Failure;
+    }
+
+    private static VerifiedProof verifyMojang(User user, AuthRoute route, String pinnedBase,
+                                              boolean financial, ProofGuard guard) throws Exception {
+        String authPath = financial ? "/v1/auth/financial" : "/v1/auth";
+        Function<String, HttpRequest> challengeRequest = base -> request(base, authPath + "/challenge").GET().build();
         ApiTransport.Response answered;
+        guard.check();
         try {
-            answered = preview ? ApiTransport.sendPreview(challengeRequest)
-                    : pinnedBase != null ? ApiTransport.send(pinnedBase, challengeRequest)
-                    : send(null, challengeRequest);
+            answered = switch (route) {
+                case SPOT_PILOT -> ApiTransport.sendSpotPilot(pinnedBase, challengeRequest);
+                case PREVIEW -> ApiTransport.sendPreview(challengeRequest);
+                case PRICE -> pinnedBase != null ? ApiTransport.send(pinnedBase, challengeRequest)
+                        : send(null, challengeRequest);
+            };
         } catch (IOException e) {
-            throw new LoginProofFailure(502, "challenge connection");
+            throw new AuthProof.Failure(502, "challenge connection");
         }
         HttpResponse<String> challenge = answered.http();
         if (challenge.statusCode() != 200) {
-            throw new LoginProofFailure(challenge.statusCode() == 429 ? 429 : 502,
+            throw new AuthProof.Failure(challenge.statusCode() == 429 ? 429 : 502,
                     "challenge HTTP " + challenge.statusCode());
         }
         JsonObject auth = JsonParser.parseString(challenge.body()).getAsJsonObject();
-        if (!auth.has("authVersion") || auth.get("authVersion").getAsInt() != AuthProof.VERSION) {
+        if (financial ? Json.integer(auth, "authVersion", AuthProof.VERSION, AuthProof.VERSION) == null
+                : !auth.has("authVersion") || auth.get("authVersion").getAsInt() != AuthProof.VERSION) {
             throw new IllegalStateException("Сервис цен не поддерживает безопасное подтверждение PPLTrades");
         }
         String serverId = auth.get("serverId").getAsString();
         String nonce = AuthProof.newNonce();
         String proof = AuthProof.derive(serverId, nonce);
 
-        Minecraft mc = Minecraft.getInstance();
-        User user = mc.getUser();
+        guard.check();
         JsonObject mojangBody = new JsonObject();
         mojangBody.addProperty("accessToken", user.getAccessToken());
         mojangBody.addProperty("selectedProfile", user.getProfileId().toString().replace("-", ""));
@@ -874,7 +945,7 @@ public final class PriceApi {
         try {
             mojangStatus = ApiTransport.joinMojang(GSON.toJson(mojangBody));
         } catch (IOException e) {
-            throw new LoginProofFailure(504, "Mojang connection");
+            throw new AuthProof.Failure(504, "Mojang connection");
         }
         if (mojangStatus < 200 || mojangStatus >= 300) {
             int status = switch (mojangStatus) {
@@ -882,63 +953,65 @@ public final class PriceApi {
                 case 429 -> 429;
                 default -> 504;
             };
-            throw new LoginProofFailure(status, "Mojang HTTP " + mojangStatus);
+            throw new AuthProof.Failure(status, "Mojang HTTP " + mojangStatus);
         }
 
         JsonObject body = new JsonObject();
         body.addProperty("username", user.getName());
         body.addProperty("serverId", serverId);
         body.addProperty("clientNonce", nonce);
-        var verifyRequest = jsonPost("/v1/auth/verify", GSON.toJson(body), null);
+        var verifyRequest = jsonPost(authPath + "/verify", GSON.toJson(body), null);
         HttpResponse<String> verify;
+        guard.check();
         try {
-            verify = preview ? ApiTransport.sendPreview(verifyRequest).http()
-                    : pinnedBase != null ? ApiTransport.sendOnce(pinnedBase, verifyRequest).http()
-                    : send(answered.base(), verifyRequest).http();
+            verify = switch (route) {
+                case SPOT_PILOT -> ApiTransport.sendSpotPilot(pinnedBase, verifyRequest).http();
+                case PREVIEW -> ApiTransport.sendPreview(verifyRequest).http();
+                case PRICE -> pinnedBase != null ? ApiTransport.sendOnce(pinnedBase, verifyRequest).http()
+                        : send(answered.base(), verifyRequest).http();
+            };
         } catch (IOException e) {
-            throw new LoginProofFailure(502, "verify connection");
+            throw new AuthProof.Failure(502, "verify connection");
         }
         if (verify.statusCode() != 200) {
-            throw new LoginProofFailure(verify.statusCode(), "verify HTTP " + verify.statusCode());
+            throw new AuthProof.Failure(verify.statusCode(), "verify HTTP " + verify.statusCode());
         }
-        JsonObject result = JsonParser.parseString(verify.body()).getAsJsonObject();
-        long expiresAt = Math.multiplyExact(result.get("expiresAt").getAsLong(), 1000L);
-        if (result.get("expiresIn") instanceof com.google.gson.JsonPrimitive ttl && ttl.isNumber()) {
-            expiresAt = Math.addExact(System.currentTimeMillis(), Math.multiplyExact(ttl.getAsLong(), 1000L));
-        }
-        return new Session(answered.base(), result.get("token").getAsString(), expiresAt);
+        return new VerifiedProof(answered.base(), JsonParser.parseString(verify.body()).getAsJsonObject());
     }
 
-    private static final class LoginProofFailure extends Exception {
-        private final int status;
-
-        private LoginProofFailure(int status, String stage) {
-            super(stage);
-            this.status = status;
-        }
+    private static HttpResponse<String> sendFinancial(User user, FinancialAuth.Binding target, AuthRoute route,
+                                                      BooleanSupplier current, FinancialAuth.Request request,
+                                                      boolean retryRead) throws Exception {
+        return FINANCIAL_AUTH.send(target, current,
+                () -> verifyMojang(user, route, target.origin(), true,
+                        () -> FinancialAuth.requireCurrent(current)).result(),
+                request, retryRead);
     }
 
     public static boolean isSiteLoginCode(String code) {
         return code != null && SITE_LOGIN_CODE.matcher(code).matches();
     }
 
-    /** One in-memory confirmation, pinned to the verified account and the official site. */
+    /** One in-memory confirmation, pinned to the verified account and the selected website. */
     public static final class SiteLoginApproval {
-        private final Session verifiedSession;
+        private final FinancialAuth.Binding target;
+        private final AuthRoute route;
         private final String code;
+        private final String websiteOrigin;
         private final String nickname;
-        private final java.util.UUID profile;
         private final AtomicBoolean used = new AtomicBoolean();
 
-        private SiteLoginApproval(Session verifiedSession, String code, String nickname, java.util.UUID profile) {
-            this.verifiedSession = verifiedSession;
+        private SiteLoginApproval(FinancialAuth.Binding target, AuthRoute route, String code,
+                                  String websiteOrigin, String nickname) {
+            this.target = target;
+            this.route = route;
             this.code = code;
+            this.websiteOrigin = websiteOrigin;
             this.nickname = nickname;
-            this.profile = profile;
         }
 
         public String origin() {
-            return verifiedSession.base();
+            return websiteOrigin;
         }
 
         public String nickname() {
@@ -957,18 +1030,21 @@ public final class PriceApi {
             EXECUTOR.execute(() -> {
                 int result = 0;
                 try {
-                    if (profile.equals(Minecraft.getInstance().getUser().getProfileId())) {
-                        HttpResponse<String> response = siteLoginRequest(verifiedSession, "approve", code);
-                        JsonObject json = parseObject(response.body());
-                        result = siteLoginStatus(response.statusCode(), json);
-                        if (result == 200) {
-                            JsonElement ok = json == null ? null : json.get("ok");
-                            if (ok == null || !ok.isJsonPrimitive() || !ok.getAsJsonPrimitive().isBoolean()
-                                    || !ok.getAsBoolean()) {
-                                result = 0;
-                            }
-                        }
+                    User user = Minecraft.getInstance().getUser();
+                    BooleanSupplier current = () -> siteLoginOriginAllowed(route, target.origin())
+                            && validSiteLoginTarget(target.origin(), websiteOrigin, route != AuthRoute.PRICE)
+                            && target.profile().equals(Minecraft.getInstance().getUser().getProfileId());
+                    HttpResponse<String> response = sendFinancial(user, target, route, current,
+                            bearer -> siteLoginRequest(target.origin(), route, "approve", code, bearer), false);
+                    JsonObject json = parseObject(response.body());
+                    result = siteLoginStatus(response.statusCode(), json);
+                    if (result == 200 && !Json.bool(json, "ok")) {
+                        result = 0;
                     }
+                } catch (AuthProof.Failure e) {
+                    result = e.status;
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
                 } catch (Exception e) {
                     // Never log the one-time code, credentials or response body.
                     Ppltrades.LOGGER.debug("PPLTrades site login approval failed: {}", e.getClass().getSimpleName());
@@ -981,48 +1057,81 @@ public final class PriceApi {
 
     /** Look up the pending browser request only after proving the current account itself to Mojang. */
     public static void inspectSiteLogin(String code, BiConsumer<Integer, SiteLoginApproval> onDone) {
+        inspectSiteLogin(code, false, onDone);
+    }
+
+    public static void inspectSpotPilotLogin(String code, BiConsumer<Integer, SiteLoginApproval> onDone) {
+        inspectSiteLogin(code, true, onDone);
+    }
+
+    private static void inspectSiteLogin(String code, boolean spotPilot, BiConsumer<Integer, SiteLoginApproval> onDone) {
+        User user = Minecraft.getInstance().getUser();
         EXECUTOR.execute(() -> {
             int status = 0;
             SiteLoginApproval result = null;
             // The comments preview build may use only the fixed loopback backend.
-            boolean preview = COMMENTS_PREVIEW;
-            String origin = preview ? ApiTransport.PREVIEW_BASE : PpltradesConfig.DEFAULT_API_URL;
+            boolean preview = !spotPilot && COMMENTS_PREVIEW;
+            AuthRoute route = spotPilot ? AuthRoute.SPOT_PILOT : preview ? AuthRoute.PREVIEW : AuthRoute.PRICE;
+            String pilotOrigin = spotPilot ? spotPilotOrigin() : "";
+            List<String> origins = spotPilot ? (pilotOrigin.isEmpty() ? List.of() : List.of(pilotOrigin))
+                    : preview ? List.of(ApiTransport.PREVIEW_BASE) : ApiTransport.siteLoginBases();
             if (!isSiteLoginCode(code)) {
                 status = 400;
-            } else if (!preview && !ApiTransport.baseUrls().contains(origin)) {
+            } else if (origins.isEmpty() || !user.getProfileId().equals(Minecraft.getInstance().getUser().getProfileId())) {
                 status = 409;
             } else {
-                Session verified = null;
-                User user = Minecraft.getInstance().getUser();
-                try {
-                    verified = authenticate(preview, origin);
-                } catch (LoginProofFailure e) {
-                    status = e.status;
-                    Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getMessage());
-                } catch (Exception e) {
-                    status = 502;
-                    Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getClass().getSimpleName());
-                }
-                if (verified != null) {
+                boolean codeNotFound = false;
+                for (String origin : origins) {
+                    Session verified;
                     try {
-                        HttpResponse<String> response = siteLoginRequest(verified, "inspect", code);
+                        verified = authenticate(user, route, origin);
+                    } catch (AuthProof.Failure e) {
+                        status = e.status;
+                        Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getMessage());
+                        if (!retrySiteLoginOnMirror(status)) break;
+                        continue;
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    } catch (Exception e) {
+                        status = 502;
+                        Ppltrades.LOGGER.debug("PPLTrades site login proof failed: {}", e.getClass().getSimpleName());
+                        continue;
+                    }
+                    try {
+                        if (!user.getProfileId().equals(Minecraft.getInstance().getUser().getProfileId())
+                                || !siteLoginOriginAllowed(route, origin)) {
+                            status = 409;
+                            break;
+                        }
+                        HttpResponse<String> response = siteLoginRequest(verified.base(), route, "inspect", code,
+                                verified.token());
                         JsonObject json = parseObject(response.body());
                         status = siteLoginStatus(response.statusCode(), json);
                         if (status == 200) {
                             String target = Json.stringOrEmpty(json, "origin");
                             String nickname = Json.stringOrEmpty(json, "nickname");
-                            if (origin.equals(target) && user.getName().equalsIgnoreCase(nickname)
+                            if (validSiteLoginTarget(origin, target, route != AuthRoute.PRICE)
+                                    && user.getName().equalsIgnoreCase(nickname)
                                     && user.getProfileId().equals(Minecraft.getInstance().getUser().getProfileId())) {
-                                result = new SiteLoginApproval(verified, code, nickname, user.getProfileId());
+                                result = new SiteLoginApproval(new FinancialAuth.Binding(origin, user.getProfileId()),
+                                        route, code, target, nickname);
+                                break;
                             } else {
                                 status = 0;
                             }
                         }
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        break;
                     } catch (Exception e) {
                         status = 0;
                         Ppltrades.LOGGER.debug("PPLTrades site login lookup failed: {}", e.getClass().getSimpleName());
                     }
+                    codeNotFound |= status == 404;
+                    if (!retrySiteLoginOnMirror(status)) break;
                 }
+                if (result == null && codeNotFound && retrySiteLoginOnMirror(status)) status = 404;
             }
             int doneStatus = status;
             SiteLoginApproval done = result;
@@ -1030,17 +1139,38 @@ public final class PriceApi {
         });
     }
 
+    private static boolean retrySiteLoginOnMirror(int status) {
+        return status == 0 || status == 404 || status == 501 || status == 502 || status == 503;
+    }
+
+    static boolean validSiteLoginTarget(String transport, String website, boolean exact) {
+        return exact ? transport.equals(website)
+                : PpltradesConfig.isOfficialSiteOrigin(transport) && PpltradesConfig.isOfficialSiteOrigin(website);
+    }
+
     static int siteLoginStatus(int status, JsonObject json) {
         // A gateway's generic 404 is different from the login API rejecting a pairing code.
         return status == 404 && !"pairing not found".equals(Json.stringOrEmpty(json, "error")) ? 501 : status;
     }
 
-    private static HttpResponse<String> siteLoginRequest(Session verified, String step, String code) throws Exception {
+    private static boolean siteLoginOriginAllowed(AuthRoute route, String origin) {
+        return switch (route) {
+            case SPOT_PILOT -> origin.equals(spotPilotOrigin());
+            case PREVIEW -> COMMENTS_PREVIEW && ApiTransport.PREVIEW_BASE.equals(origin);
+            case PRICE -> ApiTransport.siteLoginBases().contains(origin);
+        };
+    }
+
+    private static HttpResponse<String> siteLoginRequest(String origin, AuthRoute route, String step, String code,
+                                                         String bearer) throws Exception {
         JsonObject body = new JsonObject();
         body.addProperty("code", code);
-        var req = jsonPost("/v1/site-login/" + step, GSON.toJson(body), verified.token());
-        return (ApiTransport.PREVIEW_BASE.equals(verified.base())
-                ? ApiTransport.sendPreview(req) : ApiTransport.sendOnce(verified.base(), req)).http();
+        var req = jsonPost("/v1/site-login/" + step, GSON.toJson(body), bearer);
+        return switch (route) {
+            case SPOT_PILOT -> ApiTransport.sendSpotPilot(origin, req).http();
+            case PREVIEW -> ApiTransport.sendPreview(req).http();
+            case PRICE -> ApiTransport.sendOnce(origin, req).http();
+        };
     }
 
     // ---- Комментарии ----
@@ -1295,6 +1425,68 @@ public final class PriceApi {
             int doneStatus = status;
             JsonObject done = result;
             Minecraft.getInstance().execute(() -> onDone.accept(doneStatus, done));
+        });
+    }
+
+    public static String spotPilotOrigin() {
+        return SpotPilotTarget.configured(FabricLoader.getInstance().getConfigDir(),
+                System.getProperty(SpotPilotTarget.PROPERTY));
+    }
+
+    /** Authenticated exchange calls are bound to the selected pilot and Minecraft account. */
+    public static void exchangeRequest(String origin, String path, JsonObject body, String expectedAccount,
+                                       BiConsumer<Integer, JsonObject> onDone) {
+        java.util.Objects.requireNonNull(onDone, "onDone");
+        String json = body == null ? null : GSON.toJson(body);
+        boolean write = json != null;
+        boolean publicRead = !write && SpotPilotTarget.publicRead(path);
+        User user = Minecraft.getInstance().getUser();
+        FinancialAuth.Binding target = new FinancialAuth.Binding(origin, user.getProfileId());
+        BooleanSupplier current = () -> origin != null && !origin.isEmpty() && origin.equals(spotPilotOrigin())
+                && (publicRead || target.profile().equals(Minecraft.getInstance().getUser().getProfileId()));
+        EXECUTOR.execute(() -> {
+            int status = 0;
+            JsonObject result = null;
+            try {
+                if (!current.getAsBoolean() || !SpotPilotTarget.allows(path, write)
+                        || (write && expectedAccount == null)
+                        || (expectedAccount != null && !target.account().equals(expectedAccount))) {
+                    status = 409;
+                } else {
+                    FinancialAuth.Request send = bearer -> ApiTransport.sendSpotPilot(origin, base -> {
+                        var builder = request(base, path);
+                        if (bearer != null) {
+                            builder.header("Authorization", "Bearer " + bearer)
+                                    .header("X-Exchange-Account", target.account());
+                        }
+                        if (!write) return builder.GET().build();
+                        if (!path.equals("/v1/exchange/wallet/withdrawals")) builder.header("X-Exchange-Mode", "spot-pilot");
+                        return builder.header("Content-Type", "application/json")
+                                .POST(HttpRequest.BodyPublishers.ofString(json)).build();
+                    }).http();
+                    HttpResponse<String> response = publicRead ? send.send(null)
+                            : sendFinancial(user, target, AuthRoute.SPOT_PILOT, current, send, !write);
+                    status = response.statusCode();
+                    result = parseObject(response.body());
+                }
+            } catch (AuthProof.Failure ex) {
+                status = ex.status;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                status = 0;
+                result = null;
+                Ppltrades.LOGGER.warn("Не удалось выполнить запрос биржи: {}", e.getClass().getSimpleName());
+            }
+            int doneStatus = status;
+            JsonObject done = result;
+            Minecraft.getInstance().execute(() -> {
+                if (done == null || current.getAsBoolean()) {
+                    onDone.accept(doneStatus, done);
+                } else {
+                    onDone.accept(write ? 0 : 409, null);
+                }
+            });
         });
     }
 

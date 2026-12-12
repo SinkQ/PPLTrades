@@ -122,7 +122,8 @@ public final class PrivateJsonFilesTest {
     private static void configFiles(Path directory) throws Exception {
         Path path = directory.resolve("config-fixture.json");
         var absent = PpltradesConfig.readForLoad(path);
-        check(absent.saveOnLoad() && absent.config().collectPrices && !absent.config().uploadMapPreviews,
+        check(absent.saveOnLoad() && absent.config().collectPrices && absent.config().reportSoldOutOnClose
+                        && absent.config().scanSigns && absent.config().uploadMapPreviews,
                 "Absent config lost the normal defaults");
         check(absent.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS,
                 "Absent config lost the default price currency");
@@ -134,11 +135,14 @@ public final class PrivateJsonFilesTest {
         Files.writeString(path, "{\"collectPrices\":false}");
         var legacyConfig = PpltradesConfig.readForLoad(path);
         check(legacyConfig.saveOnLoad()
-                        && !legacyConfig.config().uploadMapPreviews
+                        && !legacyConfig.config().uploadMapPreviews && !legacyConfig.config().scanSigns
                         && legacyConfig.config().priceCurrency == PpltradesConfig.PriceCurrency.DIAMONDS
                         && legacyConfig.config().litematicaCurrency == PpltradesConfig.PriceCurrency.MIXED
                         && legacyConfig.config().litematicaHighlightMode == PpltradesConfig.LitematicaHighlightMode.WHITE,
                 "Config without a price currency lost the default");
+        Files.writeString(path, "{\"scanSigns\":false,\"uploadPublicMapPreviews\":false}");
+        var optedOut = PpltradesConfig.readForLoad(path).config();
+        check(!optedOut.scanSigns && !optedOut.uploadMapPreviews, "Upgrade must preserve upload opt-outs");
         Files.writeString(path, "{\"uploadMapPreviews\":true}");
         check(!PpltradesConfig.readForLoad(path).config().uploadMapPreviews,
                 "A legacy value written by the old default is not an opt-in");

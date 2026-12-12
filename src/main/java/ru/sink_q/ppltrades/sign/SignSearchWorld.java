@@ -41,6 +41,7 @@ public final class SignSearchWorld {
     private static KeyMapping modeKey;
     private static KeyMapping throughBlocksKey;
     private static KeyMapping highlightsKey;
+    private static KeyMapping clearKey;
     private static boolean mainPlusDown;
 
     private SignSearchWorld() {}
@@ -62,7 +63,14 @@ public final class SignSearchWorld {
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_RBRACKET, Ppltrades.KEY_CATEGORY));
         highlightsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_highlights",
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_ADD, Ppltrades.KEY_CATEGORY));
+        clearKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_clear",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_RETURN, Ppltrades.KEY_CATEGORY));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (clearKey.consumeClick()) {
+                if (mc.player != null && mc.gui.screen() == null && mc.gui.overlay() == null && SESSION.active(mc.level)) {
+                    clear();
+                }
+            }
             boolean changeMode = togglePressed(modeKey) && SESSION.active(mc.level);
             boolean changeVisibility = togglePressed(throughBlocksKey);
             boolean mainPlus = highlightsKey.isDefault() && InputConstants.isKeyDown(InputConstants.KEY_EQUALS)
@@ -143,7 +151,7 @@ public final class SignSearchWorld {
         if (SESSION.showing(client.level)) {
             graphics.nextStratum();
             SignSearchHud.draw(graphics, client.font, SESSION.itemSummary(client.level), modeKey, throughBlocksKey,
-                    highlightsKey, config.signSearchThroughBlocks, config.signSearchHighlights);
+                    highlightsKey, clearKey, config);
         }
     }
 

@@ -89,12 +89,13 @@ final class ApiTransport {
             return List.of(PREVIEW_BASE);
         }
         var urls = new LinkedHashSet<String>();
-        String primary = PpltradesConfig.activeApiUrl();
+        PpltradesConfig config = PpltradesConfig.get();
+        String primary = config.effectiveApiUrl();
         if (!PpltradesConfig.isSecureApiUrl(primary)) {
             return List.of();
         }
         urls.add(primary);
-        List<String> mirrors = PpltradesConfig.get().mirrorUrls;
+        List<String> mirrors = config.mirrorUrls;
         if (mirrors != null) {
             for (String m : mirrors) {
                 if (m != null && !m.isBlank()) {
@@ -114,8 +115,24 @@ final class ApiTransport {
         return List.copyOf(urls);
     }
 
+    static List<String> siteLoginBases() {
+        List<String> bases = baseUrls();
+        var official = new ArrayList<>(bases.stream().filter(PpltradesConfig::isOfficialSiteOrigin).toList());
+        PreferredRoute preferred = preferredRoute;
+        if (preferred != null && bases.equals(preferred.bases()) && official.remove(preferred.base())) {
+            official.addFirst(preferred.base());
+        }
+        return official;
+    }
+
+    static void resetRoutes() {
+        preferredRoute = null;
+        lastRoute = new LastRoute(null, null, List.of());
+        proxyDetectedAt = 0;
+    }
+
     /**
-     * Отправить запрос, перебирая адреса и маршруты до первого ответа сервера (любой HTTP-статус).
+     * Перебрать адреса и маршруты до ответа; публичное чтение может пережить ошибку шлюза.
      * @throws IOException если ни один вариант не ответил
      */
     static Response send(String pinnedBase, Function<String, HttpRequest> request) throws IOException, InterruptedException {
@@ -154,14 +171,16 @@ final class ApiTransport {
             }
         }
         IOException last = null;
+        Answer<T> gatewayError = null;
         List<String> errors = new ArrayList<>();
         for (Map.Entry<String, Route> attempt : attempts) {
             String base = attempt.getKey();
             Route route = attempt.getValue();
             try {
+                HttpRequest built = request.apply(base);
                 HttpResponse<T> response;
                 try {
-                    response = client(route).send(request.apply(base), handler);
+                    response = client(route).send(built, handler);
                 } catch (java.net.http.HttpTimeoutException slow) {
                     if (route.proxy() == null) {
                         throw slow;
@@ -171,6 +190,10 @@ final class ApiTransport {
                 }
                 if (response.statusCode() >= 300 && response.statusCode() < 400) {
                     throw new IOException("Перенаправление сервиса цен не разрешено");
+                }
+                if (!quiet && pinnedBase == null && canRetryGateway(built, response)) {
+                    if (gatewayError == null) gatewayError = new Answer<>(base, response);
+                    continue;
                 }
                 if (quiet) {
                     return new Answer<>(base, response);
@@ -192,6 +215,7 @@ final class ApiTransport {
         if (quiet) {
             throw last != null ? last : new IOException("нет адресов сервера цен");
         }
+        if (gatewayError != null) return gatewayError;
         // все варианты в лог: иначе видна только последняя ошибка (обычно "напрямую"), а причина
         // отказа прокси теряется
         Ppltrades.LOGGER.warn("Сервер цен недоступен ни одним способом:\n  {}", String.join("\n  ", errors));
@@ -217,6 +241,37 @@ final class ApiTransport {
             throw new IOException("Перенаправление сервиса цен не разрешено");
         }
         return new Response(pinnedBase, response);
+    }
+
+    /** One pinned exchange request, without price-server fallback or redirects. */
+    static Response sendSpotPilot(String origin, Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        if (origin == null || origin.isEmpty() || !(PpltradesConfig.DEFAULT_API_URL.equals(origin)
+                || origin.equals(SpotPilotTarget.normalize(origin)))) {
+            throw new IOException("Invalid spot pilot origin");
+        }
+        HttpRequest built = request.apply(origin);
+        URI target = built.uri();
+        URI pinned = URI.create(origin);
+        if (!pinned.getScheme().equals(target.getScheme()) || !pinned.getRawAuthority().equals(target.getRawAuthority())) {
+            throw new IOException("Spot pilot request changed origin");
+        }
+        HttpResponse<String> response = client(routes().getFirst()).send(built, limitedHandler());
+        if (response.statusCode() >= 300 && response.statusCode() < 400) {
+            throw new IOException("Spot pilot redirects are not allowed");
+        }
+        return new Response(origin, response);
+    }
+
+    private static boolean canRetryGateway(HttpRequest request, HttpResponse<?> response) {
+        if (!(request.method().equals("GET") || request.method().equals("HEAD"))
+                || request.headers().firstValue("Authorization").isPresent()
+                || request.headers().firstValue("Cookie").isPresent()) return false;
+        int status = response.statusCode();
+        return status == 502 || status == 503 || status == 504 || (status >= 520 && status <= 527)
+                || (status == 403 && (response.headers().firstValue("CF-Mitigated")
+                        .filter("challenge"::equalsIgnoreCase).isPresent()
+                        || response.headers().firstValue("Content-Type").orElse("")
+                                .toLowerCase(java.util.Locale.ROOT).startsWith("text/html")));
     }
 
     /**

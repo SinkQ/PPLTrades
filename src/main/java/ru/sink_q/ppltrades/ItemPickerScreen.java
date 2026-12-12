@@ -29,6 +29,8 @@ import ru.sink_q.ppltrades.ItemPickerLayout.TileGrid;
 import ru.sink_q.ppltrades.ItemPickerLayout.Viewport;
 import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.exchange.ExchangeScreen;
+import ru.sink_q.ppltrades.exchange.ExchangeWalletScreen;
 import ru.sink_q.ppltrades.sign.SignSearchWorld;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
@@ -73,6 +75,10 @@ public final class ItemPickerScreen extends Screen {
     private PickerButton price;
     private PickerButton toggle;
     private PickerButton barrels;
+    private PickerButton exchange;
+    private PickerButton wallet;
+    private final ItemStack diamondIcon = new ItemStack(Items.DIAMOND);
+    private String exchangeBalance;
     private PickerButton settings;
     /** Создаётся с экраном: до привязки компонентов предметов статический ItemStack ломает запуск. */
     private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
@@ -127,20 +133,23 @@ public final class ItemPickerScreen extends Screen {
         addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
         Component barrelsLabel = text("my_barrels");
         Component exchangeLabel = text("exchange");
-        var actions = layout.headerActions(font.width(exchangeLabel) + 30, font.width(barrelsLabel) + 30,
-                titleX() + font.width(title));
+        exchangeBalance = ExchangeScreen.entryBalance();
+        var actions = headerActions();
         barrels = addButton(actions.barrels(),
                 barrelsLabel, Control.BARRELS, null,
                 () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.shop.ShopScreen(this)));
         barrels.setTooltip(Tooltip.create(Component.translatable("ppltrades.picker.my_barrels.tooltip",
                 ru.sink_q.ppltrades.shop.ShopScreen.keyName())));
-        addButton(actions.exchange(), exchangeLabel, Control.EXCHANGE, null,
-                () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.exchange.ExchangeScreen(this)))
-                .setTooltip(Tooltip.create(text("exchange.tooltip")));
+        exchange = addButton(actions.exchange(), exchangeLabel, Control.EXCHANGE, null, () -> {
+            if (exchange.active && ExchangeScreen.entryOpen()) minecraft.gui.setScreen(new ExchangeScreen(this));
+        });
+        wallet = addButton(actions.wallet(), Component.translatable("ppltrades.spot.wallet"), Control.WALLET, null,
+                () -> minecraft.gui.setScreen(new ExchangeWalletScreen(this)));
         Component settingsLabel = text("settings");
         settings = addButton(actions.settings(), settingsLabel, Control.SETTINGS, null,
                 () -> minecraft.gui.setScreen(new ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen(this)));
         settings.setTooltip(Tooltip.create(settingsLabel));
+        updateExchangeButton();
         Rect field = layout.search();
         Component searchLabel = text("search");
         search = new TradeEditBox(font, field.x(), field.y(), field.width(), field.height(), searchLabel);
@@ -262,9 +271,31 @@ public final class ItemPickerScreen extends Screen {
                 .filter(Holder.Reference::areComponentsBound).map(Holder.Reference::value);
     }
 
+    private ItemPickerLayout.HeaderActions headerActions() {
+        int numberWidth = "0".equals(exchangeBalance) || "—".equals(exchangeBalance) ? 0 : font.width(exchangeBalance);
+        return layout.headerActions(numberWidth, font.width(text("exchange")) + 30, font.width(text("my_barrels")) + 30,
+                titleX() + font.width(title));
+    }
+
+    private void updateExchangeButton() {
+        exchange.active = ExchangeScreen.entryOpen();
+        exchangeBalance = ExchangeScreen.entryBalance();
+        var actions = headerActions();
+        settings.placeHeader(actions.settings());
+        wallet.placeHeader(actions.wallet());
+        exchange.placeHeader(actions.exchange());
+        barrels.placeHeader(actions.barrels());
+        exchange.setTooltip(Tooltip.create(text(exchange.active ? "exchange.tooltip" : "exchange.closed")));
+        wallet.setTooltip(Tooltip.create(Component.translatable("ppltrades.spot.wallet.hint")
+                .append("\n").append(text("exchange.available", exchangeBalance).copy().withColor(ACCENT_TEXT))));
+    }
+
     @Override
     public void tick() {
         super.tick();
+        if (exchange.active != ExchangeScreen.entryOpen() || !ExchangeScreen.entryBalance().equals(exchangeBalance)) {
+            updateExchangeButton();
+        }
         Set<String> snapshot = PriceApi.priceKeys();
         if (snapshot != priceKeys) {
             boolean changed = !snapshot.equals(priceKeys);
@@ -790,8 +821,8 @@ public final class ItemPickerScreen extends Screen {
         return TextFit.plain(font, label, availableWidth);
     }
 
-    private static Component text(String key) {
-        return Component.translatable("ppltrades.picker." + key);
+    private static Component text(String key, Object... args) {
+        return Component.translatable("ppltrades.picker." + key, args);
     }
 
     private static void fill(GuiGraphicsExtractor g, Rect rect, int color) {
@@ -799,7 +830,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, EXCHANGE, SETTINGS
+        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, EXCHANGE, WALLET, SETTINGS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
@@ -841,6 +872,11 @@ public final class ItemPickerScreen extends Screen {
             this.categoryLabel = target == null ? null : layoutCategoryLabel(target, label, bounds);
         }
 
+        void placeHeader(Rect bounds) {
+            setX(bounds.x());
+            setWidth(bounds.width());
+        }
+
         @Override
         protected void extractContents(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
             boolean selected = control == Control.PRICE ? lastPricedOnly : target != null && target == category;
@@ -848,7 +884,7 @@ public final class ItemPickerScreen extends Screen {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
-                case PRICE, BARRELS, EXCHANGE, SETTINGS -> ButtonStyle.STANDARD;
+                case PRICE, BARRELS, EXCHANGE, WALLET, SETTINGS -> ButtonStyle.STANDARD;
             };
             boolean marked = control == Control.TOGGLE || selected;
             var colors = buttonColors(style, marked, isHovered(), active, false);
@@ -873,8 +909,22 @@ public final class ItemPickerScreen extends Screen {
                 }
                 case CATEGORY -> drawCategory(g, color);
                 case SETTINGS -> g.item(settingsIcon, getX() + (getWidth() - 16) / 2, getY() + (getHeight() - 16) / 2);
+                case WALLET -> {
+                    boolean iconOnly = getWidth() <= getHeight();
+                    int x = iconOnly ? getX() + (getWidth() - 16) / 2 : getX() + 3;
+                    g.item(diamondIcon, x, getY() + (getHeight() - 16) / 2);
+                    if (!iconOnly) g.text(font, exchangeBalance, getRight() - 5 - font.width(exchangeBalance), y, ACCENT_TEXT, false);
+                }
                 case EXCHANGE -> {
                     boolean iconOnly = getWidth() <= getHeight();
+                    if (!active && iconOnly) {
+                        int cx = getX() + getWidth() / 2;
+                        g.fill(cx - 4, y + 3, cx + 4, y + 9, WARN);
+                        g.fill(cx - 3, y - 1, cx + 3, y, WARN);
+                        g.fill(cx - 3, y, cx - 2, y + 3, WARN);
+                        g.fill(cx + 2, y, cx + 3, y + 3, WARN);
+                        break;
+                    }
                     int x = iconOnly ? getX() + (getWidth() - 11) / 2 : getX() + 7;
                     int bottom = getY() + (getHeight() + 10) / 2;
                     g.fill(x, bottom - 4, x + 3, bottom, color);

@@ -76,19 +76,22 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         return (CATEGORY_COUNT + 2) / 3;
     }
 
-    record HeaderActions(Rect settings, Rect exchange, Rect barrels) {}
+    record HeaderActions(Rect settings, Rect wallet, Rect exchange, Rect barrels) {}
 
     /** Labels give way to icons on narrow screens. */
-    HeaderActions headerActions(int exchangeWidth, int barrelsWidth, int titleEnd) {
+    HeaderActions headerActions(int balanceWidth, int exchangeWidth, int barrelsWidth, int titleEnd) {
         int right = panel.right() - 12;
-        int extra = right - titleEnd - 3 * CONTROL_HEIGHT - 4 * GAP;
+        int extra = right - titleEnd - 4 * CONTROL_HEIGHT - 5 * GAP;
+        int wallet = balanceWidth > 0 && extra >= balanceWidth + 8 ? CONTROL_HEIGHT + balanceWidth + 8 : CONTROL_HEIGHT;
+        extra -= wallet - CONTROL_HEIGHT;
         int exchange = extra >= exchangeWidth - CONTROL_HEIGHT ? exchangeWidth : CONTROL_HEIGHT;
         extra -= exchange - CONTROL_HEIGHT;
         int barrels = extra >= barrelsWidth - CONTROL_HEIGHT ? barrelsWidth : CONTROL_HEIGHT;
         Rect b = new Rect(right - barrels, close.y(), barrels, CONTROL_HEIGHT);
         Rect e = new Rect(b.x() - GAP - exchange, close.y(), exchange, CONTROL_HEIGHT);
-        Rect s = new Rect(e.x() - GAP - CONTROL_HEIGHT, close.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
-        return new HeaderActions(s, e, b);
+        Rect w = new Rect(e.x() - GAP - wallet, close.y(), wallet, CONTROL_HEIGHT);
+        Rect s = new Rect(w.x() - GAP - CONTROL_HEIGHT, close.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
+        return new HeaderActions(s, w, e, b);
     }
 
     int contentWidth() {

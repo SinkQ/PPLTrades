@@ -47,8 +47,6 @@ public final class PpltradesConfig {
     private static final Pattern ALIAS_ITEM_ID = Pattern.compile("(?:[a-z0-9_.-]+:)?[a-z0-9/._-]+");
 
     private static volatile PpltradesConfig instance = new PpltradesConfig();
-    // Токен и очередь цен используют один адрес сервиса в течение всего запуска клиента.
-    private static volatile String activeApiUrl = DEFAULT_API_URL;
 
     /** URL бэкенда цен (без завершающего /). */
     public String apiUrl = DEFAULT_API_URL;
@@ -67,10 +65,10 @@ public final class PpltradesConfig {
     /** Если товар выкупили, пока бочка была открыта, при закрытии сообщить, что она распродана. */
     public boolean reportSoldOutOnClose = true;
     /** В торговом мире читать таблички всех бочек вокруг и отправлять их цены (без остатка). */
-    public volatile boolean scanSigns = false;
+    public volatile boolean scanSigns = true;
     /** Upload locked map images with filled-map shop reports. */
-    @SerializedName("uploadPublicMapPreviews") // The release default did not record explicit consent.
-    public boolean uploadMapPreviews = false;
+    @SerializedName("uploadPublicMapPreviews")
+    public boolean uploadMapPreviews = true;
     /** Показывать цены в подсказке при зажатом Shift. */
     public boolean showPrices = true;
     /** Дополнительные названия на табличках: {"minecraft:redstone_block": ["ред блок"]}. */
@@ -106,6 +104,7 @@ public final class PpltradesConfig {
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
     public SearchCommandHandler searchCommandHandler = SearchCommandHandler.PPLTRADES;
     public boolean signSearchClassicMode = false;
+    public boolean signSearchKeyHints = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;
     public boolean signSearchCategoryBeam = true;
@@ -131,7 +130,7 @@ public final class PpltradesConfig {
     // --- сеть ------------------------------------------------------------------------------------
     /** Писать в чат, если сервер цен недоступен. */
     public boolean notifyUnreachable = true;
-    /** Сообщать в чате о новой версии мода со ссылкой на Modrinth. */
+    /** Сообщать в чате о новой версии мода со ссылкой на GitHub Releases. */
     public boolean notifyUpdates = true;
 
     public enum TooltipTrigger { SHIFT, ALT, CONTROL, ALWAYS }
@@ -184,7 +183,18 @@ public final class PpltradesConfig {
     }
 
     public static String activeApiUrl() {
-        return activeApiUrl;
+        return instance.effectiveApiUrl();
+    }
+
+    public String effectiveApiUrl() {
+        return isSecureApiUrl(apiUrl) ? normalizeApiUrl(apiUrl) : "";
+    }
+
+    /** Only these exact HTTPS origins may receive website pairing codes. */
+    public static boolean isOfficialSiteOrigin(String origin) {
+        if (origin == null) return false;
+        return DEFAULT_API_URL.equalsIgnoreCase(origin)
+                || BUILTIN_MIRROR_URLS.stream().anyMatch(origin::equalsIgnoreCase);
     }
 
     public static synchronized void load() {
@@ -239,7 +249,6 @@ public final class PpltradesConfig {
         if (loaded.panelStyle == null) {
             loaded.panelStyle = PanelStyle.MINIMAL;
         }
-        activeApiUrl = isSecureApiUrl(loaded.apiUrl) ? normalizeApiUrl(loaded.apiUrl) : "";
         instance = loaded;
         if (read.saveOnLoad()) {
             save();
@@ -278,6 +287,11 @@ public final class PpltradesConfig {
             normalizeEnumValue(root, "panelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             normalizeEnumValue(root, "dealPanelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
+            // New-install defaults must not expand data sharing on upgrade.
+            if (!root.has("scanSigns") || root.get("scanSigns").isJsonNull()) loaded.scanSigns = false;
+            if (!root.has("uploadPublicMapPreviews") || root.get("uploadPublicMapPreviews").isJsonNull()) {
+                loaded.uploadMapPreviews = false;
+            }
             loaded.signSearchAliases = limitedAliases(loaded.signSearchAliases);
             normalizePriceCurrency(loaded);
             if (loaded.litematicaCurrency == null) {
@@ -366,16 +380,18 @@ public final class PpltradesConfig {
     public static synchronized PpltradesConfig applyChanges(Consumer<PpltradesConfig> edits) throws IOException {
         PpltradesConfig previous = instance;
         PpltradesConfig next = writeChanges(configPath(), previous, edits);
+        boolean transportChanged = !previous.effectiveApiUrl().equals(next.effectiveApiUrl())
+                || !java.util.Objects.equals(previous.mirrorUrls, next.mirrorUrls)
+                || !java.util.Objects.equals(previous.proxy, next.proxy);
         if (previous.collectPrices != next.collectPrices || previous.scanSigns != next.scanSigns
-                || previous.uploadMapPreviews != next.uploadMapPreviews
-                || !java.util.Objects.equals(previous.apiUrl, next.apiUrl)
-                || !java.util.Objects.equals(previous.mirrorUrls, next.mirrorUrls)) {
+                || previous.uploadMapPreviews != next.uploadMapPreviews || transportChanged) {
             ru.sink_q.ppltrades.price.PriceApi.invalidateCollection();
         }
         if (previous.collectPrices != next.collectPrices) {
             ru.sink_q.ppltrades.price.BarrelCollector.reset();
         }
         instance = next;
+        if (transportChanged) ru.sink_q.ppltrades.price.PriceApi.onTransportChanged();
         return instance;
     }
 

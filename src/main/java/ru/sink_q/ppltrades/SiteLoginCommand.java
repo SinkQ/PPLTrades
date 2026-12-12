@@ -48,7 +48,7 @@ final class SiteLoginCommand {
         lookingUp = true;
         var previousScreen = mc.gui.screen();
         player.sendSystemMessage(label("checking"));
-        PriceApi.inspectSiteLogin(code, (status, approval) -> {
+        java.util.function.BiConsumer<Integer, PriceApi.SiteLoginApproval> showApproval = (status, approval) -> {
             lookingUp = false;
             if (mc.player != player || mc.getConnection() != connection) {
                 return;
@@ -86,7 +86,8 @@ final class SiteLoginCommand {
                 }
             };
             mc.gui.setScreen(confirmation);
-        });
+        };
+        PriceApi.inspectSiteLogin(code, showApproval);
         return 1;
     }
 

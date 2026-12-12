@@ -92,6 +92,7 @@ final class ConfigDraft {
             choice(Tab.SIGNS, "", "search_command_handler", "search_command_handler", SearchCommandHandler.values(),
                     c -> c.searchCommandHandler, (c, v) -> c.searchCommandHandler = v),
             toggle(Tab.SIGNS, "", "classic_search", c -> c.signSearchClassicMode, (c, v) -> c.signSearchClassicMode = v),
+            toggle(Tab.SIGNS, "", "search_key_hints", c -> c.signSearchKeyHints, (c, v) -> c.signSearchKeyHints = v),
             toggle(Tab.SIGNS, "", "category_beam", c -> c.signSearchCategoryBeam, (c, v) -> c.signSearchCategoryBeam = v),
             toggle(Tab.SIGNS, "", "category_beam_sound", c -> c.signSearchCategoryBeamSound,
                     (c, v) -> c.signSearchCategoryBeamSound = v),

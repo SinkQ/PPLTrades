@@ -119,7 +119,7 @@ public final class SignHintLogicTest {
     private static void names() {
         ItemNameIndex index = new ItemNameIndex(Map.ofEntries(
                 Map.entry("netherite_ingot", List.of("Незеритовый слиток", "Netherite Ingot", "незерит")),
-                Map.entry("netherite_block", List.of("Незеритовый блок", "Block of Netherite")),
+                Map.entry("netherite_block", List.of("Незеритовый блок", "Block of Netherite", "незеритовый бл")),
                 Map.entry("netherite_scrap", List.of("Незеритовый лом", "Netherite Scrap")),
                 Map.entry("amethyst_block", List.of("Аметистовый блок", "Block of Amethyst")),
                 Map.entry("amethyst_shard", List.of("Осколок аметиста", "Amethyst Shard")),
@@ -134,6 +134,12 @@ public final class SignHintLogicTest {
                 Map.entry("diamond_pickaxe", List.of("Алмазная кирка", "кирка")),
                 Map.entry("totem_of_undying", List.of("Тотем бессмертия", "Totem of Undying", "тотемы"))));
         top(index, "незерит", "netherite_ingot");
+        equal("netherite_block", index.search("Незеритовый бл Незерит", false, null, 2).getFirst().key(),
+                "the truncated block title beats the ingot slang");
+        equal("netherite_ingot", index.search("Незерит", false, null, 2).getFirst().key(),
+                "bare netherite remains ingot slang");
+        equal("netherite_ingot", index.search("Незеритовый слиток", false, null, 2).getFirst().key(),
+                "a fully named ingot stays an ingot");
         top(index, "Незеритовые слитки", "netherite_ingot");
         top(index, "незеритовый сл", "netherite_ingot");
         top(index, "Незеритовый блок", "netherite_block");

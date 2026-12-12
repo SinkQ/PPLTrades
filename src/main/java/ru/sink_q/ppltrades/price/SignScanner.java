@@ -51,6 +51,7 @@ public final class SignScanner {
     private static final Map<Area, Map<BlockPos, Seen>> seen = new HashMap<>();
     private static int remembered;
     private static long nextPassAt;
+    private static long nextAdmissionAt;
 
     private SignScanner() {
     }
@@ -69,6 +70,11 @@ public final class SignScanner {
             dimension = level.dimension().identifier().toString();
         }
         long now = System.currentTimeMillis();
+        if (now < nextAdmissionAt) {
+            // The durable queue can still drain while local scanning is paused.
+            PriceApi.flushSignScans(PepeLand.currentAddress());
+            return;
+        }
         long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
         if (chunks.isEmpty() && barrels.isEmpty() && now >= nextPassAt) {
             startPass(mc);
@@ -79,7 +85,7 @@ public final class SignScanner {
             long[] chunk = chunks.poll();
             collectBarrels(chunk[0], chunk[1]);
         }
-        while (!barrels.isEmpty() && System.nanoTime() < deadline) {
+        while (!barrels.isEmpty() && now >= nextAdmissionAt && System.nanoTime() < deadline) {
             BlockPos barrel = barrels.poll();
             queued.remove(barrel);
             inspect(barrel, now);
@@ -96,6 +102,7 @@ public final class SignScanner {
         barrels.clear();
         queued.clear();
         nextPassAt = 0;
+        nextAdmissionAt = 0;
     }
 
     public static void onDisconnect() {
@@ -185,8 +192,15 @@ public final class SignScanner {
             scan.addProperty("maxStack", guess.maxStack());
         }
         scan.add("signs", GSON.toJsonTree(signs));
-        if (!PriceApi.enqueueSignScan(scan)) {
-            return; // still unseen: retry the loaded position on the next pass
+        var admission = PriceApi.enqueueSignScan(scan);
+        if (admission == ReportOutbox.Admission.FULL) {
+            // Do not consume the rest of the traversal while the queue is full.
+            nextAdmissionAt = now + RESCAN_MS;
+            if (queued.add(barrel)) barrels.addFirst(barrel);
+            return;
+        }
+        if (admission == ReportOutbox.Admission.TOO_LARGE) {
+            return; // an oversized record must not block other positions
         }
         if (signs.isEmpty()) {
             // No offer remains to refresh. A sign added later is discovered in the normal sweep.

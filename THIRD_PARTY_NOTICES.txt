@@ -1,5 +1,5 @@
 Portions of src/main/java/ru/sink_q/ppltrades/BarrelHighlight.java are adapted from Pochatok
-(https://modrinth.com/mod/pochatok), renderer/SignBoxRenderer, under the following license:
+(renderer/SignBoxRenderer), under the following license:
 
 MIT License
 

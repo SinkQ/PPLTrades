@@ -29,15 +29,12 @@ public final class PaperSim {
     public record Instrument(String symbol, long start, double volatility, long seed) {
     }
 
-    /** Demo goods quoted in fake credits; names live in {@code ppltrades.exchange.asset.<symbol>}. */
+    /** Website companies, in whole simulated diamonds (server reference prices use hundredths). */
     public static final List<Instrument> INSTRUMENTS = List.of(
-            new Instrument("NETH", 412, 0.012, 11),
-            new Instrument("ELYT", 1280, 0.020, 23),
-            new Instrument("TRID", 236, 0.025, 37),
-            new Instrument("TOTM", 96, 0.030, 41),
-            new Instrument("SHLK", 58, 0.018, 53),
-            new Instrument("BEAC", 2150, 0.010, 67),
-            new Instrument("DEMO", 100, 0.020, 144));
+            new Instrument("YLW", 500, 0.012, 11),
+            new Instrument("RED", 400, 0.020, 23),
+            new Instrument("BLU", 800, 0.025, 37),
+            new Instrument("GRN", 600, 0.030, 41));
 
     /** List row data: last mark, window open (for the change), and whether something is open there. */
     public record Quote(String symbol, long mark, long open, boolean position, boolean order) {

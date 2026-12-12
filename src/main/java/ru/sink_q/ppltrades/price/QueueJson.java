@@ -18,6 +18,8 @@ import java.util.List;
 final class QueueJson {
     private static final Gson GSON = new Gson();
 
+    record LegacyRead(boolean exists, int truncatedEntries) {}
+
     private QueueJson() {
     }
 
@@ -37,19 +39,25 @@ final class QueueJson {
     }
 
     /** Stream legacy entries without keeping the parsed array in memory. */
-    static boolean forEachRecord(Path path, int maxEntries, java.util.function.Consumer<JsonObject> accept) throws IOException {
+    static LegacyRead forEachRecord(Path path, int maxEntries, java.util.function.Consumer<JsonObject> accept) throws IOException {
         String source = PrivateJsonFiles.readIfExists(path, PrivateJsonFiles.QUEUE_MAX_BYTES);
-        if (source == null) return false;
+        if (source == null) return new LegacyRead(false, 0);
+        int truncated = 0;
         try (JsonReader reader = new JsonReader(new StringReader(source))) {
             reader.setStrictness(Strictness.LENIENT);
             reader.setNestingLimit(64);
             int count = 0;
             reader.beginArray();
             while (reader.hasNext()) {
-                if (count < maxEntries && reader.peek() == JsonToken.BEGIN_OBJECT) {
-                    JsonObject entry = GSON.fromJson(reader, JsonObject.class);
-                    accept.accept(entry);
-                    count++;
+                if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                    if (count < maxEntries) {
+                        JsonObject entry = GSON.fromJson(reader, JsonObject.class);
+                        accept.accept(entry);
+                        count++;
+                    } else {
+                        truncated++;
+                        reader.skipValue();
+                    }
                 } else reader.skipValue();
             }
             reader.endArray();
@@ -57,7 +65,7 @@ final class QueueJson {
         } catch (RuntimeException error) {
             throw new IOException("invalid legacy outbox");
         }
-        return true;
+        return new LegacyRead(true, truncated);
     }
 
     /** Stage the bounded result before adding anything to the live queue. */

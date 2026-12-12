@@ -12,7 +12,7 @@ public final class UpdateNoticeTest {
         check(!UpdateNotice.isValidLatestVersion("1.0.2+26.3/evil"), "version path suffix");
         check(!UpdateNotice.isValidLatestVersion("1.0.2+26.3\u202e"), "non-ASCII version");
         check(!UpdateNotice.isValidLatestVersion("a".repeat(65)), "overlong version");
-        check("https://modrinth.com/mod/ppltrades/versions".equals(UpdateNotice.MODRINTH_VERSIONS.toString()),
+        check("https://github.com/SinkQ/PPLTrades/releases/latest".equals(UpdateNotice.GITHUB_RELEASES.toString()),
                 "fixed PPLTrades update destination");
         System.out.println("UpdateNoticeTest: OK");
     }

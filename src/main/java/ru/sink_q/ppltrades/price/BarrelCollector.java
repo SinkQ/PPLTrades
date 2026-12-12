@@ -9,6 +9,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -18,6 +19,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.saveddata.maps.MapId;
+import ru.sink_q.ppltrades.sign.BarrelMemory;
 import ru.sink_q.ppltrades.sign.BarrelSigns;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 import net.minecraft.world.phys.BlockHitResult;
@@ -29,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 
 import ru.sink_q.ppltrades.PpltradesConfig;
+import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.TradeCategories;
 
 /**
@@ -37,9 +40,6 @@ import ru.sink_q.ppltrades.TradeCategories;
  * Пустая бочка с табличкой отправляется как «распродано», чтобы её старая цена перестала учитываться.
  */
 public final class BarrelCollector {
-    /** Сколько тиков ждать содержимое бочки от сервера. */
-    private static final int MAX_WAIT_TICKS = 40;
-
     /** Валюта сервера: не может быть товаром. */
     private static final Set<Item> CURRENCY = Set.of(Items.DIAMOND, Items.DIAMOND_BLOCK);
 
@@ -50,7 +50,10 @@ public final class BarrelCollector {
     /** Бочка с товаром, о которой уже отправлен отчёт: ждём закрытия, чтобы заметить выкуп. */
     private static Watched watched;
 
-    private record Pending(ChestMenu menu, BlockPos barrelPos, Level level, int[] ticks) {
+    record Pending(ChestMenu menu, BlockPos barrelPos, Level level) {
+        boolean matches(AbstractContainerMenu current, Level currentLevel, int menuId) {
+            return menu == current && level == currentLevel && menu.containerId == menuId;
+        }
     }
 
     /** @param opened отчёт при открытии без служебных полей: при закрытии отправляем, только если что-то изменилось */
@@ -67,36 +70,37 @@ public final class BarrelCollector {
 
     /** Вызывается при открытии любого экрана. Бочку определяем по прицелу. */
     public static void onScreenOpened(Minecraft mc, Screen screen) {
-        pending = null;
         if (!(screen instanceof ContainerScreen containerScreen)
                 || containerScreen.getMenu().getType() != MenuType.GENERIC_9x3
                 || mc.level == null) {
+            pending = null;
             return;
         }
-        BlockPos barrel = findTargetBarrel(mc);
-        if (barrel != null) {
-            pending = new Pending(containerScreen.getMenu(), barrel, mc.level, new int[]{0});
-        }
+        ChestMenu menu = containerScreen.getMenu();
+        if ((pending != null && pending.menu() == menu && pending.level() == mc.level)
+                || (watched != null && watched.menu() == menu && watched.level() == mc.level)) return;
+        BlockPos barrel = BarrelMemory.openedBarrel(mc.level, menu);
+        if (barrel == null) barrel = findTargetBarrel(mc);
+        pending = barrel == null ? null : new Pending(menu, barrel, mc.level);
     }
 
     /** Вызывается каждый клиентский тик. */
     public static void tick(Minecraft mc) {
         tickWatched(mc);
-        Pending p = pending;
-        if (p == null) {
-            return;
-        }
-        // Меню закрыто (игрок закрыл бочку), сменился мир или сервер так и не прислал содержимое
-        if (mc.player == null || mc.player.containerMenu != p.menu() || mc.level != p.level()
-                || ++p.ticks()[0] > MAX_WAIT_TICKS) {
+        if (pending != null && (mc.player == null || mc.player.containerMenu != pending.menu()
+                || mc.level != pending.level())) {
             pending = null;
-            return;
         }
-        // stateId становится ненулевым, когда сервер прислал содержимое контейнера
-        if (p.menu().getStateId() == 0) {
-            return;
-        }
+    }
+
+    /** After vanilla applied the full packet; state ID zero is a valid synchronized menu. */
+    public static void onContentsReceived(Minecraft mc, int menuId) {
+        Pending p = pending;
+        if (p == null || mc.player == null || !p.matches(mc.player.containerMenu, mc.level, menuId)) return;
         pending = null;
+        if (!Ppltrades.isCollectingActive()) return;
+        // Capture now, before a quick close can discard this menu on the next client tick.
+        tickWatched(mc);
         JsonObject report = buildReport(p.level(), p.barrelPos(), p.menu().getContainer());
         if (report != null) {
             PriceApi.enqueue(report);

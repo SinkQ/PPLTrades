@@ -66,8 +66,9 @@ public final class ConfigScreenValuesTest {
         var config = new PpltradesConfig();
         config.apiUrl = "https://previous.example.org";
         config.signSearchAliases = aliases;
+        config.uploadMapPreviews = false;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 43 || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 44 || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
@@ -90,8 +91,8 @@ public final class ConfigScreenValuesTest {
         if (draft.dirty()) {
             throw new AssertionError("Restoring the saved service address should leave a clean draft");
         }
-        if (draft.defaultValue(MAP_PREVIEWS)) {
-            throw new AssertionError("Public map preview uploads must be off by default");
+        if (!draft.defaultValue(MAP_PREVIEWS)) {
+            throw new AssertionError("Reset must restore the new-install map preview default");
         }
         draft.set(MAP_PREVIEWS, true);
         draft.set(SEND_REPORTS, false);
@@ -121,7 +122,7 @@ public final class ConfigScreenValuesTest {
 
     private static void verifyBarrelTabs() {
         var expected = Map.of(
-                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search",
+                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "search_key_hints",
                         "category_beam", "category_beam_sound", "aliases"),
                 Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
                         "shop_notifications", "shop_undercut_alerts"),
