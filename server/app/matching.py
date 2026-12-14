@@ -596,6 +596,75 @@ def merge_dyed_families(candidates: list[dict], signs: list[list[str]]) -> list[
     return result
 
 
+_PRODUCT_SPLIT = re.compile(r"\s*(?:/|,|\+|&|(?<![а-яa-z])и(?![а-яa-z]))\s*")
+
+
+def _segment_pick(pool: list[dict], words: list[str]) -> dict | None:
+    """The one candidate this part of a title names, or None if it names none or several."""
+    if not words:
+        return None
+    scored = sorted(((score(c["item"], c.get("variant", ""), words), i) for i, c in enumerate(pool)), reverse=True)
+    best, index = scored[0]
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    return pool[index] if best >= MIN_SCORE and best - runner_up >= 0.1 else None
+
+
+def co_products(candidates: list[dict], signs: list[list[str]], item: str, variant: str) -> list[dict]:
+    """Other products sold at the same price in one barrel ("Удача/Шёлк", "Добыча 3 / Невесомость 4").
+
+    Each part of the title (split by "/", ",", "+", "и" or written on its own line) must name exactly one
+    candidate, at least two different candidates must be named, and one of them must be the resolved
+    product. Anything less certain returns [] so a barrel never lends its price to filler.
+    """
+    pool = [c for c in candidates if c["item"] not in CURRENCY_ITEMS and c.get("count", 0) > 0
+            and not c["item"].endswith(("bundle", "shulker_box"))]
+    if len(signs) != 1 or len(pool) < 2:
+        return []
+    split = [[_label(part) for part in _PRODUCT_SPLIT.split(normalize(line))] for line in (signs[0] + ["", ""])[:2]]
+    split = [[part for part in parts if _words(part)] for parts in split]
+    split = [parts for parts in split if parts]
+    lines = [" ".join(parts) for parts in split]
+    parts = [part for line in split for part in line]
+    if len(parts) < 2:
+        return []
+    if len(lines) == 2 and all(len(line) == 1 for line in split):
+        # "Золотая / морковь" is one name written on two lines, not two products.
+        joined = _words(" ".join(lines))
+        for c in pool:
+            for name in candidate_names(c["item"], c.get("variant", "")):
+                if (len(_words(name)) > 1 and name_score(name, joined) == PREFIX
+                        and all(name_score(name, _words(line)) < PREFIX for line in lines)):
+                    return []
+    picked: list[dict] = []
+    for part in parts:
+        choice = _segment_pick(pool, _words(part))
+        if choice is None:
+            return []
+        if choice not in picked:
+            picked.append(choice)
+    keys = [(c["item"], c.get("variant", "")) for c in picked]
+    if len(picked) < 2 or (item, variant) not in keys:
+        return []
+    return [c for c in picked if (c["item"], c.get("variant", "")) != (item, variant)]
+
+
+def co_offers(candidates: list[dict], signs: list[list[str]], item: str, variant: str,
+              price: float | None) -> list[dict]:
+    """Priced co-products of a resolved offer: [{"key", "item", "variant", "count", "maxStack", "price"}]."""
+    if price is None:
+        return []
+    out = []
+    for c in co_products(candidates, signs, item, variant):
+        max_stack = c["maxStack"]
+        co_price, _ = parse_price(signs, max_stack, c.get("slotSize"), shulker_size(c["item"], max_stack))
+        if co_price is not None:
+            co_variant = c.get("variant", "")
+            out.append({"key": f"{c['item']}@{co_variant}" if co_variant else c["item"],
+                        "item": c["item"], "variant": co_variant, "count": c["count"],
+                        "maxStack": max_stack, "price": co_price})
+    return out
+
+
 def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict, *, empty: bool = False
                   ) -> tuple[str, str, int, int, float | None, str | None]:
     """Resolve the same observation on ingest and on reparse. Never publish a guessed mixed lot."""

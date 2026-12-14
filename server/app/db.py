@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable
 
 from .market import MarketRow, is_hidden_market_item
-from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, resolve_offer
+from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, co_offers, resolve_offer
 from .observations import RETRY_SECONDS, advance_public, capture_ms, place_of, reserve_order
 from .parser import parse_actual_offer, shulker_size
 from .stats import PriceRow
@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS reports (
     variant TEXT NOT NULL DEFAULT '',
     world TEXT NOT NULL DEFAULT '',
     candidates_json TEXT NOT NULL DEFAULT '',
+    -- other products sold at the same price in this barrel ("Удача/Шёлк"), see matching.co_offers
+    co_items_json TEXT NOT NULL DEFAULT '',
     count INTEGER NOT NULL,
     max_stack INTEGER NOT NULL,
     distinct_items INTEGER NOT NULL,
@@ -177,6 +179,22 @@ INSERT INTO portfolio_assets (id, name, name_en, kind, market_key)
 """
 
 
+def co_items_json(candidates: list[dict], signs: list[list[str]], item: str, variant: str,
+                  price: float | None) -> str:
+    """Stored form of matching.co_offers: '' when the barrel sells one product."""
+    offers = co_offers(candidates, signs, item, variant, price) if item != EMPTY_ITEM else []
+    return json.dumps(offers, ensure_ascii=False, separators=(",", ":")) if offers else ""
+
+
+def _co_keys(co_items: str) -> set[tuple[str, str]]:
+    if not co_items:
+        return set()
+    try:
+        return {(o["item"], o["variant"]) for o in json.loads(co_items)}
+    except (TypeError, ValueError, KeyError):
+        return set()
+
+
 def _slot_size(candidates_json: str, item: str, variant: str) -> int | None:
     if candidates_json:
         try:
@@ -229,6 +247,9 @@ class Database:
         if "candidates_json" not in columns:
             # every distinct item of the barrel, so the product choice can be re-run on reparse
             self._conn.execute("ALTER TABLE reports ADD COLUMN candidates_json TEXT NOT NULL DEFAULT ''")
+        if "co_items_json" not in columns:
+            self._conn.execute("ALTER TABLE reports ADD COLUMN co_items_json TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_co_ts ON reports(ts) WHERE co_items_json<>''")
         if "world" not in columns:
             # PepeLand worlds all look like minecraft:overworld; the client sends the hashed seed instead.
             # '' = reports from mod versions before world detection (collected in the trading zone).
@@ -367,22 +388,24 @@ class Database:
                     continue
                 variant = r.get("variant", "")
                 slot_size = _slot_size(r.get("candidates_json", ""), r["item"], variant)
+                co_items = r.get("co_items_json", "")
                 state = (r["item"], variant, r["signs_json"], r["count"], r["max_stack"],
-                         r["price_per_item"], r["parse_error"], slot_size)
+                         r["price_per_item"], r["parse_error"], slot_size, co_items)
                 # A stock-only close is not an earlier price witness for a later open.
                 sample = r.get("phase") != "close" or r["item"] == EMPTY_ITEM
                 duplicate_row = conn.execute(
                     "SELECT id FROM reports WHERE uuid=? AND ts BETWEEN ? AND ? "
                     "AND dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
                     "AND signs_json=? AND count=? AND max_stack=? AND price_per_item IS ? AND parse_error IS ? "
-                    "AND slot_size IS ? AND generation=? AND (NOT ? OR phase<>'close' OR item='air') "
+                    "AND slot_size IS ? AND co_items_json=? AND generation=? AND (NOT ? OR phase<>'close' OR item='air') "
                     "ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
                     (r["uuid"], r["ts"] - duplicate_window, r["ts"], *place, *state, generation, sample),
                 ).fetchone()
                 dup = duplicate_row is not None
                 if dup:
                     last = conn.execute(
-                        "SELECT item, variant, signs_json, count, max_stack, price_per_item, parse_error, slot_size, ts, observation_order "
+                        "SELECT item, variant, signs_json, count, max_stack, price_per_item, parse_error, slot_size, "
+                        "co_items_json, ts, observation_order "
                         "FROM reports WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND ts<=? "
                         "AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
                         (*place, r["ts"]),
@@ -406,18 +429,19 @@ class Database:
                 if changed_keys is not None:
                     self.add_listing_keys(conn, place, changed_keys)
                     changed_keys.add((r["item"], variant))
+                    changed_keys.update(_co_keys(co_items))
                 conn.execute(
                     "INSERT INTO reports (ts, uuid, name, server, world, dimension, x, y, z, item, "
                     "variant, candidates_json, count, max_stack, distinct_items, signs_json, price_per_item, "
-                    "parse_error, mod_version, map_preview, slot_size, phase, payment, observation_order,capture_ms,verified_close,generation) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "parse_error, mod_version, map_preview, slot_size, phase, payment, observation_order,capture_ms,verified_close,generation,"
+                    "co_items_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (r["ts"], r["uuid"], r["name"], r["server"], r.get("world", ""), r["dimension"],
                      r["x"], r["y"], r["z"], r["item"], r.get("variant", ""), r.get("candidates_json", ""),
                      r["count"],
                      r["max_stack"], r["distinct_items"], r["signs_json"], r["price_per_item"],
                      r["parse_error"], r["mod_version"], r.get("map_preview"), slot_size,
                      r.get("phase", "legacy"), r.get("payment"), order, r.get("capture_ms"),
-                     int(r.get("verified_close", False)), generation),
+                     int(r.get("verified_close", False)), generation, co_items),
                 )
                 accepted += int(sample)
                 if r["price_per_item"] is None:
@@ -430,13 +454,15 @@ class Database:
     def add_listing_keys(conn: sqlite3.Connection, place: tuple, keys: set[tuple[str, str]]) -> None:
         """The stock key and sign key displaced by the next observation at this place."""
         where = " WHERE dimension=? AND world=? AND x=? AND y=? AND z=?"
-        stocked = conn.execute("SELECT item,variant FROM reports" + where +
+        stocked = conn.execute("SELECT item,variant,co_items_json FROM reports" + where +
                                " AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC,observation_order DESC,id DESC LIMIT 1",
                                place).fetchone()
         sign = conn.execute("SELECT item,variant FROM sign_scans" + where, place).fetchone()
         for previous in (stocked, sign):
             if previous is not None:
                 keys.add((previous[0], previous[1]))
+        if stocked is not None:
+            keys.update(_co_keys(stocked[2]))
 
     # stats key: "enchanted_book@sharpness=1" for items with a variant, else the item id
     _KEY_SQL = "CASE WHEN variant='' THEN item ELSE item || '@' || variant END"
@@ -471,14 +497,53 @@ class Database:
             f"SELECT ts,uuid,{self._PLACE_SQL},x,y,z,'',NULL,'',0,NULL,generation,observation_order,0 "
             f"FROM sign_boundaries WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}{places}"
         )
+        co_sql, co_args = self._co_price_rows_sql(since, key)
+        sql += co_sql
+        args = (*args, *args, *co_args)
         with self._lock:
             if max_rows is None:
-                rows = self._conn.execute(sql + " ORDER BY ts, observation_order, id", (*args, *args)).fetchall()
+                rows = self._conn.execute(sql + " ORDER BY ts, observation_order, id", args).fetchall()
             else:
-                rows = self._conn.execute(sql + " LIMIT ?", (*args, *args, max_rows)).fetchall()
+                rows = self._conn.execute(sql + " LIMIT ?", (*args, max_rows)).fetchall()
         if max_rows is not None and len(rows) < max_rows:
             rows.sort(key=lambda r: (r[0], r[-2], r[-1]))
         return [PriceRow(*row[:-2]) for row in rows]
+
+    def _co_price_rows_sql(self, since: int, key: tuple[str, str] | None) -> tuple[str, list[Any]]:
+        """Price rows of co-products ("Удача/Шёлк": the silk touch book) as barrels of their own.
+
+        A co-product gets its own place id (place + "+" + key), so stats.current_state follows it apart
+        from the barrel's main product. Every later observation of the barrel continues that series:
+        one without the co-product (or a sign boundary) ends it, as a changed sign ends a listing.
+        """
+        where_r, params_r = self._world_filter("r")
+        where_b, params_b = self._world_filter("b")
+        key_sql = ""
+        key_args: list[Any] = []
+        if key is not None:
+            key_sql = " AND json_extract(j.value,'$.key')=?"
+            key_args = [key[0] if not key[1] else f"{key[0]}@{key[1]}"]
+        places = ("(SELECT DISTINCT dimension, world, x, y, z, json_extract(j.value,'$.key') AS key "
+                  f"FROM reports, json_each(reports.co_items_json) j WHERE co_items_json<>'' AND ts>=?{key_sql}) k")
+        place_of = "{a}.dimension || '#' || {a}.world || '+' || k.key"
+        sql = (
+            " UNION ALL "
+            f"SELECT r.ts, r.uuid, {place_of.format(a='r')}, r.x, r.y, r.z, "
+            "CASE WHEN c.value IS NULL THEN '' ELSE k.key END, json_extract(c.value,'$.price'), "
+            "r.signs_json, r.phase<>'close', json_extract(c.value,'$.price'), r.generation, r.observation_order, r.id "
+            f"FROM {places} JOIN reports r ON r.dimension=k.dimension AND r.world=k.world "
+            "AND r.x=k.x AND r.y=k.y AND r.z=k.z "
+            "LEFT JOIN json_each(CASE WHEN r.co_items_json='' THEN '[]' ELSE r.co_items_json END) c "
+            "ON json_extract(c.value,'$.key')=k.key "
+            f"WHERE r.ts>=? AND r.uuid NOT IN (SELECT uuid FROM bans){where_r} "
+            "UNION ALL "
+            f"SELECT b.ts, b.uuid, {place_of.format(a='b')}, b.x, b.y, b.z, '', NULL, '', 0, NULL, "
+            "b.generation, b.observation_order, 0 "
+            f"FROM {places} JOIN sign_boundaries b ON b.dimension=k.dimension AND b.world=k.world "
+            "AND b.x=k.x AND b.y=k.y AND b.z=k.z "
+            f"WHERE b.ts>=? AND b.uuid NOT IN (SELECT uuid FROM bans){where_b}"
+        )
+        return sql, [since, *key_args, since, *params_r, since, *key_args, since, *params_b]
 
     def price_rows_since(self, since: int) -> list[PriceRow]:
         return self._price_rows(since)
@@ -573,6 +638,36 @@ class Database:
                 args,
             )
             rows = cur.fetchall()
+            co_args: list[Any] = [since, item if not variant else f"{item}@{variant}", since, *params,
+                                  *(place_scope or ()), since]
+            co_after = ""
+            if after is not None:
+                co_after = ("AND (json_extract(c.value,'$.price'), r.dimension, r.world, r.x, r.y, r.z) "
+                            "> (?, ?, ?, ?, ?, ?) ")
+                co_args.extend(after)
+            co_args.append(limit + 1)
+            # Co-products ("Удача/Шёлк" lists the silk touch book too): same barrel, the product's own price.
+            co_rows = self._conn.execute(
+                "SELECT r.id, r.dimension, r.x, r.y, r.z, json_extract(c.value,'$.price') AS price_per_item, "
+                "json_extract(c.value,'$.count') AS count, json_extract(c.value,'$.maxStack') AS max_stack, "
+                "r.signs_json, r.ts, r.world, r.candidates_json, json_extract(c.value,'$.item') AS item, "
+                "json_extract(c.value,'$.variant') AS variant, "
+                "(SELECT COUNT(DISTINCT uuid) FROM reports s WHERE s.dimension=r.dimension AND "
+                "s.world=r.world AND s.x=r.x AND s.y=r.y AND s.z=r.z AND s.signs_json=r.signs_json "
+                "AND s.co_items_json=r.co_items_json AND s.generation=r.generation AND s.phase<>'close' "
+                "AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans)) "
+                "FROM reports r, json_each(CASE WHEN r.co_items_json='' THEN '[]' ELSE r.co_items_json END) c "
+                f"WHERE r.co_items_json<>'' AND json_extract(c.value,'$.key')=? AND r.ts>=?{where}{scope_sql} "
+                "AND r.id = (SELECT id FROM reports t WHERE t.dimension=r.dimension AND t.world=r.world "
+                "AND t.x=r.x AND t.y=r.y AND t.z=r.z AND t.ts>=? AND t.uuid NOT IN (SELECT uuid FROM bans) "
+                "ORDER BY t.ts DESC, t.observation_order DESC, t.id DESC LIMIT 1) "
+                f"{scan_sql}{co_after}"
+                "ORDER BY price_per_item, r.dimension, r.world, r.x, r.y, r.z LIMIT ?",
+                co_args,
+            ).fetchall()
+            if co_rows:
+                rows = sorted([*rows, *co_rows], key=lambda row: (
+                    row["price_per_item"], row["dimension"], row["world"], row["x"], row["y"], row["z"]))[:limit + 1]
 
             has_more = len(rows) > limit
             page_rows = rows[:limit]
@@ -688,7 +783,7 @@ class Database:
             total = parsed = changed = 0
             rows = conn.execute(
                 "SELECT id, signs_json, item, variant, count, max_stack, candidates_json, "
-                "price_per_item, parse_error FROM reports"
+                "price_per_item, parse_error, co_items_json FROM reports"
             ).fetchall()
             for row in rows:
                 total += 1
@@ -702,15 +797,16 @@ class Database:
                 )
                 if price is not None:
                     parsed += 1
-                if (price, error, item, variant, count, max_stack) != (
+                co_items = co_items_json(candidates, signs, item, variant, price)
+                if (price, error, item, variant, count, max_stack, co_items) != (
                         row["price_per_item"], row["parse_error"], row["item"], row["variant"],
-                        row["count"], row["max_stack"]):
+                        row["count"], row["max_stack"], row["co_items_json"]):
                     changed += 1
                     conn.execute(
                         "UPDATE reports SET price_per_item=?, parse_error=?, item=?, variant=?, count=?, "
-                        "max_stack=?, slot_size=? WHERE id=?",
+                        "max_stack=?, slot_size=?, co_items_json=? WHERE id=?",
                         (price, error, item, variant, count, max_stack,
-                         _slot_size(row["candidates_json"], item, variant), row["id"]),
+                         _slot_size(row["candidates_json"], item, variant), co_items, row["id"]),
                     )
             return {"total": total, "parsed": parsed, "unparsed": total - parsed,
                     "changed": changed}

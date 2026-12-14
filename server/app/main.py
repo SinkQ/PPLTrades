@@ -43,7 +43,7 @@ from .avatars import BROWSER_TTL_SECONDS, NEGATIVE_TTL_SECONDS, AvatarOverloaded
 from .auth import ChallengeStore, Identity, derive_session_server_id, issue_token, verify_token
 from .comment_moderation import contains_blocked_word
 from .config import Settings
-from .db import Database
+from .db import Database, co_items_json
 from .market import NICK_RE, key_analysis, market_stats
 from .players import PROFILE_LOOKBACK, build_profiles, profile_details
 from .matching import EMPTY_ITEM, resolve_offer
@@ -1262,6 +1262,7 @@ def create_app(
                 "x": r.x, "y": r.y, "z": r.z,
                 "item": item, "variant": variant, "count": count, "max_stack": max_stack,
                 "candidates_json": json.dumps(candidates, ensure_ascii=False) if candidates else "",
+                "co_items_json": co_items_json(candidates, r.signs, item, variant, price),
                 "distinct_items": r.distinctItems,
                 "signs_json": json.dumps(r.signs, ensure_ascii=False),
                 "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
