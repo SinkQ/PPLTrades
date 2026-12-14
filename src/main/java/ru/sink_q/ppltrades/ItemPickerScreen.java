@@ -21,6 +21,8 @@ import ru.sink_q.ppltrades.ItemPickerCatalog.Category;
 import ru.sink_q.ppltrades.ItemPickerCatalog.Entry;
 import ru.sink_q.ppltrades.ItemPickerGallery.Art;
 import ru.sink_q.ppltrades.ItemPickerGallery.Lot;
+import ru.sink_q.ppltrades.ItemPickerGallery.MapSet;
+import ru.sink_q.ppltrades.ItemPickerGallery.TypeFilter;
 import ru.sink_q.ppltrades.ItemPickerLayout.Gallery;
 import ru.sink_q.ppltrades.ItemPickerLayout.Grid;
 import ru.sink_q.ppltrades.ItemPickerLayout.Rect;
@@ -88,6 +90,8 @@ public final class ItemPickerScreen extends Screen {
     private final Map<String, Lot> galleryLots = new LinkedHashMap<>();
     private List<Art> galleryArts = List.of();
     private List<Art> galleryShown = List.of();
+    private TypeFilter galleryTypeFilter = TypeFilter.ALL;
+    private final List<PickerButton> galleryFilters = new ArrayList<>();
     private String galleryCursor;
     private int galleryPages;
     /** Хотя бы одна страница получена. */
@@ -171,6 +175,25 @@ public final class ItemPickerScreen extends Screen {
             refilter(true);
         });
         price.setTooltip(Tooltip.create(text("filter.tooltip")));
+        galleryFilters.clear();
+        Rect bar = layout.price();
+        int left = bar.x();
+        for (TypeFilter type : TypeFilter.values()) {
+            Component label = text("gallery.filter." + type.name().toLowerCase(java.util.Locale.ROOT));
+            int right = switch (type) {
+                case ALL -> bar.x() + bar.width() / 4;
+                case SINGLES -> bar.x() + bar.width() * 2 / 3;
+                case SETS -> bar.right() + 2;
+            };
+            var filter = addButton(new Rect(left, bar.y(), right - left - 2, bar.height()),
+                    label, Control.FILTER, null, () -> {
+                        galleryTypeFilter = type;
+                        refilter(true);
+                    });
+            if (font.width(label) > filter.getWidth() - 4) filter.setTooltip(Tooltip.create(label));
+            galleryFilters.add(filter);
+            left = right;
+        }
         updateModeControls();
 
         toggle = layout.compact()
@@ -211,7 +234,8 @@ public final class ItemPickerScreen extends Screen {
     /** В «Галерее» фильтр цен не нужен, а поиск идёт по названиям артов. */
     private void updateModeControls() {
         boolean gallery = gallery();
-        price.active = !gallery;
+        price.visible = !gallery && !categoryMenuOpen;
+        for (var filter : galleryFilters) filter.visible = gallery && !categoryMenuOpen;
         search.setHint(text(gallery ? "gallery.search" : "search").copy().withColor(MUTED));
         if (gallery && !galleryLoaded) {
             requestGallery(true);
@@ -226,7 +250,8 @@ public final class ItemPickerScreen extends Screen {
         categoryMenuOpen = open;
         search.visible = !open;
         clear.visible = !open;
-        price.visible = !open;
+        price.visible = !open && !gallery();
+        for (var filter : galleryFilters) filter.visible = !open && gallery();
         toggle.visible = !open;
         for (PickerButton button : categoryButtons) {
             button.visible = open;
@@ -324,7 +349,8 @@ public final class ItemPickerScreen extends Screen {
 
     private void refilter(boolean resetScroll) {
         if (gallery()) {
-            galleryShown = ItemPickerGallery.filter(galleryArts, lastQuery, text("gallery.untitled").getString());
+            galleryShown = ItemPickerGallery.filter(galleryArts, lastQuery,
+                    text("gallery.untitled").getString(), galleryTypeFilter);
             count = Component.translatable("ppltrades.picker.subtitle", galleryShown.size(), galleryArts.size());
         } else {
             shown = ItemPickerCatalog.filter(catalog, category, lastQuery, lastPricedOnly, priceKeys);
@@ -500,17 +526,44 @@ public final class ItemPickerScreen extends Screen {
         y += font.lineHeight + 1;
         g.text(font, fit(artPrice(art), textWidth), textX, y, ACCENT_TEXT, false);
         y += font.lineHeight + 1;
-        g.text(font, fit(Component.translatable("ppltrades.picker.gallery.lots", art.lots()), textWidth),
-                textX, y, MUTED, false);
+        Component detail = art.mapSet() == null
+                ? Component.translatable("ppltrades.picker.gallery.lots", art.lots()) : artSetSummary(art.mapSet());
+        g.text(font, fit(detail, textWidth), textX, y, art.mapSet() == null ? MUTED : ACCENT_TEXT, false);
+        if (art.mapSet() != null) {
+            Component badge = text("gallery.set.badge");
+            int badgeWidth = Math.min(size - 4, font.width(badge) + 8);
+            int badgeHeight = Math.min(size - 4, font.lineHeight + 4);
+            int badgeX = imageX + 2;
+            int badgeY = imageY + 2;
+            surface(g, badgeX, badgeY, badgeWidth, badgeHeight, 0xE61B2F2B, ACCENT);
+            String label = fit(badge, badgeWidth - 6);
+            g.text(font, label, badgeX + (badgeWidth - font.width(label)) / 2,
+                    badgeY + (badgeHeight - font.lineHeight) / 2, ACCENT_TEXT, false);
+        }
     }
 
     private Component artTitle(Art art) {
         return art.title() == null ? text("gallery.untitled") : Component.literal(art.title());
     }
 
-    private static Component artPrice(Art art) {
+    private Component artPrice(Art art) {
         Component price = PriceDisplay.withUnit(art.price(), PpltradesConfig.get().priceCurrency);
+        if (art.mapSet() != null) {
+            return text("gallery.set.price", price);
+        }
         return art.lots() > 1 ? Component.translatable("ppltrades.picker.gallery.from", price) : price;
+    }
+
+    private Component artSetSummary(MapSet mapSet) {
+        int n = mapSet.count();
+        String form = n % 100 >= 11 && n % 100 <= 14 ? "many"
+                : n % 10 == 1 ? "one" : n % 10 >= 2 && n % 10 <= 4 ? "few" : "many";
+        if (!minecraft.getLanguageManager().getSelected().equals("ru_ru")) form = n == 1 ? "one" : "many";
+        return text("gallery.set.summary." + form, mapSetKind(mapSet), n);
+    }
+
+    private Component mapSetKind(MapSet mapSet) {
+        return text("gallery.set.kind." + mapSet.kind());
     }
 
     private List<Component> artTooltip(Art art) {
@@ -519,6 +572,10 @@ public final class ItemPickerScreen extends Screen {
         lines.add(artTitle(art));
         lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.price", artPrice(art)).withColor(ACCENT_TEXT));
         lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.lots", art.lots()).withColor(MUTED));
+        if (art.mapSet() != null) {
+            lines.add(text("gallery.set.tooltip.kind", mapSetKind(art.mapSet())).copy().withColor(ACCENT_TEXT));
+            lines.add(text("gallery.set.tooltip.count", art.mapSet().count()).copy().withColor(MUTED));
+        }
         if (lot.seller() != null) {
             lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.seller", lot.seller()).withColor(MUTED));
         }
@@ -830,7 +887,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, EXCHANGE, WALLET, SETTINGS
+        CLOSE, CLEAR, PRICE, FILTER, TOGGLE, CATEGORY, BARRELS, EXCHANGE, WALLET, SETTINGS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
@@ -879,10 +936,13 @@ public final class ItemPickerScreen extends Screen {
 
         @Override
         protected void extractContents(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
-            boolean selected = control == Control.PRICE ? lastPricedOnly : target != null && target == category;
+            boolean selected = control == Control.PRICE ? lastPricedOnly
+                    : control == Control.FILTER ? galleryFilters.get(galleryTypeFilter.ordinal()) == this
+                    : target != null && target == category;
             ButtonStyle style = switch (control) {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
+                case FILTER -> ButtonStyle.TAB;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
                 case PRICE, BARRELS, EXCHANGE, WALLET, SETTINGS -> ButtonStyle.STANDARD;
             };
@@ -894,6 +954,10 @@ public final class ItemPickerScreen extends Screen {
             int y = getY() + (getHeight() - font.lineHeight + 1) / 2;
             switch (control) {
                 case CLOSE, CLEAR -> closeIcon(g, getX(), getY(), getWidth(), getHeight(), color);
+                case FILTER -> {
+                    String label = fit(getMessage(), getWidth() - 4);
+                    g.text(font, label, getX() + (getWidth() - font.width(label)) / 2, y, color, false);
+                }
                 case PRICE -> {
                     toggle(g, getX() + 6, getY() + (getHeight() - 8) / 2, selected, active);
                     g.text(font, fit(getMessage(), getWidth() - 31), getX() + 27, y, color, false);

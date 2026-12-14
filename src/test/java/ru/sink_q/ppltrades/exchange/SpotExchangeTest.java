@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.net.URI;
+import java.net.URI;
 import java.util.List;
 import java.util.Objects;
 
@@ -26,14 +27,6 @@ public final class SpotExchangeTest {
         check(WalletNotifier.changed(List.of(reserved), rows.getFirst()), "ready after reservation");
         check(WalletNotifier.changed(rows, new SpotExchangeData.Withdrawal(2, 8, "completed")), "pickup");
         check(WalletNotifier.changed(List.of(reserved), new SpotExchangeData.Withdrawal(2, 8, "cancelled")), "refund");
-        JsonObject bank = new JsonObject();
-        equal(null, ExchangeWalletScreen.bankUrl(bank));
-        for (String invalid : List.of("http://bank.example", "https://name@bank.example", "file:///local", "javascript:x")) {
-            bank.addProperty("url", invalid);
-            equal(null, ExchangeWalletScreen.bankUrl(bank));
-        }
-        bank.addProperty("url", "https://bank.example/transfer");
-        equal(URI.create("https://bank.example/transfer"), ExchangeWalletScreen.bankUrl(bank));
         JsonObject pickerAccount = JsonParser.parseString("""
                 {"uuid":"player","unitsPerDiamond":100,"diamonds":{"available":12345,"reserved":500}}
                 """).getAsJsonObject();

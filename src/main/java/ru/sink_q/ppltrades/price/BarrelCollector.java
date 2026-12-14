@@ -11,7 +11,6 @@ import net.minecraft.world.Container;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.MenuType;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.MapItem;
@@ -26,6 +25,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,7 +41,9 @@ import ru.sink_q.ppltrades.TradeCategories;
  */
 public final class BarrelCollector {
     /** Валюта сервера: не может быть товаром. */
-    private static final Set<Item> CURRENCY = Set.of(Items.DIAMOND, Items.DIAMOND_BLOCK);
+    private static boolean currency(ItemStack stack) {
+        return stack.is(Items.DIAMOND) || stack.is(Items.DIAMOND_BLOCK);
+    }
 
     /** Сколько разных товаров бочки отправлять серверу для выбора по табличке. */
     private static final int MAX_CANDIDATES = 10;
@@ -49,6 +51,7 @@ public final class BarrelCollector {
     private static Pending pending;
     /** Бочка с товаром, о которой уже отправлен отчёт: ждём закрытия, чтобы заметить выкуп. */
     private static Watched watched;
+    private static PendingMapPreview pendingMapPreview;
 
     record Pending(ChestMenu menu, BlockPos barrelPos, Level level) {
         boolean matches(AbstractContainerMenu current, Level currentLevel, int menuId) {
@@ -56,8 +59,19 @@ public final class BarrelCollector {
         }
     }
 
+    record MapSetScan(ItemVariants.MapSet mapSet, boolean hasMapContainer) {
+    }
+
     /** @param opened отчёт при открытии без служебных полей: при закрытии отправляем, только если что-то изменилось */
     private record Watched(ChestMenu menu, BlockPos barrelPos, Level level, String opened, String openId) {
+    }
+
+    private record PendingMapPreview(ChestMenu menu, BlockPos barrelPos, Level level, ItemVariants.MapSet mapSet,
+                                     List<ItemStack> contents, List<List<String>> signs, JsonObject report,
+                                     CollectionGate.Ticket ticket) {
+    }
+
+    private record MapPreviewResult(String preview, boolean waiting) {
     }
 
     private BarrelCollector() {
@@ -66,6 +80,7 @@ public final class BarrelCollector {
     public static void reset() {
         pending = null;
         watched = null;
+        pendingMapPreview = null;
     }
 
     /** Вызывается при открытии любого экрана. Бочку определяем по прицелу. */
@@ -74,9 +89,13 @@ public final class BarrelCollector {
                 || containerScreen.getMenu().getType() != MenuType.GENERIC_9x3
                 || mc.level == null) {
             pending = null;
+            pendingMapPreview = null;
             return;
         }
         ChestMenu menu = containerScreen.getMenu();
+        if (pendingMapPreview != null && pendingMapPreview.menu() != menu) {
+            pendingMapPreview = null;
+        }
         if ((pending != null && pending.menu() == menu && pending.level() == mc.level)
                 || (watched != null && watched.menu() == menu && watched.level() == mc.level)) return;
         BlockPos barrel = BarrelMemory.openedBarrel(mc.level, menu);
@@ -86,6 +105,7 @@ public final class BarrelCollector {
 
     /** Вызывается каждый клиентский тик. */
     public static void tick(Minecraft mc) {
+        retryMapPreviews(mc);
         tickWatched(mc);
         if (pending != null && (mc.player == null || mc.player.containerMenu != pending.menu()
                 || mc.level != pending.level())) {
@@ -98,13 +118,15 @@ public final class BarrelCollector {
         Pending p = pending;
         if (p == null || mc.player == null || !p.matches(mc.player.containerMenu, mc.level, menuId)) return;
         pending = null;
+        pendingMapPreview = null;
         if (!Ppltrades.isCollectingActive()) return;
         // Capture now, before a quick close can discard this menu on the next client tick.
         tickWatched(mc);
         JsonObject report = buildReport(p.level(), p.barrelPos(), p.menu().getContainer());
         if (report != null) {
-            PriceApi.enqueue(report);
+            var admitted = PriceApi.enqueueWithStatus(report);
             watched = new Watched(p.menu(), p.barrelPos(), p.level(), stateOf(report), report.get("observationId").getAsString());
+            scheduleMapPreviewRetry(mc, p, report, admitted);
             if (ru.sink_q.ppltrades.shop.ShopNotifier.signsMention(BarrelSigns.read(p.level(), p.barrelPos()), mc.getUser().getName())) {
                 // Своя бочка: сервер начнёт её отслеживать — пора снова проверять покупки.
                 ru.sink_q.ppltrades.shop.ShopNotifier.onOwnBarrel();
@@ -240,7 +262,7 @@ public final class BarrelCollector {
             List<ItemStack> sellable = ItemVariants.sellableStacks(slotStack);
             boolean fromShulker = sellable.size() != 1 || sellable.get(0) != slotStack;
             for (ItemStack stack : sellable) {
-                if (CURRENCY.contains(stack.getItem())) {
+                if (currency(stack)) {
                     continue;
                 }
                 String key = ItemVariants.reportKey(stack);
@@ -280,6 +302,11 @@ public final class BarrelCollector {
         ObservationId.stamp(report, System.currentTimeMillis());
         report.addProperty("payment", payment(container));
         report.add("slots", slots(container));
+        MapSetScan mapSetScan = mapSet(container);
+        ItemVariants.MapSet mapSet = mapSetScan.mapSet();
+        if (mapSet != null) {
+            addMapSet(report, mapSet);
+        }
         if (counts.isEmpty()) {
             if (hasOther) {
                 return null; // только предметы модов: сервер о них не знает, но бочка не пустая
@@ -301,10 +328,18 @@ public final class BarrelCollector {
         // Содержимое шалкеров может дать больше разных предметов, чем ячеек в бочке: сервер принимает до 54
         report.addProperty("distinctItems", Math.min(counts.size(), 54));
         PpltradesConfig config = PpltradesConfig.get();
-        if (config.collectPrices && config.uploadMapPreviews && sample.is(Items.FILLED_MAP)) {
-            String mapPreview = mapPreview(level, container);
-            if (mapPreview != null) {
-                report.addProperty("mapPreview", mapPreview);
+        if (config.collectPrices && config.uploadMapPreviews) {
+            if (mapSet != null) {
+                MapPreviewResult preview = mapSetPreview(mapSet, level);
+                if (preview.preview() != null) {
+                    report.addProperty("mapPreview", preview.preview());
+                }
+            } else if (!mapSetScan.hasMapContainer() && sample.is(Items.FILLED_MAP)) {
+                // Preserve the established preview behavior for ordinary loose maps.
+                String mapPreview = mapPreview(level, container);
+                if (mapPreview != null) {
+                    report.addProperty("mapPreview", mapPreview);
+                }
             }
         }
 
@@ -335,6 +370,162 @@ public final class BarrelCollector {
                 });
         report.add("candidates", candidates);
         return report;
+    }
+
+    private static void scheduleMapPreviewRetry(Minecraft mc, Pending capture, JsonObject report,
+                                                ReportOutbox.Admission admission) {
+        pendingMapPreview = null;
+        PpltradesConfig config = PpltradesConfig.get();
+        if (admission != ReportOutbox.Admission.STORED || !report.has("mapSet") || report.has("mapPreview")
+                || !config.collectPrices || !config.uploadMapPreviews
+                || !(mc.gui.screen() instanceof ContainerScreen screen) || screen.getMenu() != capture.menu()) {
+            return;
+        }
+        MapSetScan scan = mapSet(capture.menu().getContainer());
+        if (scan.mapSet() == null) {
+            return;
+        }
+        MapPreviewResult result = mapSetPreview(scan.mapSet(), capture.level());
+        CollectionGate.Ticket ticket = PriceApi.collectionTicket();
+        if (!result.waiting() || ticket == null) {
+            return;
+        }
+        pendingMapPreview = new PendingMapPreview(capture.menu(), capture.barrelPos(), capture.level(), scan.mapSet(),
+                snapshot(capture.menu().getContainer()), BarrelSigns.read(capture.level(), capture.barrelPos()),
+                report.deepCopy(), ticket);
+    }
+
+    private static void retryMapPreviews(Minecraft mc) {
+        PendingMapPreview retry = pendingMapPreview;
+        if (retry == null) {
+            return;
+        }
+        PpltradesConfig config = PpltradesConfig.get();
+        Watched current = watched;
+        if (!config.collectPrices || !config.uploadMapPreviews || !Ppltrades.isCollectingActive()
+                || !PriceApi.collectionStillAllowed(retry.ticket()) || mc.level != retry.level() || mc.player == null
+                || mc.player.containerMenu != retry.menu()
+                || !(mc.gui.screen() instanceof ContainerScreen screen) || screen.getMenu() != retry.menu()
+                || current == null || current.menu() != retry.menu() || current.level() != retry.level()
+                || !current.barrelPos().equals(retry.barrelPos())
+                || !current.openId().equals(retry.report().get("observationId").getAsString())) {
+            pendingMapPreview = null;
+            return;
+        }
+
+        MapPreviewResult result = mapSetPreview(retry.mapSet(), retry.level());
+        if (result.waiting()) {
+            return;
+        }
+        pendingMapPreview = null;
+        if (result.preview() == null) {
+            return;
+        }
+
+        Container container = retry.menu().getContainer();
+        MapSetScan scan = mapSet(container);
+        if (scan.mapSet() == null || !ItemVariants.sameMapSet(retry.mapSet(), scan.mapSet())
+                || !sameContents(retry.contents(), container)
+                || !BarrelSigns.read(retry.level(), retry.barrelPos()).equals(retry.signs())) {
+            return;
+        }
+        PriceApi.enqueueWithStatus(withMapPreviewRetry(retry.report(), result.preview(), System.currentTimeMillis()));
+    }
+
+    private static List<ItemStack> snapshot(Container container) {
+        List<ItemStack> result = new ArrayList<>(container.getContainerSize());
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            result.add(container.getItem(i).copy());
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean sameContents(List<ItemStack> snapshot, Container container) {
+        if (snapshot.size() != container.getContainerSize()) {
+            return false;
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            ItemStack before = snapshot.get(i);
+            ItemStack now = container.getItem(i);
+            if (before.getCount() != now.getCount() || !ItemStack.isSameItemSameComponents(before, now)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** One identical map container is sufficient; foreign stock or a different set makes selection ambiguous. */
+    static MapSetScan mapSet(Container container) {
+        ItemVariants.MapSet first = null;
+        boolean hasMapContainer = false;
+        boolean foreign = false;
+        boolean otherStock = false;
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.isEmpty() || currency(stack)) {
+                continue;
+            }
+            if (!ItemVariants.isMapContainer(stack)) {
+                otherStock = true;
+                continue;
+            }
+            hasMapContainer = true;
+            ItemVariants.MapSet candidate = ItemVariants.mapSet(stack);
+            if (candidate == null || !ItemVariants.containsOnlyMapsOr(stack, BarrelCollector::currency)) {
+                foreign = true;
+                continue;
+            }
+            if (first == null) {
+                first = candidate;
+            } else if (!ItemVariants.sameMapSet(first, candidate)) {
+                foreign = true;
+            }
+        }
+        return new MapSetScan(hasMapContainer && !foreign && !otherStock ? first : null, hasMapContainer);
+    }
+
+    static void addMapSet(JsonObject report, ItemVariants.MapSet mapSet) {
+        JsonObject value = new JsonObject();
+        value.addProperty("kind", mapSet.kind());
+        value.addProperty("count", mapSet.count());
+        report.add("mapSet", value);
+    }
+
+    /** A retry needs a fresh ID: an already acknowledged ID would be deduplicated without the new image. */
+    static JsonObject withMapPreviewRetry(JsonObject capturedReport, String preview, long capturedAtMs) {
+        JsonObject retry = capturedReport.deepCopy();
+        retry.remove("mapPreview");
+        retry.addProperty("mapPreview", preview);
+        ObservationId.stamp(retry, capturedAtMs);
+        return retry;
+    }
+
+    private static MapPreviewResult mapSetPreview(ItemVariants.MapSet mapSet, Level level) {
+        ItemVariants.MapChoice choice = ItemVariants.firstLockedMap(mapSet.maps(), stack -> {
+            MapId id = stack.get(DataComponents.MAP_ID);
+            if (id == null) {
+                return ItemVariants.MapState.NOT_LOADED;
+            }
+            MapItemSavedData data = MapItem.getSavedData(id, level);
+            if (data == null) {
+                return ItemVariants.MapState.NOT_LOADED;
+            }
+            return data.locked ? ItemVariants.MapState.LOCKED : ItemVariants.MapState.UNLOCKED;
+        });
+        if (choice.waiting()) {
+            return new MapPreviewResult(null, true);
+        }
+        if (choice.index() < 0) {
+            return new MapPreviewResult(null, false);
+        }
+        ItemStack firstLocked = mapSet.maps().get(choice.index());
+        MapId id = firstLocked.get(DataComponents.MAP_ID);
+        MapItemSavedData data = id == null ? null : MapItem.getSavedData(id, level);
+        if (data == null) {
+            // A map can become unavailable between selecting it and encoding it; retry in order.
+            return new MapPreviewResult(null, true);
+        }
+        return new MapPreviewResult(MapPreview.encodeLockedColors(data.colors, data.locked), false);
     }
 
     /**

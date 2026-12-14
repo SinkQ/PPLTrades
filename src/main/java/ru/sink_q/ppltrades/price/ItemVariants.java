@@ -6,12 +6,15 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.component.BundleContents;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import ru.sink_q.ppltrades.TradeCategories;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Вариант предмета для раздельной статистики цен: у предметов одного id цена может сильно отличаться.
@@ -25,6 +28,14 @@ import java.util.List;
 public final class ItemVariants {
     /** Ячеек в шалкере: больше содержимого не читаем. */
     public static final int SHULKER_SLOTS = 27;
+
+    record MapSet(String kind, int count, List<ItemStack> maps) {
+    }
+
+    enum MapState { NOT_LOADED, UNLOCKED, LOCKED }
+
+    record MapChoice(int index, boolean waiting) {
+    }
 
     private ItemVariants() {
     }
@@ -88,6 +99,101 @@ public final class ItemVariants {
     public static boolean isShulkerBox(ItemStack stack) {
         return !stack.isEmpty()
                 && (stack.is(Items.SHULKER_BOX) || Items.DYED_SHULKER_BOX.asList().contains(stack.getItem()));
+    }
+
+    /** Bundle of any color. */
+    public static boolean isBundle(ItemStack stack) {
+        return !stack.isEmpty()
+                && (stack.is(Items.BUNDLE) || Items.DYED_BUNDLE.asList().contains(stack.getItem()));
+    }
+
+    static boolean isMapContainer(ItemStack stack) {
+        return isBundle(stack) || isShulkerBox(stack);
+    }
+
+    static MapSet mapSet(ItemStack stack) {
+        if (stack.isEmpty()) {
+            return null;
+        }
+        String kind;
+        List<ItemStack> contents;
+        if (isBundle(stack)) {
+            BundleContents bundle = stack.get(DataComponents.BUNDLE_CONTENTS);
+            if (bundle == null) {
+                return null;
+            }
+            kind = "bundle";
+            contents = bundle.itemCopies().toList();
+        } else if (isShulkerBox(stack)) {
+            ItemContainerContents shulker = stack.get(DataComponents.CONTAINER);
+            if (shulker == null) {
+                return null;
+            }
+            kind = "shulker";
+            contents = shulker.nonEmptyItemCopyStream().limit(SHULKER_SLOTS).toList();
+        } else {
+            return null;
+        }
+
+        List<ItemStack> maps = contents.stream().filter(item -> item.is(Items.FILLED_MAP)).toList();
+        long count = maps.stream().mapToLong(ItemStack::getCount).sum();
+        return count == 0 ? null : new MapSet(kind, (int) Math.min(Integer.MAX_VALUE, count), maps);
+    }
+
+    static boolean containsOnlyMapsOr(ItemStack stack, Predicate<ItemStack> additionallyAllowed) {
+        List<ItemStack> contents;
+        if (isBundle(stack)) {
+            BundleContents bundle = stack.get(DataComponents.BUNDLE_CONTENTS);
+            if (bundle == null) {
+                return false;
+            }
+            contents = bundle.itemCopies().toList();
+        } else if (isShulkerBox(stack)) {
+            ItemContainerContents shulker = stack.get(DataComponents.CONTAINER);
+            if (shulker == null) {
+                return false;
+            }
+            contents = shulker.nonEmptyItemCopyStream().limit(SHULKER_SLOTS).toList();
+        } else {
+            return false;
+        }
+        return contents.stream().allMatch(item -> item.is(Items.FILLED_MAP) || additionallyAllowed.test(item));
+    }
+
+    /** Compare container contents, not only their map counts. Missing map IDs cannot prove identity. */
+    static boolean sameMapSet(MapSet left, MapSet right) {
+        if (left == null || right == null || !left.kind().equals(right.kind())
+                || left.maps().size() != right.maps().size()) {
+            return false;
+        }
+        for (int i = 0; i < left.maps().size(); i++) {
+            ItemStack a = left.maps().get(i);
+            ItemStack b = right.maps().get(i);
+            var aId = a.get(DataComponents.MAP_ID);
+            var bId = b.get(DataComponents.MAP_ID);
+            if (aId == null || !aId.equals(bId) || a.getCount() != b.getCount()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Select the first locked map in contents order, waiting rather than skipping unknown map data. */
+    static MapChoice firstLockedMap(List<ItemStack> maps, Function<ItemStack, MapState> stateOf) {
+        for (int i = 0; i < maps.size(); i++) {
+            switch (stateOf.apply(maps.get(i))) {
+                case NOT_LOADED -> {
+                    return new MapChoice(-1, true);
+                }
+                case LOCKED -> {
+                    return new MapChoice(i, false);
+                }
+                case UNLOCKED -> {
+                    // Unlocked maps are intentionally not candidates for public artwork previews.
+                }
+            }
+        }
+        return new MapChoice(-1, false);
     }
 
     /**

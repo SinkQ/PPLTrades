@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.price;
 
+import com.google.gson.JsonObject;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
@@ -10,6 +11,7 @@ import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.BundleContents;
 import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.level.saveddata.maps.MapId;
 import ru.sink_q.ppltrades.TradeCategories;
 
 import java.util.List;
@@ -28,6 +30,10 @@ public final class ItemVariantsBundleTest {
         Items.BUNDLE.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
         Items.FILLED_MAP.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
         Items.PAPER.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+        for (Item item : Items.DYED_SHULKER_BOX.asList()) {
+            item.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+        }
+        Items.SHULKER_BOX.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
         TradeCategories.load();
         checkMapBundle(Items.BUNDLE);
         for (Item coloredBundle : Items.DYED_BUNDLE.asList()) {
@@ -38,7 +44,80 @@ public final class ItemVariantsBundleTest {
                 new ItemStackTemplate(Items.PAPER)));
         checkUnchanged(Items.DYED_BUNDLE.red(), List.of(new ItemStackTemplate(Items.FILLED_MAP),
                 new ItemStackTemplate(Items.PAPER)));
+        checkMapContainers();
         checkShulkerContents();
+    }
+
+    private static void checkMapContainers() {
+        DataComponentMap stackableMaps = DataComponentMap.builder().set(DataComponents.MAX_STACK_SIZE, 64).build();
+        Items.FILLED_MAP.builtInRegistryHolder().bindComponents(stackableMaps);
+        Items.DIAMOND.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+        Items.STONE.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+        ItemStack coloredBundle = bundle(Items.DYED_BUNDLE.blue(), List.of(
+                new ItemStackTemplate(Items.FILLED_MAP), new ItemStackTemplate(Items.FILLED_MAP)));
+        var bundleSet = ItemVariants.mapSet(coloredBundle);
+        if (bundleSet == null || !"bundle".equals(bundleSet.kind()) || bundleSet.count() != 2
+                || bundleSet.maps().size() != 2) {
+            throw new AssertionError("Colored bundles with maps must report ordered map sets: " + bundleSet);
+        }
+        JsonObject report = new JsonObject();
+        BarrelCollector.addMapSet(report, bundleSet);
+        if (!"{\"kind\":\"bundle\",\"count\":2}".equals(report.get("mapSet").toString())) {
+            throw new AssertionError("Barrel reports must carry the top-level mapSet contract: " + report);
+        }
+
+        ItemStack coloredShulker = new ItemStack(Items.DYED_SHULKER_BOX.cyan());
+        coloredShulker.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(
+                map(11, 3), ItemStack.EMPTY, map(12, 2))));
+        var shulkerSet = ItemVariants.mapSet(coloredShulker);
+        if (shulkerSet == null || !"shulker".equals(shulkerSet.kind()) || shulkerSet.count() != 5
+                || shulkerSet.maps().size() != 2) {
+            throw new AssertionError("Colored shulkers must count map stack sizes: " + shulkerSet);
+        }
+
+        var container = new net.minecraft.world.SimpleContainer(4);
+        container.setItem(0, coloredShulker);
+        container.setItem(1, coloredShulker.copy());
+        container.setItem(2, new ItemStack(Items.DIAMOND));
+        var identical = BarrelCollector.mapSet(container);
+        if (!identical.hasMapContainer() || identical.mapSet() == null || identical.mapSet().count() != 5) {
+            throw new AssertionError("Identical map containers should produce one map set: " + identical);
+        }
+        ItemStack different = new ItemStack(Items.DYED_SHULKER_BOX.cyan());
+        different.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(
+                map(11, 3), ItemStack.EMPTY, map(13, 2))));
+        container.setItem(1, different);
+        var differentSets = BarrelCollector.mapSet(container);
+        if (differentSets.mapSet() != null) {
+            throw new AssertionError("Different map containers must not substitute for one another: " + differentSets);
+        }
+        container.setItem(1, coloredShulker.copy());
+        container.setItem(3, new ItemStack(Items.STONE));
+        var withForeignStock = BarrelCollector.mapSet(container);
+        if (withForeignStock.mapSet() != null) {
+            throw new AssertionError("Other stock must suppress a container preview");
+        }
+        container.setItem(3, ItemStack.EMPTY);
+
+        List<ItemStack> maps = List.of(new ItemStack(Items.FILLED_MAP), new ItemStack(Items.FILLED_MAP));
+        int[] index = {0};
+        var unloadedEarlier = ItemVariants.firstLockedMap(maps,
+                ignored -> index[0]++ == 0 ? ItemVariants.MapState.NOT_LOADED : ItemVariants.MapState.LOCKED);
+        if (!unloadedEarlier.waiting() || unloadedEarlier.index() != -1) {
+            throw new AssertionError("A later locked map must not pass an earlier unloaded map");
+        }
+        index[0] = 0;
+        var afterLoad = ItemVariants.firstLockedMap(maps,
+                ignored -> index[0]++ == 0 ? ItemVariants.MapState.UNLOCKED : ItemVariants.MapState.LOCKED);
+        if (afterLoad.waiting() || afterLoad.index() != 1) {
+            throw new AssertionError("After loading, select the first locked map in contents order");
+        }
+    }
+
+    private static ItemStack map(int id, int count) {
+        ItemStack map = new ItemStack(Items.FILLED_MAP, count);
+        map.set(DataComponents.MAP_ID, new MapId(id));
+        return map;
     }
 
     /** Goods sold in shulker boxes are counted by their contents; an empty box stays a box. */

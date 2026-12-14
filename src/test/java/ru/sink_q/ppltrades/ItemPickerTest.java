@@ -100,6 +100,16 @@ public final class ItemPickerTest {
         return lot;
     }
 
+    private static com.google.gson.JsonObject mapSetLot(String image, double price, int x,
+                                                         String kind, int count, String... sign) {
+        var lot = lot(image, price, x, sign);
+        var mapSet = new com.google.gson.JsonObject();
+        mapSet.addProperty("kind", kind);
+        mapSet.addProperty("count", count);
+        lot.add("mapSet", mapSet);
+        return lot;
+    }
+
     private static void gallery() throws Exception {
         String red = png(128, 128, 0xFF0000);
         String blue = png(128, 128, 0x0000FF);
@@ -133,16 +143,21 @@ public final class ItemPickerTest {
         listings.add(lot(red, 8, 2, "Закат над морем", "8 алм", "Seller2", "-"));
         listings.add(lot(blue, 5, 3, "", "5 алм"));
         listings.add(lot(green, 30, 4, "Лес"));
+        listings.add(mapSetLot(red, 18, 7, "bundle", 12, "Закат", "18 алм", "BundleSeller"));
+        listings.add(mapSetLot(red, 11, 8, "bundle", 12, "Закат", "11 алм", "CheapestBundle"));
+        listings.add(mapSetLot(red, 17, 9, "shulker", 27, "Закат", "17 алм", "ShulkerSeller"));
         listings.add(lot("not-a-png", 1, 5, "Битый"));
         var noCoords = lot(blue, 1, 6, "Без координат");
         noCoords.remove("x");
         listings.add(noCoords);
         listings.add(lot(blue, -3, 7, "Отрицательная цена"));
+        var invalidSet = mapSetLot(red, 4, 10, "crate", 12, "Битый набор");
+        listings.add(invalidSet);
         listings.add(new JsonPrimitive("junk"));
         json.add("listings", listings);
         json.addProperty("nextCursor", "abc");
         var page = ItemPickerGallery.parse(json);
-        check(page != null && page.lots().size() == 4 && "abc".equals(page.nextCursor()),
+        check(page != null && page.lots().size() == 7 && "abc".equals(page.nextCursor()),
                 "Invalid lots must be skipped and the cursor kept");
         check("Закат".equals(page.lots().getFirst().title()) && "Painter_1".equals(page.lots().getFirst().seller())
                 && "Seller2".equals(page.lots().get(1).seller()) && page.lots().get(2).title() == null,
@@ -155,20 +170,37 @@ public final class ItemPickerTest {
         check(ItemPickerGallery.parse(last).nextCursor() == null, "Empty cursor means the end");
 
         var lots = new LinkedHashMap<String, ItemPickerGallery.Lot>();
-        check(ItemPickerGallery.append(lots, page.lots()) == 4 && ItemPickerGallery.append(lots, page.lots()) == 0,
+        check(ItemPickerGallery.append(lots, page.lots()) == 7 && ItemPickerGallery.append(lots, page.lots()) == 0,
                 "The same barrels from another page must not be added twice");
         var arts = ItemPickerGallery.group(lots.values());
-        check(arts.size() == 3, "Identical images must share one card");
-        check(arts.get(0).image().equals(blue) && arts.get(1).image().equals(red) && arts.get(2).image().equals(green),
+        check(arts.size() == 5, "Cards must distinguish single maps and map sets sharing an image");
+        check(arts.get(0).image().equals(blue) && arts.get(1).image().equals(red)
+                        && arts.get(2).image().equals(red) && arts.get(3).image().equals(red)
+                        && arts.get(4).image().equals(green),
                 "Cards must be sorted cheapest first");
         var sunset = arts.get(1);
         check(sunset.lots() == 2 && sunset.price() == 8 && sunset.cheapest().x() == 2
                 && "Закат над морем".equals(sunset.title()), "A card must show the cheapest lot and count all lots");
         check(arts.get(0).title() == null, "Missing title stays empty for the fallback label");
+        var bundle = arts.get(2);
+        var shulker = arts.get(3);
+        check(bundle.lots() == 2 && bundle.price() == 11 && bundle.cheapest().x() == 8
+                        && "CheapestBundle".equals(bundle.cheapest().seller())
+                        && "8 64 -5".equals(bundle.cheapest().coords())
+                        && "bundle".equals(bundle.mapSet().kind()) && bundle.mapSet().count() == 12,
+                "Bundle lots should group separately and keep the whole-set price and cheapest barrel");
+        check(shulker.lots() == 1 && "shulker".equals(shulker.mapSet().kind())
+                        && shulker.mapSet().count() == 27,
+                "Different map-set types or quantities must not share a card");
 
         check(ItemPickerGallery.filter(arts, "", "Арт на карте") == arts, "Blank query must keep every card");
-        check(ItemPickerGallery.filter(arts, "закат", "Арт на карте").equals(List.of(sunset)), "Title search failed");
-        check(ItemPickerGallery.filter(arts, "pfrfn", "Арт на карте").equals(List.of(sunset)),
+        check(ItemPickerGallery.filter(arts, "", "Арт на карте", ItemPickerGallery.TypeFilter.SINGLES).size() == 3
+                        && ItemPickerGallery.filter(arts, "", "Арт на карте", ItemPickerGallery.TypeFilter.SETS).size() == 2,
+                "Gallery type filters must separate single maps and sets");
+        check(ItemPickerGallery.filter(arts, "закат", "Арт на карте", ItemPickerGallery.TypeFilter.SINGLES)
+                .equals(List.of(sunset)), "Title search failed");
+        check(ItemPickerGallery.filter(arts, "pfrfn", "Арт на карте", ItemPickerGallery.TypeFilter.SINGLES)
+                .equals(List.of(sunset)),
                 "Wrong keyboard layout must still find the title");
         check(ItemPickerGallery.filter(arts, "арт", "Арт на карте").equals(List.of(arts.get(0))),
                 "Untitled cards must be searchable by the fallback label");
@@ -182,7 +214,7 @@ public final class ItemPickerTest {
         ItemPickerGallery.append(capped, many);
         check(capped.size() == ItemPickerGallery.MAX_LOTS, "Stored lots must be capped");
         check(ItemPickerGallery.group(capped.values()).size() == ItemPickerGallery.MAX_ARTS, "Cards must be capped");
-        check(ItemPickerGallery.request(null).equals("/v1/listings?key=filled_map&limit=30&includeMapPreviews=true")
+        check(ItemPickerGallery.request(null).equals("/v1/listings?key=filled_map&limit=30&includeMapPreviews=true&includeMapSets=true")
                 && ItemPickerGallery.request("a b&c").endsWith("&cursor=a+b%26c"), "Wrong gallery request");
     }
 

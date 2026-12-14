@@ -290,7 +290,11 @@ public final class PriceApi {
     }
 
     public static void enqueue(JsonObject report) {
-        enqueue(LocalFiles.REPORTS, report);
+        enqueueWithStatus(report);
+    }
+
+    static ReportOutbox.Admission enqueueWithStatus(JsonObject report) {
+        return enqueue(LocalFiles.REPORTS, report);
     }
 
     static ReportOutbox.Admission enqueueSignScan(JsonObject scan) {
@@ -317,6 +321,14 @@ public final class PriceApi {
         var config = PpltradesConfig.get();
         return COLLECTION.allows(ticket, config.collectPrices && (!scans || config.scanSigns)
                 && !PpltradesConfig.activeApiUrl().isEmpty());
+    }
+
+    static CollectionGate.Ticket collectionTicket() {
+        return COLLECTION.ticket();
+    }
+
+    static boolean collectionStillAllowed(CollectionGate.Ticket ticket) {
+        return allowed(ticket, false);
     }
 
     public static void flush(String serverAddress) {
@@ -764,7 +776,7 @@ public final class PriceApi {
     private static String serializeBatchBody(String version, String serverAddress, List<JsonObject> batch,
                                              boolean compact) {
         PpltradesConfig config = PpltradesConfig.get();
-        boolean includeMapPreviews = !compact && config.collectPrices && config.uploadMapPreviews;
+        boolean includeMapPreviews = config.collectPrices && config.uploadMapPreviews;
         List<JsonObject> reports = new ArrayList<>(batch.size());
         long now = System.currentTimeMillis();
         for (JsonObject report : batch) {
@@ -772,7 +784,7 @@ public final class PriceApi {
             if (!includeMapPreviews) {
                 copy.remove("mapPreview");
             }
-            if (compact) {
+            if (compact && !copy.has("mapSet")) {
                 copy.remove("slots");
             }
             // Время наблюдения уходит как «сколько секунд назад»: часы клиента и сервера не сравниваются.
@@ -780,37 +792,23 @@ public final class PriceApi {
             reports.add(copy);
         }
         String body = reportsBody(version, serverAddress, reports);
+        // The server verifies each set against its slots and shulker contents. Split
+        // large batches instead of silently turning their covers into loose maps.
+        if (reports.stream().anyMatch(report -> report.has("mapSet"))) return body;
         while (body.getBytes(StandardCharsets.UTF_8).length > ReportBatch.MAX_BYTES) {
-            JsonObject largestPreviewReport = null;
-            int largestPreviewSize = -1;
-            for (JsonObject report : reports) {
-                JsonElement preview = report.get("mapPreview");
-                if (preview == null) {
-                    continue;
-                }
-                int size = GSON.toJson(preview).getBytes(StandardCharsets.UTF_8).length;
-                if (size > largestPreviewSize) {
-                    largestPreviewSize = size;
-                    largestPreviewReport = report;
-                }
+            // A too-large batch is split by ReportBatch. Keep images on their reports rather than
+            // acknowledging a compacted request that silently discarded the only copy.
+            if (stripShulkerContents(reports)) {
+                body = reportsBody(version, serverAddress, reports);
+                continue;
             }
-            if (largestPreviewReport == null) {
-                // Сначала жертвуем содержимым шалкеров в раскладках, потом самими раскладками.
-                if (stripShulkerContents(reports)) {
-                    body = reportsBody(version, serverAddress, reports);
-                    continue;
-                }
-                // Превью бочки для продавца необязательно: убираем раскладки, но не сами наблюдения.
-                boolean removed = false;
-                for (JsonObject report : reports) {
-                    removed |= report.remove("slots") != null;
-                }
-                if (removed) {
-                    body = reportsBody(version, serverAddress, reports);
-                }
+            boolean removed = false;
+            for (JsonObject report : reports) {
+                removed |= report.remove("slots") != null;
+            }
+            if (!removed) {
                 break;
             }
-            largestPreviewReport.remove("mapPreview");
             body = reportsBody(version, serverAddress, reports);
         }
         return body;
@@ -1460,7 +1458,7 @@ public final class PriceApi {
                                     .header("X-Exchange-Account", target.account());
                         }
                         if (!write) return builder.GET().build();
-                        if (!path.equals("/v1/exchange/wallet/withdrawals")) builder.header("X-Exchange-Mode", "spot-pilot");
+                        if (!path.startsWith("/v1/exchange/wallet/")) builder.header("X-Exchange-Mode", "spot-pilot");
                         return builder.header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString(json)).build();
                     }).http();

@@ -38,9 +38,17 @@ final class ItemPickerGallery {
     private static final Pattern BASE64_PNG = Pattern.compile("iVBORw0KGgo[A-Za-z0-9+/]*={0,2}");
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
 
-    /** Один лот: картинка карты (base64 PNG), подпись и цена за штуку в алмазах. */
+    record MapSet(String kind, int count) {
+    }
+
+    /** Один лот карты или набора: превью, подпись, полная цена предложения и координаты бочки. */
     record Lot(String image, String title, double price, int count, String seller,
-               String world, String dimension, int x, int y, int z) {
+               String world, String dimension, int x, int y, int z, MapSet mapSet) {
+        Lot(String image, String title, double price, int count, String seller,
+            String world, String dimension, int x, int y, int z) {
+            this(image, title, price, count, seller, world, dimension, x, y, z, null);
+        }
+
         String coords() {
             return x + " " + y + " " + z;
         }
@@ -55,6 +63,22 @@ final class ItemPickerGallery {
         double price() {
             return cheapest.price();
         }
+
+        MapSet mapSet() {
+            return cheapest.mapSet();
+        }
+    }
+
+    enum TypeFilter {
+        ALL, SINGLES, SETS;
+
+        boolean includes(Art art) {
+            return switch (this) {
+                case ALL -> true;
+                case SINGLES -> art.mapSet() == null;
+                case SETS -> art.mapSet() != null;
+            };
+        }
     }
 
     record Page(List<Lot> lots, String nextCursor) {
@@ -64,7 +88,8 @@ final class ItemPickerGallery {
     }
 
     static String request(String cursor) {
-        String path = "/v1/listings?key=filled_map&limit=" + PAGE + "&includeMapPreviews=true";
+        String path = "/v1/listings?key=filled_map&limit=" + PAGE
+                + "&includeMapPreviews=true&includeMapSets=true";
         return cursor == null ? path : path + "&cursor=" + PriceApi.query(cursor);
     }
 
@@ -100,18 +125,33 @@ final class ItemPickerGallery {
         int y;
         int z;
         double price;
+        MapSet mapSet;
         try {
             price = ListingJson.price(listing, "price");
             x = ListingJson.x(listing);
             y = ListingJson.y(listing);
             z = ListingJson.z(listing);
+            mapSet = mapSet(listing);
         } catch (IllegalArgumentException e) {
             return null;
         }
         Double count = Json.number(listing, "count", 1, ListingJson.MAX_COUNT);
         List<String> sign = ListingJson.sign(listing, 0); // первая табличка: её же сайт берёт для названия
         return new Lot(image, title(sign), price, count == null ? 1 : count.intValue(), ListingJson.seller(sign),
-                ListingJson.world(listing), ListingJson.dimension(listing), x, y, z);
+                ListingJson.world(listing), ListingJson.dimension(listing), x, y, z, mapSet);
+    }
+
+    private static MapSet mapSet(JsonObject listing) {
+        if (!Json.present(listing, "mapSet")) {
+            return null;
+        }
+        JsonObject raw = Json.object(listing, "mapSet");
+        String kind = Json.string(raw, "kind");
+        Long count = Json.integer(raw, "count", 1, ListingJson.MAX_COUNT);
+        if (raw == null || !("bundle".equals(kind) || "shulker".equals(kind)) || count == null) {
+            throw new IllegalArgumentException("mapSet");
+        }
+        return new MapSet(kind, count.intValue());
     }
 
     static boolean validPreview(String image) {
@@ -150,17 +190,20 @@ final class ItemPickerGallery {
 
     /** Карточки по одинаковой картинке, дешёвые первыми; не больше {@link #MAX_ARTS}. */
     static List<Art> group(Iterable<Lot> lots) {
-        Map<String, Art> arts = new LinkedHashMap<>();
+        Map<ArtKey, Art> arts = new LinkedHashMap<>();
         for (Lot lot : lots) {
-            Art previous = arts.get(lot.image());
+            MapSet mapSet = lot.mapSet();
+            ArtKey key = new ArtKey(lot.image(), mapSet == null ? null : mapSet.kind(),
+                    mapSet == null ? 0 : mapSet.count());
+            Art previous = arts.get(key);
             if (previous == null) {
                 if (arts.size() < MAX_ARTS) {
-                    arts.put(lot.image(), new Art(lot.image(), lot.title(), lot, 1));
+                    arts.put(key, new Art(lot.image(), lot.title(), lot, 1));
                 }
             } else {
                 Lot cheapest = lot.price() < previous.price() ? lot : previous.cheapest();
                 String title = cheapest.title() != null ? cheapest.title() : previous.title();
-                arts.put(lot.image(), new Art(lot.image(), title != null ? title : lot.title(), cheapest,
+                arts.put(key, new Art(lot.image(), title != null ? title : lot.title(), cheapest,
                         previous.lots() + 1));
             }
         }
@@ -170,10 +213,17 @@ final class ItemPickerGallery {
         return List.copyOf(sorted);
     }
 
+    private record ArtKey(String image, String mapSetKind, int mapSetCount) {
+    }
+
     /** Поиск по названию; слова ищутся и в другой раскладке, как в остальном меню. */
     static List<Art> filter(List<Art> arts, String query, String fallbackTitle) {
+        return filter(arts, query, fallbackTitle, TypeFilter.ALL);
+    }
+
+    static List<Art> filter(List<Art> arts, String query, String fallbackTitle, TypeFilter typeFilter) {
         if (query == null || query.isBlank()) {
-            return arts;
+            return typeFilter == TypeFilter.ALL ? arts : arts.stream().filter(typeFilter::includes).toList();
         }
         List<String[]> words = Arrays.stream(query.strip().split("\\s+"))
                 .map(word -> new String[]{word.toLowerCase(Locale.ROOT),
@@ -181,6 +231,9 @@ final class ItemPickerGallery {
                 .toList();
         String fallback = fallbackTitle.toLowerCase(Locale.ROOT);
         return arts.stream().filter(art -> {
+            if (!typeFilter.includes(art)) {
+                return false;
+            }
             String title = art.title() == null ? fallback : art.title().toLowerCase(Locale.ROOT);
             return words.stream().allMatch(word -> title.contains(word[0]) || title.contains(word[1]));
         }).toList();

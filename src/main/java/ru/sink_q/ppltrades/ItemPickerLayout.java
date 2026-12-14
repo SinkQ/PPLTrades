@@ -13,7 +13,7 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
     static final int PITCH = CELL + CELL_GAP;
     /** Сетка 3 × 3 и под ней «Галерея» на всю ширину. */
     static final int CATEGORY_COUNT = 10;
-    static final int TILE_MIN = 74;
+    static final int TILE_MIN = 92;
     static final int TILE_GAP = 4;
     private static final int TILE_IMAGE_MAX = 96;
     private static final int INSET = 8;
@@ -126,7 +126,8 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         int contentWidth = contentWidth();
         int columns = Math.max(1, (contentWidth + TILE_GAP) / (TILE_MIN + TILE_GAP));
         int baseWidth = (contentWidth - (columns - 1) * TILE_GAP) / columns;
-        int image = Math.max(16, Math.min(TILE_IMAGE_MAX, baseWidth - 8));
+        int firstRowSpace = results.height() - INSET - headingHeight - GAP - 10 - 3 * (fontHeight + 1);
+        int image = Math.max(16, Math.min(Math.min(TILE_IMAGE_MAX, baseWidth - 8), Math.max(58, firstRowSpace - 2)));
         int tileHeight = 4 + image + 4 + 3 * (fontHeight + 1) + 2;
         int headingY = INSET;
         int tilesY = headingY + headingHeight + GAP;
