@@ -152,7 +152,8 @@ RENTAL = "rental offer: the sign rents the item for a time, it does not sell it"
 # "губки аренда / 1 час = 1 алм", "Прокат элитр 1 алм в час", "1 алм / сутки": a time-based fee is not a price
 # per item and must never mix with sale prices.
 _RENTAL_WORD_RE = re.compile(rf"{_PB}(?:аренд|прокат)[а-я]*")
-_TIME = (rf"(?:{_NUM}\s*)?{_PB}(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней|недел[а-я]*|минут[а-я]*|мин)"
+# No minutes: "Ночное зрение / 8 мин / 2 алм" is a potion's duration, not a rental period.
+_TIME = (rf"(?:{_NUM}\s*)?{_PB}(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней|недел[а-я]*)"
          rf"{_NB}\.?")
 _TIME_SEP = rf"\s*(?:-|/|{_PB}(?:за|в){_NB})?\s*"
 _RENTAL_PRICE_RE = re.compile(
@@ -163,6 +164,11 @@ _RENTAL_PRICE_RE = re.compile(
 def is_rental(text: str) -> bool:
     """A rental sign (normalized text): a rental keyword or a price per unit of time."""
     return bool(_RENTAL_WORD_RE.search(text) or _RENTAL_PRICE_RE.search(text))
+
+
+def payment_count(signs: list[list[str]]) -> int:
+    """How many prices ("3 алм", "1 аб") the signs quote."""
+    return sum(len(_PRICE_ONLY_RE.findall(normalize(" ".join(sign)))) for sign in signs)
 
 
 def shulker_size(item: str, max_stack: int) -> int:

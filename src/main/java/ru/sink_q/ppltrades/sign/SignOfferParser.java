@@ -99,7 +99,7 @@ public final class SignOfferParser {
     /** «губки аренда / 1 час = 1 алм», «Прокат элитр», «1 алм / сутки»: плата за время, а не цена товара. */
     private static final Pattern RENTAL_WORD = Pattern.compile("(?<![\\p{L}])(?:аренд|прокат)", FLAGS);
     private static final String TIME = "(?:" + NUM + "\\s*)?(?<![\\p{L}])(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней"
-            + "|недел\\p{L}*|минут\\p{L}*|мин|hours?)(?![\\p{L}])\\.?";
+            + "|недел\\p{L}*|hours?)(?![\\p{L}])\\.?"; // без минут: «8 мин» у зелья — это длительность
     private static final String TIME_SEP = "\\s*(?:" + separators(SEPARATOR) + "|(?<![\\p{L}])(?:за|в|per)(?![\\p{L}]))?\\s*";
     private static final Pattern RENTAL_PRICE = Pattern.compile(
             TIME + TIME_SEP + NUM + "\\s*" + CUR + "|" + NUM + "\\s*" + CUR + TIME_SEP + TIME, FLAGS);

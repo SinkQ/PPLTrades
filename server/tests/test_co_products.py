@@ -41,6 +41,20 @@ def test_title_parts_name_each_product() -> None:
         assert co_products(candidates, [sign], product, variant) == [], sign
 
 
+def test_separately_priced_products_are_not_fanned_out() -> None:
+    from app.matching import co_offers
+
+    fortune, silk = book("minecraft:fortune=3"), book("minecraft:silk_touch=1")
+    for sign in (["Удача - 5 алм", "Шёлк - 3 алм", "", ""], ["Удача/Шёлк", "1 шт - 3 алм, 2 шт - 5 алм", "", ""]):
+        product, variant, _, _, price, _ = resolve_offer([fortune, silk], [sign], fortune)
+        assert co_offers([fortune, silk], [sign], product, variant, price) == [], sign
+    redstone, lapis = item("redstone"), item("lapis_lazuli")
+    sign = ["Редстоун/Лазурит", "1 ст - 1 алм", "", ""]
+    product, variant, _, _, price, _ = resolve_offer([redstone, lapis], [sign], redstone)
+    assert [o["item"] for o in co_offers([redstone, lapis], [sign], product, variant, price)] in (
+        ["redstone"], ["lapis_lazuli"])
+
+
 def test_co_product_gets_price_and_listing_until_it_leaves(client: TestClient) -> None:
     sign = ["Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"]
     resp = client.post("/v1/reports", headers=token(),

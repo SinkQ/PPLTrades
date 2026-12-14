@@ -145,10 +145,13 @@ CREATE TABLE IF NOT EXISTS shop_observation_clock (
 CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(received_at);
 -- "/ppltrades friend add <nick>": a link exists only when both accounts named each other, so one player's
 -- second account (or a partner) sees the other's barrels in "My barrels". Names are stored lowercase.
+-- When the link first becomes mutual both rows are pinned to the other account's uuid (target_uuid):
+-- from then on a rename keeps the link, and whoever takes a released name later does not inherit it.
 CREATE TABLE IF NOT EXISTS shop_friends (
     requester_uuid TEXT NOT NULL,
     requester_name TEXT NOT NULL,
     target_name TEXT NOT NULL,
+    target_uuid TEXT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (requester_uuid, target_name)
 ) WITHOUT ROWID;
@@ -872,24 +875,36 @@ class ShopStore:
         # Keep the stored name current: a renamed player stays linked only under the new name.
         conn.execute("UPDATE shop_friends SET requester_name=? WHERE requester_uuid=? AND requester_name<>?",
                      (me, uuid, me))
+        # Pin requests that just became mutual by name. Already pinned rows never match by name again.
+        for mine_target, other in conn.execute(
+            "SELECT mine.target_name, theirs.requester_uuid FROM shop_friends mine "
+            "JOIN shop_friends theirs ON theirs.requester_name=mine.target_name AND theirs.target_name=? "
+            "AND (theirs.target_uuid IS NULL OR theirs.target_uuid=?) "
+            "WHERE mine.requester_uuid=? AND mine.target_uuid IS NULL AND theirs.requester_uuid<>?",
+            (me, uuid, uuid, uuid),
+        ).fetchall():
+            conn.execute("UPDATE shop_friends SET target_uuid=? WHERE requester_uuid=? AND target_name=?",
+                         (other, uuid, mine_target))
+            conn.execute("UPDATE shop_friends SET target_uuid=? WHERE requester_uuid=? AND target_name=?",
+                         (uuid, other, me))
         rows = conn.execute(
             "SELECT theirs.requester_uuid, theirs.requester_name FROM shop_friends mine "
-            "JOIN shop_friends theirs ON theirs.requester_name=mine.target_name AND theirs.target_name=? "
-            "WHERE mine.requester_uuid=? AND theirs.requester_uuid<>?",
-            (me, uuid, uuid),
+            "JOIN shop_friends theirs ON theirs.requester_uuid=mine.target_uuid AND theirs.target_uuid=? "
+            "WHERE mine.requester_uuid=?",
+            (uuid, uuid),
         ).fetchall()
         return {r[0]: r[1] for r in rows}
 
     def friends(self, uuid: str, name: str) -> dict:
         """Linked accounts and this account's own unanswered requests. Requests to it are never revealed."""
         def run(conn: sqlite3.Connection) -> dict:
-            linked = set(self._linked(conn, uuid, name).values())
-            asked = [r[0] for r in conn.execute(
-                "SELECT target_name FROM shop_friends WHERE requester_uuid=? ORDER BY created_at, target_name",
-                (uuid,),
-            )]
-            return {"friends": [n for n in asked if n in linked],
-                    "pending": [n for n in asked if n not in linked]}
+            linked = self._linked(conn, uuid, name)
+            asked = conn.execute(
+                "SELECT target_name, target_uuid FROM shop_friends WHERE requester_uuid=? "
+                "ORDER BY created_at, target_name", (uuid,),
+            ).fetchall()
+            return {"friends": [linked[r[1]] for r in asked if r[1] in linked],
+                    "pending": [r[0] for r in asked if r[1] not in linked]}
 
         return self.db._tx(run, immediate=True)
 
@@ -901,6 +916,9 @@ class ShopStore:
             return {"status": "self", **self.friends(uuid, name)}
 
         def run(conn: sqlite3.Connection) -> str:
+            linked = self._linked(conn, uuid, name)
+            if target in linked.values():
+                return "linked"
             exists = conn.execute("SELECT 1 FROM shop_friends WHERE requester_uuid=? AND target_name=?",
                                   (uuid, target)).fetchone()
             if not exists:
@@ -908,7 +926,8 @@ class ShopStore:
                                      (uuid,)).fetchone()[0]
                 if count >= MAX_FRIENDS:
                     return "limit"
-                conn.execute("INSERT INTO shop_friends VALUES (?, ?, ?, ?)", (uuid, name.lower(), target, now))
+                conn.execute("INSERT INTO shop_friends (requester_uuid, requester_name, target_name, created_at) "
+                             "VALUES (?, ?, ?, ?)", (uuid, name.lower(), target, now))
             return "linked" if target in self._linked(conn, uuid, name).values() else "pending"
 
         status = self.db._tx(run, immediate=True)
@@ -916,8 +935,11 @@ class ShopStore:
 
     def remove_friend(self, uuid: str, name: str, target: str) -> dict:
         def run(conn: sqlite3.Connection) -> bool:
-            return conn.execute("DELETE FROM shop_friends WHERE requester_uuid=? AND target_name=?",
-                                (uuid, target.lower())).rowcount > 0
+            # by the name asked for, or by a linked account's current name
+            return conn.execute(
+                "DELETE FROM shop_friends WHERE requester_uuid=? AND (target_name=? OR target_uuid IN "
+                "(SELECT requester_uuid FROM shop_friends WHERE requester_name=? AND target_uuid=?))",
+                (uuid, target.lower(), target.lower(), uuid)).rowcount > 0
 
         removed = self.db._tx(run, immediate=True)
         return {"removed": removed, **self.friends(uuid, name)}

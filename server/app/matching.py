@@ -22,7 +22,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from .parser import normalize, parse_price, shulker_size
+from .parser import normalize, parse_price, payment_count, shulker_size
 
 _WORD_RE = re.compile(r"[a-zа-я]{3,}")
 PREFIX = 1.0
@@ -651,7 +651,8 @@ def co_products(candidates: list[dict], signs: list[list[str]], item: str, varia
 def co_offers(candidates: list[dict], signs: list[list[str]], item: str, variant: str,
               price: float | None) -> list[dict]:
     """Priced co-products of a resolved offer: [{"key", "item", "variant", "count", "maxStack", "price"}]."""
-    if price is None:
+    # "Удача - 5 алм / Шёлк - 3 алм" prices each product apart: only one shared price is fanned out.
+    if price is None or payment_count(signs) != 1:
         return []
     out = []
     for c in co_products(candidates, signs, item, variant):

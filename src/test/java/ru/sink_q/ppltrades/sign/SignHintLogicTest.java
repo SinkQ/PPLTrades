@@ -35,7 +35,8 @@ public final class SignHintLogicTest {
         for (var sign : List.of(
                 List.of("Часы", "1 шт - 2 алм"),
                 List.of("Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"),
-                List.of("редстоун", "1 ст - 1 алм"))) {
+                List.of("редстоун", "1 ст - 1 алм"),
+                List.of("Ночное зрение", "8 мин", "2 алм"))) {
             check(!SignOfferParser.isRental(sign) && SignOfferParser.parse(sign) != null, "sale stays a sale: " + sign);
         }
     }

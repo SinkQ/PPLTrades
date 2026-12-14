@@ -47,3 +47,20 @@ def test_friend_requests_reject_self_and_bad_names(client: TestClient) -> None:
     assert friend(client, SELLER, "Seller_1", "seller_1")["status"] == "self"
     resp = client.post("/v1/shop/friends/add", headers=token(SELLER, "Seller_1"), json={"name": "bad name!"})
     assert resp.status_code in (400, 422)
+
+
+def test_link_survives_rename_and_is_not_inherited_with_a_name(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10))
+    friend(client, SELLER, "Seller_1", "Seller_Alt")
+    friend(client, ALT, "Seller_Alt", "Seller_1")
+    # the alt renames: still linked, listed under the new name
+    lists = client.get("/v1/shop/friends", headers=token(ALT, "Alt_Renamed")).json()
+    assert lists == {"friends": ["seller_1"], "pending": []}
+    assert client.get("/v1/shop/friends", headers=token(SELLER, "Seller_1")).json()["friends"] == ["alt_renamed"]
+    # another account takes the released name and asks Seller_1: nothing is shared
+    assert friend(client, OTHER, "Seller_Alt", "Seller_1")["status"] == "pending"
+    assert all(b.get("owner") is None for b in shop(client, OTHER, "Seller_Alt")["barrels"])
+    assert [b["x"] for b in shop(client, OTHER, "Seller_Alt")["barrels"]] == []
+    # removing by the friend's current name works
+    assert friend(client, SELLER, "Seller_1", "Alt_Renamed", "remove")["removed"] is True
+    assert client.get("/v1/shop/friends", headers=token(SELLER, "Seller_1")).json() == {"friends": [], "pending": []}

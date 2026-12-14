@@ -239,6 +239,7 @@ def test_rental_signs_are_not_sale_prices(sign: list[str], max_stack: int) -> No
     (["Часы", "1 шт - 2 алм", "", ""], 64, 2),
     (["Сундук", "1 дк - 5 аб", "", ""], 64, 45 / (54 * 64)),
     (["Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"], 1, 3),
+    (["Ночное зрение", "8 мин", "2 алм", ""], 1, 2),
 ])
 def test_rental_detection_keeps_sale_signs(sign: list[str], max_stack: int, expected: float) -> None:
     price, error = parse_price([sign], max_stack)

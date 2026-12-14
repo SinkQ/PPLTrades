@@ -524,7 +524,8 @@ class Database:
             key_sql = " AND json_extract(j.value,'$.key')=?"
             key_args = [key[0] if not key[1] else f"{key[0]}@{key[1]}"]
         places = ("(SELECT DISTINCT dimension, world, x, y, z, json_extract(j.value,'$.key') AS key "
-                  f"FROM reports, json_each(reports.co_items_json) j WHERE co_items_json<>'' AND ts>=?{key_sql}) k")
+                  "FROM reports, json_each(CASE WHEN reports.co_items_json='' THEN '[]' ELSE reports.co_items_json END) j "
+                  f"WHERE co_items_json<>'' AND ts>=?{key_sql}) k")
         place_of = "{a}.dimension || '#' || {a}.world || '+' || k.key"
         sql = (
             " UNION ALL "
