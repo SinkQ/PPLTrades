@@ -199,7 +199,7 @@ public final class ShopScreen extends Screen {
         highlight.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.highlight.tooltip")));
         untrack = addButton(Component.translatable("ppltrades.shop.untrack"), ButtonStyle.DANGER, () -> {
             ShopData.Barrel barrel = current();
-            if (barrel != null) {
+            if (barrel != null && barrel.owner() == null) {
                 untrack(barrel);
             }
         });
@@ -243,7 +243,9 @@ public final class ShopScreen extends Screen {
         List<Rect> buttons = layout.footerButtons(font.width(highlight.getMessage()) + 16,
                 font.width(untrack.getMessage()) + 16);
         place(highlight, buttons.get(0), actions);
-        place(untrack, buttons.get(1), actions);
+        ShopData.Barrel chosen = current();
+        // a linked account's barrel is shown here, but only its owner can stop tracking it
+        place(untrack, buttons.get(1), actions && chosen != null && chosen.owner() == null);
     }
 
     private static void place(TradeScreenButton button, Rect bounds, boolean show) {
@@ -672,6 +674,9 @@ public final class ShopScreen extends Screen {
             Component revenue = ShopText.money(b.sales().week().revenue(), false);
             g.text(font, clip(ShopText.itemName(b.item(), b.variant()), textW - 6), left + 22, y + 3, TEXT, false);
             Component stock = b.soldOut() ? tr("sold_out") : tr("in_stock", b.count());
+            if (b.owner() != null) {
+                stock = Component.empty().append(stock).append(" · ").append(b.owner());
+            }
             g.text(font, stock, left + 22, y + 12, b.soldOut() ? BAD : MUTED, false);
             int rx = left + lw - font.width(revenue) - 5;
             if (rx > left + 22 + font.width(stock) + 4) {
@@ -719,6 +724,10 @@ public final class ShopScreen extends Screen {
         g.text(font, clip(Component.empty().append(ShopText.coords(b.x(), b.y(), b.z())).append(" · ")
                 .append(tr("updated", TimeText.agoSince(b.lastSeen()))), w - 20), x + 20, y + font.lineHeight + 1, MUTED, false);
         y += 24;
+        if (b.owner() != null) {
+            g.text(font, clip(tr("detail.owner", b.owner()), w), x, y, ACCENT_TEXT, false);
+            y += line;
+        }
 
         if (b.soldOut()) {
             g.text(font, clip(tr("detail.sold_out"), w), x, y, BAD, false);

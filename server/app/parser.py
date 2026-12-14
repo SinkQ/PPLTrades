@@ -148,6 +148,23 @@ def normalize(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
+RENTAL = "rental offer: the sign rents the item for a time, it does not sell it"
+# "губки аренда / 1 час = 1 алм", "Прокат элитр 1 алм в час", "1 алм / сутки": a time-based fee is not a price
+# per item and must never mix with sale prices.
+_RENTAL_WORD_RE = re.compile(rf"{_PB}(?:аренд|прокат)[а-я]*")
+_TIME = (rf"(?:{_NUM}\s*)?{_PB}(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней|недел[а-я]*|минут[а-я]*|мин)"
+         rf"{_NB}\.?")
+_TIME_SEP = rf"\s*(?:-|/|{_PB}(?:за|в){_NB})?\s*"
+_RENTAL_PRICE_RE = re.compile(
+    rf"{_TIME}{_TIME_SEP}{_NUM}\s*{_CURRENCY_ANY}{_NB}|{_NUM}\s*{_CURRENCY_ANY}{_NB}{_TIME_SEP}{_TIME}"
+)
+
+
+def is_rental(text: str) -> bool:
+    """A rental sign (normalized text): a rental keyword or a price per unit of time."""
+    return bool(_RENTAL_WORD_RE.search(text) or _RENTAL_PRICE_RE.search(text))
+
+
 def shulker_size(item: str, max_stack: int) -> int:
     """Items in "1 шалкер" of this product: 27 stacks, but a shulker box sold as such is one box."""
     return 1 if item == "shulker_box" or item.endswith("_shulker_box") else 27 * max_stack
@@ -215,6 +232,8 @@ def _parse_sign(lines: list[str], max_stack: int, slot: int,
     text = normalize(" ".join(lines))
     if not text:
         return None, "empty sign"
+    if is_rental(text):
+        return None, RENTAL
     match = _find_offer(text)
     if match is not None:
         side = "A" if match.group("a") is not None else "B"

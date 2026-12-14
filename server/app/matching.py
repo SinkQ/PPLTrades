@@ -69,6 +69,18 @@ SOLD_OUT_VARIANT = "sold_out"
 UNRESOLVED_VARIANT = "unresolved"
 UNRESOLVED_PRODUCT = "ambiguous product: the sign does not identify one item in the barrel"
 EMPTY_ITEM = "air"  # stored as the item of a completely empty barrel (with SOLD_OUT_VARIANT)
+# Song titles of records as the game prints them (jukebox_song.*), without the author.
+DISC_SONGS = {"lava_chicken": "Lava Chicken", "creator_music_box": "Creator Music Box"}
+
+
+def disc_song(item: str) -> str | None:
+    """"music_disc_pigstep" -> "pigstep"; None for anything that is not a music disc."""
+    if not item.startswith("music_disc_"):
+        return None
+    song = item.removeprefix("music_disc_")
+    return DISC_SONGS.get(song, song.replace("_", " "))
+
+
 _NAMES_PATH = os.path.join(os.path.dirname(__file__), "names_ru.json")
 
 
@@ -140,6 +152,9 @@ def candidate_names(item: str, variant: str) -> list[str]:
         potion = names["potions"].get(base, {}).get(item)
         if potion:
             out.append(potion)
+    if (song := disc_song(item)) and item in names["items"]:
+        # every record is just "Пластинка" in the game: the song tells them apart ("Пластинка Pigstep")
+        out.append(f'{names["items"][item]} {song}')
     if item in names["items"]:
         out.append(names["items"][item])
         if item.endswith("terracotta") and "glazed" not in item:
@@ -432,6 +447,12 @@ def _product_labels() -> dict[str, frozenset[str]]:
                 if deeper in _names()["items"]:
                     labels[title].add(deeper)
     item_ids = _names()["items"]
+    # "Пластинка Pigstep", "Pigstep / Пластинка": the song names one record; a bare "Пластинка" stays generic.
+    for item, name in item_ids.items():
+        song = _label(disc_song(item) or "")
+        if song:
+            labels.setdefault(f"{_label(name)} {song}", set()).add(item)
+            labels.setdefault(f"{song} {_label(name)}", set()).add(item)
     # Known shorthand may describe a family; it never proves which family member was sold.
     labels.update({
         "аметист": {"amethyst_shard", "amethyst_block", "budding_amethyst", "amethyst_cluster"},

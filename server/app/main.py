@@ -313,6 +313,12 @@ class ShopAckIn(BaseModel):
     upTo: int = Field(ge=0, le=2**63 - 1)
 
 
+class ShopFriendIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(pattern=r"^[A-Za-z0-9_]{3,16}$")
+
+
 class ShopBarrelIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1365,7 +1371,19 @@ def create_app(
 
     @app.get("/v1/shop")
     def shop_overview(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
-        return shop_store.overview(ident.uuid)
+        return shop_store.overview(ident.uuid, name=ident.name)
+
+    @app.get("/v1/shop/friends")
+    def shop_friends(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.friends(ident.uuid, ident.name)
+
+    @app.post("/v1/shop/friends/add")
+    def shop_friend_add(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.add_friend(ident.uuid, ident.name, body.name)
+
+    @app.post("/v1/shop/friends/remove")
+    def shop_friend_remove(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.remove_friend(ident.uuid, ident.name, body.name)
 
     @app.get("/v1/shop/events")
     def shop_events(

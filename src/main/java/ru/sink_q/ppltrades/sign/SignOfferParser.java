@@ -96,7 +96,26 @@ public final class SignOfferParser {
     private static final Pattern PRICE_ONLY = Pattern.compile(NUM + "\\s*" + CUR, FLAGS);
     private static final List<Pattern> FORMS = List.of(QTY_FIRST, PRICE_FIRST, BARE_QTY, NO_CURRENCY, PRICE_ONLY);
 
+    /** «губки аренда / 1 час = 1 алм», «Прокат элитр», «1 алм / сутки»: плата за время, а не цена товара. */
+    private static final Pattern RENTAL_WORD = Pattern.compile("(?<![\\p{L}])(?:аренд|прокат)", FLAGS);
+    private static final String TIME = "(?:" + NUM + "\\s*)?(?<![\\p{L}])(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней"
+            + "|недел\\p{L}*|минут\\p{L}*|мин|hours?)(?![\\p{L}])\\.?";
+    private static final String TIME_SEP = "\\s*(?:" + separators(SEPARATOR) + "|(?<![\\p{L}])(?:за|в|per)(?![\\p{L}]))?\\s*";
+    private static final Pattern RENTAL_PRICE = Pattern.compile(
+            TIME + TIME_SEP + NUM + "\\s*" + CUR + "|" + NUM + "\\s*" + CUR + TIME_SEP + TIME, FLAGS);
+
     private SignOfferParser() {
+    }
+
+    /** Табличка сдаёт предмет в аренду: её цена не цена продажи и не участвует в сравнении. */
+    public static boolean isRental(List<String> lines) {
+        StringBuilder text = new StringBuilder();
+        for (String line : lines) {
+            if (line != null && !line.isBlank()) {
+                text.append(fixMixedScript(line)).append(' ');
+            }
+        }
+        return RENTAL_WORD.matcher(text).find() || RENTAL_PRICE.matcher(text).find();
     }
 
     private static String separators(String chars) {
@@ -137,6 +156,9 @@ public final class SignOfferParser {
     record Parsed(Offer first, List<Offer> offers, boolean malformed) {}
 
     static Parsed inspect(List<String> lines) {
+        if (isRental(lines)) {
+            return new Parsed(null, List.of(), false);
+        }
         List<Offer> offers = new ArrayList<>();
         Offer first = null;
         int firstPriority = FORMS.size();

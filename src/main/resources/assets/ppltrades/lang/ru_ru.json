@@ -1052,5 +1052,17 @@
   "ppltrades.spot.receipt.heading": "Последний ордер #%1$s · %2$s",
   "ppltrades.spot.holding.row": "%1$s · доступно %2$s · резерв %3$s",
   "ppltrades.spot.holdings.empty": "Нет спотовых активов.",
-  "ppltrades.spot.cancel.hint": "Выберите строку открытого ордера, затем отмените именно его."
+  "ppltrades.spot.cancel.hint": "Выберите строку открытого ордера, затем отмените именно его.",
+  "ppltrades.friend.invalid": "Ник должен быть 3–16 символов: латиница, цифры, _.",
+  "ppltrades.friend.auth": "Аккаунт не подтверждён сервером PPLTrades. Попробуйте позже.",
+  "ppltrades.friend.retry_later": "Слишком много запросов, попробуйте через минуту.",
+  "ppltrades.friend.failed": "Не удалось связаться с сервером PPLTrades.",
+  "ppltrades.friend.linked": "Аккаунты связаны: в «Моих бочках» теперь видны и бочки %s.",
+  "ppltrades.friend.pending": "Запрос отправлен. Чтобы связать аккаунты, %1$s тоже должен ввести /ppltrades friend add %2$s",
+  "ppltrades.friend.self": "Нельзя добавить самого себя.",
+  "ppltrades.friend.limit": "Достигнут предел: не больше 10 запросов. Удалите лишние через /ppltrades friend remove <ник>.",
+  "ppltrades.friend.removed": "%s удалён: его бочки больше не показываются, а ваши — ему.",
+  "ppltrades.friend.not_found": "%s нет в вашем списке.",
+  "ppltrades.friend.list": "Связанные аккаунты: %s. Ждут ответа: %s.",
+  "ppltrades.shop.detail.owner": "Бочка аккаунта %s"
 }

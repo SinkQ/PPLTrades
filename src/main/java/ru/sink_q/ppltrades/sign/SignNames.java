@@ -167,12 +167,48 @@ final class SignNames {
     private static Set<String> itemNames(Item item) {
         Set<String> names = new LinkedHashSet<>();
         String id = item.getDescriptionId();
+        String disc = discSongId(id);
         for (Language lang : new Language[]{ru, en, Language.getInstance()}) {
             if (lang != null && lang.has(id)) {
-                names.add(lang.getOrDefault(id));
+                String name = lang.getOrDefault(id);
+                String song = discSong(disc, lang);
+                if (song != null) {
+                    names.add(name + " " + song);
+                    names.add(song + " " + name);
+                }
+                names.add(name);
             }
         }
         return names;
+    }
+
+    private static final String DISC_PREFIX = "item.minecraft.music_disc_";
+
+    /** «item.minecraft.music_disc_pigstep» → «pigstep»; null, если это не пластинка. */
+    static String discSongId(String descriptionId) {
+        return descriptionId.startsWith(DISC_PREFIX) ? descriptionId.substring(DISC_PREFIX.length()) : null;
+    }
+
+    /**
+     * Название композиции пластинки без автора: «Lena Raine - Pigstep» → «Pigstep». Все пластинки в игре
+     * называются одинаково («Пластинка»), поэтому без композиции табличка не говорит, что продаётся.
+     */
+    static String discSong(String songId, Language lang) {
+        if (songId == null || lang == null) {
+            return null;
+        }
+        String key = "jukebox_song.minecraft." + songId;
+        return lang.has(key) ? songTitle(lang.getOrDefault(key)) : null;
+    }
+
+    static String songTitle(String description) {
+        String title = description.replaceFirst("^.*\\s[-–—]\\s", "").strip();
+        return title.isEmpty() ? null : title;
+    }
+
+    private static String withSong(Item item, String name, Language lang) {
+        String song = discSong(discSongId(item.getDescriptionId()), lang);
+        return song == null ? name : name + " " + song;
     }
 
     static Set<String> enchantmentNames(String enchantment) {
@@ -343,7 +379,7 @@ final class SignNames {
         String base = item == null ? key : I18n.get(item.getDescriptionId());
         int at = key.indexOf('@');
         if (at < 0) {
-            return base;
+            return item == null ? base : withSong(item, base, Language.getInstance());
         }
         String variant = key.substring(at + 1);
         if (key.startsWith("enchanted_book@")) {
@@ -457,7 +493,8 @@ final class SignNames {
         int at = key.indexOf('@');
         if (at < 0) {
             Item item = item(key);
-            return item != null && ru.has(item.getDescriptionId()) ? ru.getOrDefault(item.getDescriptionId()) : null;
+            return item != null && ru.has(item.getDescriptionId())
+                    ? withSong(item, ru.getOrDefault(item.getDescriptionId()), ru) : null;
         }
         String base = key.substring(0, at);
         String variant = key.substring(at + 1);

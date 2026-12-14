@@ -86,7 +86,8 @@ public final class ShopData {
     public record Barrel(String world, String dimension, int x, int y, int z, String item, String variant,
                          int count, int maxStack, Integer payment, Double price, List<List<String>> signs,
                          List<Slot> slots, boolean soldOut, long lastSeen, long since, Sales sales,
-                         Competition competition) {
+                         Competition competition, String owner) {
+        /** owner — ник связанного аккаунта («/ppltrades friend»), чья это бочка; null — своя. */
     }
 
     /** Одна покупка за последние 30 дней; buyer — анонимный номер покупателя в этом ответе или null. */
@@ -211,7 +212,8 @@ public final class ShopData {
                 (int) Json.numberOr(o, "z", 0), item, variant, (int) Json.numberOr(o, "count", 0),
                 (int) Json.numberOr(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
                 Json.bool(o, "soldOut"), (long) Json.numberOr(o, "lastSeen", 0), (long) Json.numberOr(o, "since", 0),
-                sales(Json.object(o, "sales")), competition(Json.object(o, "competition")));
+                sales(Json.object(o, "sales")), competition(Json.object(o, "competition")),
+                Json.string(o, "owner", 16));
     }
 
     /** Содержимое шалкера ячейки: null, если поля нет (неизвестно); некорректные записи пропускаются. */
