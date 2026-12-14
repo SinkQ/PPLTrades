@@ -1064,5 +1064,6 @@
   "ppltrades.friend.removed": "%s удалён: его бочки больше не показываются, а ваши — ему.",
   "ppltrades.friend.not_found": "%s нет в вашем списке.",
   "ppltrades.friend.list": "Связанные аккаунты: %s. Ждут ответа: %s.",
-  "ppltrades.shop.detail.owner": "Бочка аккаунта %s"
+  "ppltrades.shop.detail.owner": "Бочка аккаунта %s",
+  "ppltrades.shop.detail.co_item": "Также: %s — %s шт · %s"
 }

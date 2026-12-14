@@ -195,6 +195,60 @@ def _co_keys(co_items: str) -> set[tuple[str, str]]:
         return set()
 
 
+def _json_list(text: str) -> list:
+    try:
+        value = json.loads(text) if text else []
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _co_market_rows(raw: list) -> list[MarketRow]:
+    """Market rows plus one series per co-product at place "<place>+<key>".
+
+    An observation without the co-product continues its series: while the sign stays the same and the
+    product is gone from the barrel it is sold out, if the barrel's main product became that product it
+    is the same goods, and anything else (a new sign, an unclear reading) is a neutral state change.
+    """
+    co_keys: dict[tuple, dict[str, dict]] = {}
+    for row in raw:
+        if row[17]:
+            for offer in _json_list(row[17]):
+                if isinstance(offer, dict) and isinstance(offer.get("key"), str):
+                    co_keys.setdefault((row[2], row[3], row[4], row[5]), {})[offer["key"]] = offer
+    out: list[MarketRow] = []
+    last_signs: dict[tuple, str] = {}
+    for row in raw:
+        main = MarketRow(*row[:17])
+        out.append(main)
+        keys = co_keys.get((main.place, main.x, main.y, main.z))
+        if not keys:
+            continue
+        offers = {o["key"]: o for o in _json_list(row[17]) if isinstance(o, dict) and "key" in o}
+        held = {(c.get("item"), c.get("variant", "")) for c in _json_list(row[18]) if isinstance(c, dict)}
+        for key, known in keys.items():
+            place = f"{main.place}+{key}"
+            series = (place, main.x, main.y, main.z)
+            offer = offers.get(key)
+            if offer is not None:
+                co = main._replace(place=place, key=key, item=offer["item"], variant=offer["variant"],
+                                   price=offer["price"], count=offer["count"], payment=None)
+            elif main.key == key and main.price is not None:
+                co = main._replace(place=place, payment=None)
+            elif (series in last_signs and last_signs[series] == main.signs
+                  and (known["item"], known["variant"]) not in held):
+                co = main._replace(place=place, key=key, item=known["item"], variant=SOLD_OUT_VARIANT,
+                                   price=None, count=0, payment=None)
+            else:
+                if series not in last_signs:
+                    continue  # the co-product has not appeared at this barrel yet
+                co = main._replace(place=place, key="", item=EMPTY_ITEM, variant="", price=None, count=0,
+                                   payment=None)
+            last_signs[series] = main.signs
+            out.append(co)
+    return out
+
+
 def _slot_size(candidates_json: str, item: str, variant: str) -> int | None:
     if candidates_json:
         try:
@@ -554,18 +608,25 @@ class Database:
 
     def market_rows_since(self, since: int, item: str | None = None, variant: str = "") -> list[MarketRow]:
         """All observations since `since` with counts and signs (market statistics). With `item`, only
-        barrels that sold this item/variant since then (all their observations: the state matters)."""
+        barrels that sold this item/variant since then (all their observations: the state matters).
+
+        Co-products of a barrel ("Удача/Шёлк") follow as barrels of their own, see _co_market_rows."""
         where, params = self._world_filter()
         sql = (f"SELECT ts, uuid, {self._PLACE_SQL}, x, y, z, {self._KEY_SQL}, item, variant, {self._PUBLIC_PRICE_SQL}, "
-               f"count, signs_json, phase, payment, observation_order, verified_close, generation FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}")
+               f"count, signs_json, phase, payment, observation_order, verified_close, generation, "
+               f"co_items_json, candidates_json FROM reports WHERE ts>=? AND uuid NOT IN (SELECT uuid FROM bans){where}")
         args: list[Any] = [since, *params]
         if item is not None:
-            sql += (" AND (dimension, world, x, y, z) IN (SELECT dimension, world, x, y, z FROM reports "
-                    "WHERE item=? AND variant=? AND ts>=?)")
-            args += [item, variant, since]
+            key = item if not variant else f"{item}@{variant}"
+            sql += (" AND ((dimension, world, x, y, z) IN (SELECT dimension, world, x, y, z FROM reports "
+                    "WHERE item=? AND variant=? AND ts>=?) OR (dimension, world, x, y, z) IN "
+                    "(SELECT dimension, world, x, y, z FROM reports, json_each(CASE WHEN reports.co_items_json='' "
+                    "THEN '[]' ELSE reports.co_items_json END) j WHERE co_items_json<>'' "
+                    "AND json_extract(j.value,'$.key')=? AND ts>=?))")
+            args += [item, variant, since, key, since]
         with self._lock:
-            cur = self._conn.execute(sql + " ORDER BY ts, observation_order, id", args)
-            return [MarketRow(*row) for row in cur.fetchall()]
+            raw = self._conn.execute(sql + " ORDER BY ts, observation_order, id", args).fetchall()
+        return _co_market_rows(raw)
 
     def worlds(self, since: int) -> list[dict]:
         """Reports per world id (to find the trading world's id)."""

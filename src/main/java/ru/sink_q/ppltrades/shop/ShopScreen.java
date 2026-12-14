@@ -737,6 +737,11 @@ public final class ShopScreen extends Screen {
                     x, y, TEXT, false);
         }
         y += line;
+        for (ShopData.CoItem co : b.coItems()) {
+            g.text(font, clip(tr("detail.co_item", ShopText.itemName(co.item(), co.variant()), co.count(),
+                    ShopText.price(co.price())), w), x, y, co.count() > 0 ? TEXT : BAD, false);
+            y += line;
+        }
         MutableComponent priceLine = tr("detail.price", ShopText.price(b.price()));
         if (b.payment() != null) {
             priceLine.append(" · ").append(tr("detail.payment", ShopText.money(b.payment(), false)));

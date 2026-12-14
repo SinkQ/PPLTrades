@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     last_seen INTEGER NOT NULL,
     history_after INTEGER NOT NULL DEFAULT 0,
     payment_known INTEGER NOT NULL DEFAULT 0,
+    -- other products of the barrel at the same price (reports.co_items_json)
+    co_items_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
@@ -268,6 +270,8 @@ class ShopStore:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN history_after INTEGER NOT NULL DEFAULT 0")
             if "payment_known" not in columns:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN payment_known INTEGER NOT NULL DEFAULT 0")
+            if "co_items_json" not in columns:
+                db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN co_items_json TEXT NOT NULL DEFAULT ''")
             clock_columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_observation_clock)")}
             for field, declaration in (("observation_order", "INTEGER NOT NULL DEFAULT 0"),
                                        ("reporter_uuid", "TEXT"), ("capture_ms", "INTEGER")):
@@ -493,6 +497,18 @@ class ShopStore:
             return 0
 
         events = 0
+        # Co-products ("Удача/Шёлк"): their count in this reading, while the sign is the same.
+        co_sales = []
+        if prev["co_items_json"] and json.loads(prev["signs_json"]) == signs:
+            held: dict[tuple[str, str], int] = {}
+            if r["item"] != EMPTY_ITEM:
+                for c in json.loads(r.get("candidates_json") or "[]"):
+                    pair = (c.get("item"), c.get("variant", ""))
+                    held[pair] = held.get(pair, 0) + int(c.get("count", 0))
+            for co in json.loads(prev["co_items_json"]):
+                sold_co = co["count"] - held.get((co["item"], co["variant"]), 0)
+                if sold_co > 0 and (co["item"], co["variant"]) != (r["item"], r["variant"]):
+                    co_sales.append((co, sold_co))
         same_product = (r["item"], r["variant"]) == (prev["item"], prev["variant"])
         sold_out_now = _sold_out(r["item"], r["variant"])
         was_stocked = not _sold_out(prev["item"], prev["variant"]) and prev["count"] > 0
@@ -503,8 +519,9 @@ class ShopStore:
             sold = prev["count"] - r["count"]
         if sold > 0:
             price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
-            previous_payment = prev["payment"] if prev["payment_known"] else None
-            revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment"))
+            previous_payment = prev["payment"] if prev["payment_known"] and not co_sales else None
+            # With co-product sales in the same reading the payment change is shared: estimate by price.
+            revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment") if not co_sales else None)
             # Close-time changes can be associated with a reporter, but remain observations,
             # not transaction proofs (e.g. another player may have the barrel open too).
             buyer = r.get("buyer") if r.get("phase") == "close" else None
@@ -512,6 +529,12 @@ class ShopStore:
             events += 1
         if was_stocked and sold_out_now:
             self._event(conn, prev, "sold_out", ts, prev["last_seen"], 0, None, False)
+            events += 1
+        for co, sold_co in co_sales:
+            revenue, estimated = _revenue(sold_co, co.get("price"), None, None)
+            buyer = r.get("buyer") if r.get("phase") == "close" else None
+            self._event(conn, {**dict(prev), "item": co["item"], "variant": co["variant"]}, "sale", ts,
+                        prev["last_seen"], sold_co, revenue, estimated, buyer=buyer)
             events += 1
         # Someone else's observation updates what the barrel holds; the owner stays the same.
         self._store(conn, place, r, signs, ts, created_at=prev["created_at"],
@@ -561,16 +584,18 @@ class ShopStore:
             history_after = existing["history_after"]
         conn.execute(
             "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
-            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known, "
+            "co_items_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
             "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
             "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
             "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
             "slots_json=excluded.slots_json, created_at=excluded.created_at, last_seen=excluded.last_seen, "
-            "history_after=excluded.history_after, payment_known=excluded.payment_known",
+            "history_after=excluded.history_after, payment_known=excluded.payment_known, "
+            "co_items_json=excluded.co_items_json",
             (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
              payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after,
-             int(r.get("payment") is not None)),
+             int(r.get("payment") is not None), r.get("co_items_json") or ""),
         )
 
     @staticmethod
@@ -773,7 +798,9 @@ class ShopStore:
             barrel_index = index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1)
             if barrel_index >= 0:
                 b = data["barrels"][barrel_index]
-                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) != (b["item"], b["variant"]):
+                products = {(b["item"], b["variant"])} | {
+                    (c["item"], c["variant"]) for c in json.loads(b["co_items_json"] or "[]")}
+                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) not in products:
                     barrel_index = -1
             history.append({
                 "ts": s["ts"], "barrel": barrel_index,
@@ -814,6 +841,11 @@ class ShopStore:
                 "soldOut": b["count"] <= 0, "lastSeen": b["last_seen"], "since": b["created_at"],
                 "sales": window_stats([h for h in history if h["barrel"] == i]),
             }
+            if b["co_items_json"]:
+                # Other products of this barrel at the same price ("Удача/Шёлк").
+                entry["coItems"] = [{"item": c["item"], "variant": c["variant"], "key": c["key"],
+                                     "count": c["count"], "price": c["price"]}
+                                    for c in json.loads(b["co_items_json"])]
             if b["owner_uuid"] != uuid:
                 # A linked account's barrel: shown and counted, but only its owner can remove it.
                 entry["owner"] = b["owner_name"]

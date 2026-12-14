@@ -1064,5 +1064,6 @@
   "ppltrades.friend.removed": "%s removed: you no longer see each other's barrels.",
   "ppltrades.friend.not_found": "%s is not on your list.",
   "ppltrades.friend.list": "Linked accounts: %s. Awaiting reply: %s.",
-  "ppltrades.shop.detail.owner": "Barrel of account %s"
+  "ppltrades.shop.detail.owner": "Barrel of account %s",
+  "ppltrades.shop.detail.co_item": "Also: %s — %s pcs · %s"
 }

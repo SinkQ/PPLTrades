@@ -72,3 +72,23 @@ def test_co_product_gets_price_and_listing_until_it_leaves(client: TestClient) -
     assert client.get("/v1/listings", params={"key": SILK}).json()["listings"] == []
     assert [lot["x"] for lot in client.get("/v1/listings", params={"key": FORTUNE}).json()["listings"]] == [10]
     assert SILK not in client.get("/v1/prices").json()["items"]
+
+
+def test_co_product_sales_count_in_market_stats(client: TestClient) -> None:
+    from app.market import estimate_sales
+
+    sign = ["Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"]
+
+    def seen(fortune: int, silk: int) -> dict:
+        r = books_report(sign, "minecraft:fortune=3", "minecraft:silk_touch=1")
+        r["candidates"] = [book("minecraft:fortune=3", fortune), book("minecraft:silk_touch=1", silk)]
+        return r
+
+    for fortune, silk, who in ((2, 3, "1" * 32), (2, 1, "2" * 32)):
+        resp = client.post("/v1/reports", headers=token(who, f"P{who[:4]}"), json=body(seen(fortune, silk)))
+        assert resp.status_code == 200, resp.text
+    rows = client.app.state.db.market_rows_since(0)
+    sales = estimate_sales(rows)
+    assert [(s.key, s.items, s.revenue) for s in sales] == [(SILK, 2, 6.0)]
+    # the item card of the co-product sees its barrel too
+    assert any(r.key == SILK for r in client.app.state.db.market_rows_since(0, "enchanted_book", "minecraft:silk_touch=1"))
