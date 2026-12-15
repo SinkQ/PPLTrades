@@ -878,6 +878,13 @@ public final class PpltradesConfigScreen extends Screen {
             }
             closePopup();
         }
+        // Route the wheel to the column under the cursor rather than to the first child that claims the point.
+        if (sidePreview != null && sidePreview.mouseScrolled(x, y, dx, dy)) {
+            return true;
+        }
+        if (list.mouseScrolled(x, y, dx, dy)) {
+            return true;
+        }
         return super.mouseScrolled(x, y, dx, dy);
     }
 

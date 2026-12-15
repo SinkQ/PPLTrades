@@ -217,6 +217,10 @@ public final class ConfigScreenValuesTest {
                     .bounds(list.left(), 0, 44, 20).build();
             list.controls(20, lastButton);
             list.relayout();
+            double cx = list.getX() + list.getWidth() / 2.0, cy = list.getY() + list.getHeight() / 2.0;
+            if (!list.mouseScrolled(cx, cy, 0, -1) || list.scrollAmount() <= 0) {
+                throw new AssertionError("The mouse wheel should scroll a list taller than its viewport");
+            }
             list.setScrollAmount(list.maxScrollAmount());
             if (list.getBottom() != layout.bottom() - 1
                     || lastButton.getBottom() > list.getBottom() || list.getBottom() - lastButton.getBottom() > 8) {
