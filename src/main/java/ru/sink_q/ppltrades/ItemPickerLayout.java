@@ -80,16 +80,29 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
 
     /** Labels give way to icons on narrow screens. */
     HeaderActions headerActions(int balanceWidth, int exchangeWidth, int barrelsWidth, int titleEnd) {
+        return headerActions(balanceWidth, exchangeWidth, barrelsWidth, titleEnd, true, true);
+    }
+
+    /** A hidden wallet or exchange button gets a zero-width rectangle and gives its slot to the others. */
+    HeaderActions headerActions(int balanceWidth, int exchangeWidth, int barrelsWidth, int titleEnd,
+                                boolean showWallet, boolean showExchange) {
         int right = panel.right() - 12;
-        int extra = right - titleEnd - 4 * CONTROL_HEIGHT - 5 * GAP;
-        int wallet = balanceWidth > 0 && extra >= balanceWidth + 8 ? CONTROL_HEIGHT + balanceWidth + 8 : CONTROL_HEIGHT;
-        extra -= wallet - CONTROL_HEIGHT;
-        int exchange = extra >= exchangeWidth - CONTROL_HEIGHT ? exchangeWidth : CONTROL_HEIGHT;
-        extra -= exchange - CONTROL_HEIGHT;
+        int shown = 2 + (showWallet ? 1 : 0) + (showExchange ? 1 : 0);
+        int extra = right - titleEnd - shown * CONTROL_HEIGHT - (shown + 1) * GAP;
+        int wallet = 0;
+        if (showWallet) {
+            wallet = balanceWidth > 0 && extra >= balanceWidth + 8 ? CONTROL_HEIGHT + balanceWidth + 8 : CONTROL_HEIGHT;
+            extra -= wallet - CONTROL_HEIGHT;
+        }
+        int exchange = 0;
+        if (showExchange) {
+            exchange = extra >= exchangeWidth - CONTROL_HEIGHT ? exchangeWidth : CONTROL_HEIGHT;
+            extra -= exchange - CONTROL_HEIGHT;
+        }
         int barrels = extra >= barrelsWidth - CONTROL_HEIGHT ? barrelsWidth : CONTROL_HEIGHT;
         Rect b = new Rect(right - barrels, close.y(), barrels, CONTROL_HEIGHT);
-        Rect e = new Rect(b.x() - GAP - exchange, close.y(), exchange, CONTROL_HEIGHT);
-        Rect w = new Rect(e.x() - GAP - wallet, close.y(), wallet, CONTROL_HEIGHT);
+        Rect e = new Rect(showExchange ? b.x() - GAP - exchange : b.x(), close.y(), exchange, CONTROL_HEIGHT);
+        Rect w = new Rect(showWallet ? e.x() - GAP - wallet : e.x(), close.y(), wallet, CONTROL_HEIGHT);
         Rect s = new Rect(w.x() - GAP - CONTROL_HEIGHT, close.y(), CONTROL_HEIGHT, CONTROL_HEIGHT);
         return new HeaderActions(s, w, e, b);
     }

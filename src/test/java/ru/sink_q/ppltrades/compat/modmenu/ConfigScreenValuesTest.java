@@ -14,6 +14,10 @@ import static ru.sink_q.ppltrades.compat.modmenu.ConfigDraft.*;
 
 public final class ConfigScreenValuesTest {
     public static void main(String[] args) {
+        var upgraded = new com.google.gson.Gson().fromJson("{\"showPrices\": true}", PpltradesConfig.class);
+        if (!upgraded.exchangeEnabled || !upgraded.walletEnabled) {
+            throw new AssertionError("A config saved before the exchange and wallet switches should keep both on");
+        }
         for (String url : List.of("", "   ", " https://example.org:8443/api/ ", "https://localhost:8080",
                 "https://example.org:65535")) {
             if (!validUrl(url)) {
@@ -68,7 +72,7 @@ public final class ConfigScreenValuesTest {
         config.signSearchAliases = aliases;
         config.uploadMapPreviews = false;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 44 || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 46 || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
@@ -125,7 +129,7 @@ public final class ConfigScreenValuesTest {
                 Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "search_key_hints",
                         "category_beam", "category_beam_sound", "aliases"),
                 Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
-                        "shop_notifications", "shop_undercut_alerts"),
+                        "shop_notifications", "shop_undercut_alerts", "exchange_enabled", "wallet_enabled"),
                 Tab.DEALS, List.of("deal_hints", "deal_panel_style"));
         expected.forEach((tab, keys) -> {
             var actual = SETTINGS.stream().filter(setting -> setting.tab() == tab).map(Setting::key).toList();

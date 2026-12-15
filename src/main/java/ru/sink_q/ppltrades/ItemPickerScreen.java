@@ -133,7 +133,7 @@ public final class ItemPickerScreen extends Screen {
         addButton(layout.close(), closeLabel, Control.CLOSE, null, this::onClose).setTooltip(Tooltip.create(closeLabel));
         Component barrelsLabel = text("my_barrels");
         Component exchangeLabel = text("exchange");
-        exchangeBalance = ExchangeScreen.entryBalance();
+        exchangeBalance = walletShown() ? ExchangeScreen.entryBalance() : "—";
         var actions = headerActions();
         barrels = addButton(actions.barrels(),
                 barrelsLabel, Control.BARRELS, null,
@@ -141,7 +141,7 @@ public final class ItemPickerScreen extends Screen {
         barrels.setTooltip(Tooltip.create(Component.translatable("ppltrades.picker.my_barrels.tooltip",
                 ru.sink_q.ppltrades.shop.ShopScreen.keyName())));
         exchange = addButton(actions.exchange(), exchangeLabel, Control.EXCHANGE, null, () -> {
-            if (exchange.active && ExchangeScreen.entryOpen()) minecraft.gui.setScreen(new ExchangeScreen(this));
+            if (exchangeShown() && exchange.active && ExchangeScreen.entryOpen()) minecraft.gui.setScreen(new ExchangeScreen(this));
         });
         wallet = addButton(actions.wallet(), Component.translatable("ppltrades.spot.wallet"), Control.WALLET, null,
                 () -> minecraft.gui.setScreen(new ExchangeWalletScreen(this)));
@@ -274,12 +274,29 @@ public final class ItemPickerScreen extends Screen {
     private ItemPickerLayout.HeaderActions headerActions() {
         int numberWidth = "0".equals(exchangeBalance) || "—".equals(exchangeBalance) ? 0 : font.width(exchangeBalance);
         return layout.headerActions(numberWidth, font.width(text("exchange")) + 30, font.width(text("my_barrels")) + 30,
-                titleX() + font.width(title));
+                titleX() + font.width(title), walletShown(), exchangeShown());
+    }
+
+    private static boolean exchangeShown() {
+        return PpltradesConfig.get().exchangeEnabled;
+    }
+
+    private static boolean walletShown() {
+        return PpltradesConfig.get().walletEnabled;
+    }
+
+    /** Both buttons switched off: the picker must not poll the exchange at all. */
+    private static boolean exchangeEntryShown() {
+        return exchangeShown() || walletShown();
     }
 
     private void updateExchangeButton() {
-        exchange.active = ExchangeScreen.entryOpen();
-        exchangeBalance = ExchangeScreen.entryBalance();
+        // entryOpen also refreshes the wallet balance, so it runs whenever either button is shown.
+        boolean open = exchangeEntryShown() && ExchangeScreen.entryOpen();
+        exchange.active = exchangeShown() && open;
+        exchangeBalance = walletShown() ? ExchangeScreen.entryBalance() : "—";
+        exchange.visible = exchangeShown();
+        wallet.visible = walletShown();
         var actions = headerActions();
         settings.placeHeader(actions.settings());
         wallet.placeHeader(actions.wallet());
@@ -293,8 +310,12 @@ public final class ItemPickerScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
-        if (exchange.active != ExchangeScreen.entryOpen() || !ExchangeScreen.entryBalance().equals(exchangeBalance)) {
-            updateExchangeButton();
+        if (exchangeEntryShown()) {
+            boolean open = ExchangeScreen.entryOpen(); // throttled; keeps the wallet balance from expiring
+            if (exchange.active != (exchangeShown() && open)
+                    || walletShown() && !ExchangeScreen.entryBalance().equals(exchangeBalance)) {
+                updateExchangeButton();
+            }
         }
         Set<String> snapshot = PriceApi.priceKeys();
         if (snapshot != priceKeys) {
