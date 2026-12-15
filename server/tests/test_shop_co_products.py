@@ -29,3 +29,17 @@ def test_co_product_listed_and_its_sales_counted(client: TestClient) -> None:
     assert entry["coItems"][0]["count"] == 1
     assert entry["sales"]["week"]["quantity"] == 2 and entry["sales"]["week"]["revenue"] == 6.0
     assert data["totals"]["week"]["quantity"] == 2
+
+
+def test_co_product_sales_count_when_it_becomes_main_item(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", books(2, 3))
+
+    # Fortune is gone; Silk Touch is now the primary resolved item, with two sold since the prior view.
+    send(client, BUYER, "Buyer_1", books(0, 1))
+
+    data = shop(client)
+    entry = data["barrels"][0]
+    assert entry["variant"] == "minecraft:silk_touch=1" and entry["count"] == 1
+    assert entry["sales"]["week"]["quantity"] == 2
+    assert entry["sales"]["week"]["revenue"] == 6.0
+    assert data["totals"]["week"]["quantity"] == 2

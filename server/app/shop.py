@@ -507,7 +507,7 @@ class ShopStore:
                     held[pair] = held.get(pair, 0) + int(c.get("count", 0))
             for co in json.loads(prev["co_items_json"]):
                 sold_co = co["count"] - held.get((co["item"], co["variant"]), 0)
-                if sold_co > 0 and (co["item"], co["variant"]) != (r["item"], r["variant"]):
+                if sold_co > 0:
                     co_sales.append((co, sold_co))
         same_product = (r["item"], r["variant"]) == (prev["item"], prev["variant"])
         sold_out_now = _sold_out(r["item"], r["variant"])
@@ -530,12 +530,6 @@ class ShopStore:
         if was_stocked and sold_out_now:
             self._event(conn, prev, "sold_out", ts, prev["last_seen"], 0, None, False)
             events += 1
-        for co, sold_co in co_sales:
-            revenue, estimated = _revenue(sold_co, co.get("price"), None, None)
-            buyer = r.get("buyer") if r.get("phase") == "close" else None
-            self._event(conn, {**dict(prev), "item": co["item"], "variant": co["variant"]}, "sale", ts,
-                        prev["last_seen"], sold_co, revenue, estimated, buyer=buyer)
-            events += 1
         # Someone else's observation updates what the barrel holds; the owner stays the same.
         self._store(conn, place, r, signs, ts, created_at=prev["created_at"],
                     owner_uuid=prev["owner_uuid"], owner_name=prev["owner_name"],
@@ -543,6 +537,14 @@ class ShopStore:
                     keep_slots=prev["slots_json"] if r.get("slots_json") is None else None,
                     keep_item=(prev["item"], prev["variant"], prev["max_stack"], prev["price_per_item"])
                     if sold_out_now else None)
+        # A co-product can become the newly resolved primary item. Store that product boundary first
+        # so the sale is included in its new history instead of being hidden by history_after.
+        for co, sold_co in co_sales:
+            revenue, estimated = _revenue(sold_co, co.get("price"), None, None)
+            buyer = r.get("buyer") if r.get("phase") == "close" else None
+            self._event(conn, {**dict(prev), "item": co["item"], "variant": co["variant"]}, "sale", ts,
+                        prev["last_seen"], sold_co, revenue, estimated, buyer=buyer)
+            events += 1
         return events
 
     @staticmethod
