@@ -1057,5 +1057,18 @@
   "ppltrades.spot.receipt.heading": "Last order #%1$s · %2$s",
   "ppltrades.spot.holding.row": "%1$s · available %2$s · reserved %3$s",
   "ppltrades.spot.holdings.empty": "No spot holdings.",
-  "ppltrades.spot.cancel.hint": "Select an open order row, then cancel that exact order."
+  "ppltrades.spot.cancel.hint": "Select an open order row, then cancel that exact order.",
+  "ppltrades.friend.invalid": "A nickname is 3–16 characters: Latin letters, digits, _.",
+  "ppltrades.friend.auth": "The PPLTrades server has not verified this account yet. Try again later.",
+  "ppltrades.friend.retry_later": "Too many requests, try again in a minute.",
+  "ppltrades.friend.failed": "Could not reach the PPLTrades server.",
+  "ppltrades.friend.linked": "Accounts linked: My barrels now also shows the barrels of %s.",
+  "ppltrades.friend.pending": "Request sent. To link the accounts, %1$s must also run /ppltrades friend add %2$s",
+  "ppltrades.friend.self": "You cannot add yourself.",
+  "ppltrades.friend.limit": "Limit reached: at most 10 requests. Remove some with /ppltrades friend remove <nick>.",
+  "ppltrades.friend.removed": "%s removed: you no longer see each other's barrels.",
+  "ppltrades.friend.not_found": "%s is not on your list.",
+  "ppltrades.friend.list": "Linked accounts: %s. Awaiting reply: %s.",
+  "ppltrades.shop.detail.owner": "Barrel of account %s",
+  "ppltrades.shop.detail.co_item": "Also: %s — %s pcs · %s"
 }

@@ -43,7 +43,7 @@ from .avatars import BROWSER_TTL_SECONDS, NEGATIVE_TTL_SECONDS, AvatarOverloaded
 from .auth import ChallengeStore, Identity, derive_session_server_id, issue_token, verify_token
 from .comment_moderation import contains_blocked_word
 from .config import Settings
-from .db import Database
+from .db import Database, co_items_json
 from .market import NICK_RE, key_analysis, market_stats
 from .players import PROFILE_LOOKBACK, build_profiles, profile_details
 from .matching import EMPTY_ITEM, resolve_offer
@@ -311,6 +311,12 @@ class ShopAckIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     upTo: int = Field(ge=0, le=2**63 - 1)
+
+
+class ShopFriendIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(pattern=r"^[A-Za-z0-9_]{3,16}$")
 
 
 class ShopBarrelIn(BaseModel):
@@ -1256,6 +1262,7 @@ def create_app(
                 "x": r.x, "y": r.y, "z": r.z,
                 "item": item, "variant": variant, "count": count, "max_stack": max_stack,
                 "candidates_json": json.dumps(candidates, ensure_ascii=False) if candidates else "",
+                "co_items_json": co_items_json(candidates, r.signs, item, variant, price),
                 "distinct_items": r.distinctItems,
                 "signs_json": json.dumps(r.signs, ensure_ascii=False),
                 "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
@@ -1365,7 +1372,19 @@ def create_app(
 
     @app.get("/v1/shop")
     def shop_overview(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
-        return shop_store.overview(ident.uuid)
+        return shop_store.overview(ident.uuid, name=ident.name)
+
+    @app.get("/v1/shop/friends")
+    def shop_friends(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.friends(ident.uuid, ident.name)
+
+    @app.post("/v1/shop/friends/add")
+    def shop_friend_add(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.add_friend(ident.uuid, ident.name, body.name)
+
+    @app.post("/v1/shop/friends/remove")
+    def shop_friend_remove(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.remove_friend(ident.uuid, ident.name, body.name)
 
     @app.get("/v1/shop/events")
     def shop_events(

@@ -433,3 +433,18 @@ def test_plain_title_with_the_item_name_keeps_its_price() -> None:
     bones = c("bone", 832)
     _, variant, _, _, price, error = resolve_offer([bones], [["Кости", "64 шт - 7 алм", "", "Maharishi_F"]], bones)
     assert variant == "" and error is None and price is not None
+
+
+def test_music_disc_song_on_sign_picks_that_record() -> None:
+    from app.matching import resolve_offer
+
+    discs = [{"item": f"music_disc_{song}", "variant": "", "count": 1, "maxStack": 1}
+             for song in ("cat", "pigstep", "lava_chicken")]
+    for sign, expected in ((["Пластинка", "Pigstep", "10 аб", ""], "music_disc_pigstep"),
+                           (["Pigstep", "Пластинка", "10 аб", ""], "music_disc_pigstep"),
+                           (["Пластинка Cat", "1 шт - 5 алм", "", ""], "music_disc_cat"),
+                           (["Пластинка", "Lava Chicken", "5 алм", ""], "music_disc_lava_chicken")):
+        item, _, _, _, price, error = resolve_offer(discs, [sign], discs[0])
+        assert (item, error) == (expected, None) and price is not None, sign
+    # a bare "Пластинка" over several records does not say which one is sold
+    assert resolve_offer(discs, [["Пластинка", "1 шт - 5 алм", "", ""]], discs[0])[4] is None
