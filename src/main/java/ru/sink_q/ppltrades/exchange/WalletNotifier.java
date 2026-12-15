@@ -88,7 +88,8 @@ public final class WalletNotifier {
     }
 
     public static void tick(Minecraft mc) {
-        if (mc.player == null || !PpltradesConfig.get().shopNotifications || now() < next
+        if (mc.player == null || !PpltradesConfig.get().shopNotifications || !PpltradesConfig.get().walletEnabled
+                || now() < next
                 || mc.gui.screen() instanceof ExchangeWalletScreen) return;
         String origin = PriceApi.spotPilotOrigin();
         next = now() + 120_000;
