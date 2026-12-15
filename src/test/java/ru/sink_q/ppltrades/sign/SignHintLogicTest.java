@@ -58,6 +58,8 @@ public final class SignHintLogicTest {
                         && !SignHintPanel.blankSign(new String[]{"", "", "Цена по договорённости", ""}),
                 "whole-sign fill is available only when there is no existing text");
         offer(List.of("Незеритовый", "слиток", "1 шт. - 32 алм", "fxshame"), 2, 1, Unit.PIECE, 32, Currency.DIAMOND, Form.FULL);
+        offer(List.of("Глубинносланцев", "угольная руда", "1 шт. - 1 а.б.", "_BuboBubo_"), 2, 1, Unit.PIECE, 1,
+                Currency.BLOCK, Form.FULL);
         offer(List.of("Незерит", "1ШТ - 42 алм", "", "Nedsy"), 1, 1, Unit.PIECE, 42, Currency.DIAMOND, Form.FULL);
         offer(List.of("Незерит", "Незеритовый", "42алм/шт.", "MrCubicko"), 2, 1, Unit.PIECE, 42, Currency.DIAMOND, Form.FULL);
         offer(List.of("Незерит слитки", "1шт = 50алм", "", "Fairakey"), 1, 1, Unit.PIECE, 50, Currency.DIAMOND, Form.FULL);
