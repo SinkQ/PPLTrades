@@ -345,22 +345,27 @@ final class ItemCommentsPane {
         return new Scroll(ItemInfoLayout.scrollContent(pane), 24 + noticeLines.size() * lineStep(), noticeScroll);
     }
 
+    Scroll currentScroll() {
+        if (!visible || key == null) return null;
+        return Notice.confirmed ? feedScroll() : noticeScroll();
+    }
+
+    void setOffset(int value) {
+        if (Notice.confirmed) scroll = value;
+        else noticeScroll = value;
+    }
+
     boolean mouseScrolled(double x, double y, double delta) {
         if (!visible || key == null || delta == 0) {
             return false;
         }
-        boolean feed = Notice.confirmed;
-        Scroll view = feed ? feedScroll() : noticeScroll();
-        if (!view.clip().contains(x, y)) {
+        Scroll view = currentScroll();
+        if (!view.clip().contains(x, y) && !view.track().contains(x, y)) {
             return false;
         }
         int step = Math.min(25, Math.max(1, view.clip().height() - 2));
         int next = Math.clamp(view.offset() - (int) Math.signum(delta) * step, 0, view.limit());
-        if (feed) {
-            scroll = next;
-        } else {
-            noticeScroll = next;
-        }
+        setOffset(next);
         return true;
     }
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable, NamedTuple
 
 MAX_UPDATE_ROWS = 50_000
@@ -20,6 +23,29 @@ WINDOWS: dict[str, int] = {"hour": 3600, "day": 86400, "week": 604800}
 
 # Валюта сервера: в бочках-магазинах это оплата покупателей, а не товар — в статистику не идёт.
 CURRENCY_ITEMS = frozenset({"diamond", "diamond_block"})
+NICK_RE = re.compile(r"[A-Za-z0-9_]{3,16}")
+
+
+def seller_from_signs(signs: Iterable[Iterable[str]]) -> str | None:
+    """The LAST sign line that is entirely a Minecraft username."""
+    found = None
+    for sign in signs:
+        for line in sign:
+            text = str(line).strip()
+            if NICK_RE.fullmatch(text):
+                found = text
+    return found
+
+
+@lru_cache(maxsize=65536)
+def seller_of(signs_json: str) -> str | None:
+    try:
+        signs = json.loads(signs_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(signs, list):
+        return None
+    return seller_from_signs(s for s in signs if isinstance(s, list))
 
 
 class PriceRow(NamedTuple):
@@ -71,6 +97,7 @@ class _Listing:
     price: float
     reporters: set[str]
     last_ts: int
+    seller: str | None
 
 
 def round_sig(value: float, digits: int = 6) -> float:
@@ -80,10 +107,12 @@ def round_sig(value: float, digits: int = 6) -> float:
 def _listings(rows: list[PriceRow]) -> list[_Listing]:
     # Latest price per (listing, reporter); rows are processed in ts order.
     latest: dict[tuple, dict[str, tuple[int, float]]] = defaultdict(dict)
+    states = {}
     for row in sorted(rows, key=lambda r: r.ts):
         if not row.sample:
             continue
         key = (row.dimension, row.x, row.y, row.z, row.item)
+        states[key] = row.state
         latest[key][row.uuid] = (row.ts, row.price)  # type: ignore[assignment]
     result = []
     for key, per_reporter in latest.items():
@@ -94,6 +123,7 @@ def _listings(rows: list[PriceRow]) -> list[_Listing]:
                 price=statistics.median(prices),
                 reporters=set(per_reporter),
                 last_ts=max(ts for ts, _ in per_reporter.values()),
+                seller=seller_of(states[key]),
             )
         )
     return result
@@ -113,17 +143,46 @@ def _apply_solo_cap(listings: list[_Listing], max_solo: int) -> list[_Listing]:
     return kept
 
 
-def _summarize(samples: list[float], outlier_factor: float) -> dict | None:
-    if len(samples) >= 3:
-        m = statistics.median(samples)
-        samples = [p for p in samples if m / outlier_factor <= p <= m * outlier_factor]
-    if not samples:
+def _price_votes(listings: list[_Listing]) -> list[float]:
+    """One typical price per seller. Collapse groups seen solely by the same account."""
+    sellers: dict[str | int, list[_Listing]] = defaultdict(list)
+    for index, lot in enumerate(listings):
+        sellers[lot.seller.casefold() if lot.seller else index].append(lot)
+    votes = []
+    solo: dict[str, list[float]] = defaultdict(list)
+    for group in sellers.values():
+        price = statistics.median(lot.price for lot in group)
+        witnesses = {uuid for lot in group for uuid in lot.reporters}
+        if len(witnesses) == 1:
+            solo[next(iter(witnesses))].append(price)
+        else:
+            votes.append(price)
+    votes.extend(statistics.median(prices) for prices in solo.values())
+    return votes
+
+
+def _summarize(listings: list[_Listing], outlier_factor: float, *, include_sources: bool = False) -> dict | None:
+    if not listings:
         return None
+    votes = _price_votes(listings)
+    # Two independent prices cannot establish which side is the outlier.
+    # Repeating one of them must not turn a two-way split into a majority.
+    if len(listings) >= 3 and len(votes) != 2:
+        m = statistics.median(votes)
+        kept = [lot for lot in listings if m / outlier_factor <= lot.price <= m * outlier_factor]
+        if not kept:
+            return None
+        if len(kept) != len(listings):
+            votes = _price_votes(kept)
+            listings = kept
+    # Counts, arithmetic mean and minimum still describe the surviving physical lots.
+    samples = [lot.price for lot in listings]
     return {
         "min": round_sig(min(samples)),
         "avg": round_sig(statistics.fmean(samples)),
-        "median": round_sig(statistics.median(samples)),
+        "median": round_sig(statistics.median(votes)),
         "n": len(samples),
+        **({"sources": len(votes)} if include_sources else {}),
     }
 
 
@@ -133,15 +192,16 @@ def window_stats(
     min_reporters: int,
     max_solo: int,
     outlier_factor: float,
+    include_sources: bool = False,
 ) -> dict[str, dict]:
     listings = [lst for lst in _listings(rows) if len(lst.reporters) >= min_reporters]
     listings = _apply_solo_cap(listings, max_solo)
-    by_item: dict[str, list[float]] = defaultdict(list)
+    by_item: dict[str, list[_Listing]] = defaultdict(list)
     for listing in listings:
-        by_item[listing.item].append(listing.price)
+        by_item[listing.item].append(listing)
     out = {}
     for item, samples in by_item.items():
-        summary = _summarize(samples, outlier_factor)
+        summary = _summarize(samples, outlier_factor, include_sources=include_sources)
         if summary is not None:
             out[item] = summary
     return out
@@ -270,7 +330,7 @@ def history_updates(
     def contribution_key(listing: _Listing | None) -> tuple | None:
         if listing is None:
             return None
-        return listing.item, listing.price, frozenset(listing.reporters), listing.last_ts
+        return listing.item, listing.price, frozenset(listing.reporters), listing.last_ts, listing.seller
 
     def summarize() -> dict | None:
         spend(len(per_barrel))
@@ -279,7 +339,7 @@ def history_updates(
             for barrel in sorted(per_barrel, key=per_barrel_order.__getitem__)
         ]
         listings = _apply_solo_cap(ordered_listings, max_solo)
-        return _summarize([listing.price for listing in listings], outlier_factor)
+        return _summarize(listings, outlier_factor)
 
     # Seed from observations already active at the left boundary. Without this, a history with no
     # arrival exactly at `start` would incorrectly show an empty boundary point.
@@ -389,6 +449,7 @@ def compute_stats(
                 min_reporters=min_reporters,
                 max_solo=max_solo,
                 outlier_factor=outlier_factor,
+                include_sources=True,
             )
             for item, summary in per_item.items():
                 items[item][key] = summary

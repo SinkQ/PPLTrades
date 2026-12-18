@@ -20,7 +20,7 @@ from .db import Database
 from .market import Barrel, is_hidden_market_item
 from .matching import MIN_SCORE, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT, _label, _sign_titles, _words, resolve_offer, score
 from .observations import admit_receipt, advance_public, place_of, record_outcome, reserve_order
-from .parser import parse_actual_offer, shulker_size
+from .parser import has_rental_sign, parse_actual_offer, shulker_size
 
 # A trading zone holds a few thousand barrels; a scan resends a barrel only when its text changes
 # (or after several hours), so these limits leave a wide margin and stay apart from /v1/reports.
@@ -124,6 +124,8 @@ class SignScanStore:
         out = []
         for dimension, world, x, y, z, price, max_stack, signs_json, ts in rows:
             signs = json.loads(signs_json)
+            if has_rental_sign(signs):
+                continue
             listing: dict[str, Any] = {
                 "dimension": dimension, "x": x, "y": y, "z": z, "price": price, "maxStack": max_stack,
                 "signs": signs, "lastSeen": ts, "stockUnknown": True,

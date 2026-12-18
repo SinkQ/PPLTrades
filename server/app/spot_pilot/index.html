@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PPLTrades — закрытый тест биржи</title>
+  <link rel="stylesheet" href="/v1/exchange/pilot.css">
+  <script type="module" src="/v1/exchange/pilot.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <p class="badge">PPLTrades · Закрытый тест</p>
+    <h1>Биржа автоматов</h1>
+    <p>Спот на реальные алмазы из хранилища. Без займов, плеча и шортов.</p>
+  </header>
+  <section id="signed-out" hidden>
+    <h2>Вход</h2>
+    <p id="mc-instructions" hidden></p>
+    <form id="mc-login" hidden>
+      <label>Одноразовый код с Minecraft-сервера
+        <input id="mc-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="off">
+      </label>
+      <button>Войти</button>
+    </form>
+    <form id="pairing">
+      <label>Ник Minecraft
+        <input id="nickname" pattern="[A-Za-z0-9_]{3,16}" maxlength="16" required autocomplete="username">
+      </label>
+      <button>Получить команду для мода</button>
+    </form>
+    <p id="pairing-command" hidden></p>
+  </section>
+  <section id="signed-in" hidden>
+    <p id="identity"></p>
+    <button id="logout" type="button">Выйти</button>
+    <p id="balances"></p>
+    <p>Пополнение и возврат алмазов в хранилище проводит администратор.</p>
+  </section>
+  <section>
+    <label>Компания <select id="instrument" aria-label="Компания" disabled></select></label>
+    <p id="market-status"></p>
+    <div class="columns">
+      <div>
+        <h2>Покупают</h2>
+        <table><thead><tr><th>Алмазов / акция</th><th>Акций</th></tr></thead><tbody id="bids"></tbody></table>
+      </div>
+      <div>
+        <h2>Продают</h2>
+        <table><thead><tr><th>Алмазов / акция</th><th>Акций</th></tr></thead><tbody id="asks"></tbody></table>
+      </div>
+    </div>
+  </section>
+  <section id="trade" hidden>
+    <h2>Новая заявка</h2>
+    <form id="order">
+      <label>Сторона <select id="side"><option value="buy">Купить</option><option value="sell">Продать</option></select></label>
+      <label>Тип <select id="type"><option value="limit">Лимитная</option><option value="market">Рыночная</option></select></label>
+      <label>Акций <input id="quantity" inputmode="numeric" pattern="[0-9]+" maxlength="10" value="1" required></label>
+      <label id="price-field">Цена за акцию, в алмазах
+        <input id="price" inputmode="decimal" pattern="[0-9]+([.,][0-9]{1,2})?" maxlength="12" required>
+      </label>
+      <label id="slippage-field" hidden>Допуск к лучшей цене, % (максимум 5)
+        <input id="slippage" inputmode="decimal" pattern="[0-9]+([.,][0-9]{1,2})?" maxlength="4" value="1" disabled>
+      </label>
+      <button id="submit-order" disabled>Проверить и отправить</button>
+    </form>
+    <div id="pending" hidden>
+      <p>Не удалось подтвердить результат отправки. Проверьте заявки и сделки либо повторите ту же отправку.</p>
+      <button id="retry" type="button">Повторить с тем же номером заявки</button>
+      <button id="discard" type="button">Убрать из очереди сайта (не отменяет заявку)</button>
+    </div>
+    <h2>Открытые заявки по компании</h2>
+    <ul id="orders"></ul>
+    <button id="order-history" type="button">Загрузить мои последние заявки</button>
+    <ul id="history"></ul>
+  </section>
+  <section>
+    <h2>Последние сделки</h2>
+    <table><thead><tr><th>Время</th><th>Алмазов / акция</th><th>Акций</th></tr></thead><tbody id="trades"></tbody></table>
+  </section>
+  <p id="notice" role="status" aria-live="polite"></p>
+</main>
+</body>
+</html>

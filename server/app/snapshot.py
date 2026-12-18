@@ -32,6 +32,10 @@ def main() -> None:
             dst = sqlite3.connect(out)
             try:
                 src.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise RuntimeError("snapshot failed SQLite quick_check")
+                if dst.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise RuntimeError("snapshot contains broken foreign keys")
             finally:
                 dst.close()
         except Exception:

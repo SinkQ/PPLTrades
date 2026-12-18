@@ -40,7 +40,9 @@ public final class SignListings {
         for (int i = 0; i < Math.min(array.size(), MAX); i++) {
             if (array.get(i) instanceof JsonObject l) {
                 try {
-                    out.add(entry(l, nowSeconds));
+                    if (!ListingJson.isRental(l)) {
+                        out.add(entry(l, nowSeconds));
+                    }
                 } catch (IllegalArgumentException ignored) {
                     // битая запись не мешает остальным
                 }

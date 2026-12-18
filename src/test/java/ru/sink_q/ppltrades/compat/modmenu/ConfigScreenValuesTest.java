@@ -1,11 +1,15 @@
 package ru.sink_q.ppltrades.compat.modmenu;
 
+import com.google.gson.JsonParser;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeEditBox;
 
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -15,8 +19,9 @@ import static ru.sink_q.ppltrades.compat.modmenu.ConfigDraft.*;
 public final class ConfigScreenValuesTest {
     public static void main(String[] args) {
         var upgraded = new com.google.gson.Gson().fromJson("{\"showPrices\": true}", PpltradesConfig.class);
-        if (!upgraded.exchangeEnabled || !upgraded.walletEnabled) {
-            throw new AssertionError("A config saved before the exchange and wallet switches should keep both on");
+        if (!upgraded.exchangeEnabled || !upgraded.walletEnabled
+                || upgraded.searchCommandHandler != PpltradesConfig.SearchCommandHandler.AUTO) {
+            throw new AssertionError("Old config fields should retain their defaults when missing");
         }
         for (String url : List.of("", "   ", " https://example.org:8443/api/ ", "https://localhost:8080",
                 "https://example.org:65535")) {
@@ -117,6 +122,7 @@ public final class ConfigScreenValuesTest {
         verifyPreview(draft, config);
         verifyLegacyNetworkValues();
         verifyBarrelTabs();
+        verifySearchCommandHandlerChoice();
         verifyViewport();
         verifyHeaderLayout();
         verifySettingAlignment();
@@ -139,6 +145,38 @@ public final class ConfigScreenValuesTest {
         });
         if (!PpltradesConfigScreen.Layout.forScreen(854, 240, 110, false).narrow()) {
             throw new AssertionError("A short, wide window must use the tab dropdown to fit all categories");
+        }
+    }
+
+    private static void verifySearchCommandHandlerChoice() {
+        var setting = SETTINGS.stream().filter(candidate -> candidate.key().equals("search_command_handler"))
+                .findFirst().orElseThrow();
+        if (!setting.choices().equals(List.of(PpltradesConfig.SearchCommandHandler.values()))
+                || !defaultLabelKey(setting).equals("ppltrades.config.search_command_handler.auto")) {
+            throw new AssertionError("AUTO is not exposed as a localized F7 handler choice");
+        }
+        checkTranslation("ru_ru.json", "Авто");
+        checkTranslation("en_us.json", "Auto");
+    }
+
+    private static <T> String defaultLabelKey(ConfigDraft.Setting<T> setting) {
+        T value = setting.read().apply(new PpltradesConfig());
+        return ((TranslatableContents) setting.label().apply(value).getContents()).getKey();
+    }
+
+    private static void checkTranslation(String locale, String expected) {
+        String key = "ppltrades.config.search_command_handler.auto";
+        try (var resource = ConfigScreenValuesTest.class.getResourceAsStream("/assets/ppltrades/lang/" + locale)) {
+            if (resource == null) {
+                throw new AssertionError("Missing locale resource " + locale);
+            }
+            String actual = JsonParser.parseReader(new InputStreamReader(resource, StandardCharsets.UTF_8))
+                    .getAsJsonObject().get(key).getAsString();
+            if (!expected.equals(actual)) {
+                throw new AssertionError("Wrong " + locale + " label for AUTO: " + actual);
+            }
+        } catch (IOException failure) {
+            throw new AssertionError("Could not read " + locale, failure);
         }
     }
 

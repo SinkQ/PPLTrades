@@ -56,7 +56,7 @@ public final class ItemInfoScreen extends Screen {
     private static final Component HISTORY = text("history");
     private static final Component MARKET = text("market");
     private static final int MARKET_ROWS = 4;
-    private static final List<Component> TAB_LABELS = List.of(PRICES, Component.translatable("ppltrades.comments.lots"),
+    private static final List<Component> TAB_LABELS = List.of(Component.translatable("ppltrades.comments.lots"),
             Component.translatable("ppltrades.comments.tab"), text("sell.tab"));
     private static final List<Component> LOT_LABELS = List.of(text("col.price"), text("col.count"), text("col.coords"),
             text("col.seller"), text("col.sign"), text("col.age"));
@@ -78,8 +78,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     static final class ViewState {
-        private Section section;
-        private Section work = Section.LOTS;
+        private Section section = Section.LOTS;
         Range range = Range.WEEK;
         /** За штуку, за стак или за шалкер (не AUTO). */
         PpltradesConfig.PriceUnit unit;
@@ -90,21 +89,12 @@ public final class ItemInfoScreen extends Screen {
             this.currency = currency;
         }
 
-        void open(ItemInfoLayout layout) {
-            if (section == null) {
-                select(layout.compact() ? Section.PRICES : Section.LOTS);
-            }
-        }
-
-        Section active(ItemInfoLayout layout) {
-            return layout.compact() ? section : work;
+        Section active() {
+            return section;
         }
 
         void select(Section section) {
             this.section = section;
-            if (section != Section.PRICES) {
-                work = section;
-            }
         }
     }
 
@@ -141,11 +131,17 @@ public final class ItemInfoScreen extends Screen {
     private final Map<Section, TradeScreenButton> tabButtons = new EnumMap<>(Section.class);
     private List<Listing> listings;
     private boolean listingsRequested, listingsFailed, listingsPartial;
+    private boolean rentalListings;
+    private Long saleStock;
     private ItemInfoMarket.Stats market;
     private boolean marketRequested, marketFailed;
     private int lotOffset, priceOffset, sellOffset;
     private double sellSlider = PriceAdvisor.OPTIMAL_AT;
+    private SellFilterScreen.Filter sellFilter = SellFilterScreen.Filter.ALL;
+    private List<PriceAdvisor.Lot> competitors = List.of();
+    private TradeScreenButton filterButton;
     private boolean sellDragging;
+    private java.util.function.DoubleConsumer scrollDrag;
     private ItemInfoLayout layout;
     private Component metadata;
     private int[] lotWidths;
@@ -198,8 +194,8 @@ public final class ItemInfoScreen extends Screen {
         layout = ItemInfoLayout.fit(width, height, new Metrics(font.lineHeight,
                 Math.max(font.width(title), font.width(metadata)), searchWidth, siteWidth,
                 ItemInfoPrices.preferredWidth(font::width), lotMinimum(), TAB_LABELS.stream().mapToInt(this::buttonWidth).toArray()));
-        view.open(layout);
         sellDragging = false;
+        scrollDrag = null;
         priceTable = null;
 
         addButton(Component.translatable("gui.back"), null, ButtonStyle.CLOSE, this::onClose).place(layout.close(), true);
@@ -245,6 +241,8 @@ public final class ItemInfoScreen extends Screen {
             }));
         }
         copyButton = addButton(text("sell.copy"), text("sell.copy.tooltip"), ButtonStyle.PRIMARY, this::copySellLine);
+        filterButton = addButton(text("sell.filter.button"), text("sell.filter.tip"), ButtonStyle.STANDARD,
+                () -> openSearchFilters(this));
         retryLotsButton = addButton(text("retry_lots"), null, ButtonStyle.STANDARD, this::loadListings);
         comments.init(font, this::addRenderableWidget);
         updateTabs();
@@ -269,9 +267,10 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private void updateTabs() {
-        Section active = view.active(layout);
+        Section active = view.active();
         tabButtons.forEach((tab, button) -> button.selected = tab == active);
         sellDragging = false;
+        scrollDrag = null;
         comments.layout(active == Section.COMMENTS, layout.work());
     }
 
@@ -391,6 +390,35 @@ public final class ItemInfoScreen extends Screen {
     }
 
 
+    void openSearchFilters(Screen origin) {
+        if (key != null && !listingsRequested) {
+            listingsRequested = true;
+            loadListings();
+        }
+        net.minecraft.client.Minecraft.getInstance().gui.setScreen(new SellFilterScreen(origin, this, sellFilter,
+                stack, competitors, origin != this ? null : filter -> {
+                    sellFilter = filter;
+                    sellOffset = 0;
+                    anchorMinute = Long.MIN_VALUE;
+                }));
+    }
+
+    boolean waitingForStock() {
+        return key != null && listings == null && !listingsFailed;
+    }
+
+    Map<BlockPos, PriceAdvisor.Lot> searchStock() {
+        Map<BlockPos, PriceAdvisor.Lot> result = new java.util.HashMap<>();
+        long now = System.currentTimeMillis() / 1000;
+        if (listings != null) for (Listing l : listings) {
+            if (inListingWorld(l) && l.count() > 0) {
+                result.put(l.pos(), new PriceAdvisor.Lot(l.price(), l.count(), Math.max(0, now - l.lastSeen()),
+                        l.seller(), false, l.packSize()));
+            }
+        }
+        return result;
+    }
+
     private void loadListings() {
         listingsFailed = false;
         PriceApi.fetchListings(key, MAX_LISTINGS, json -> {
@@ -405,14 +433,23 @@ public final class ItemInfoScreen extends Screen {
             }
             JsonArray listingsJson = listingsElement.getAsJsonArray();
             List<Listing> out = new ArrayList<>(Math.min(listingsJson.size(), MAX_LISTINGS));
+            rentalListings = false;
+            boolean completeStock = PriceApi.listingsComplete(json) && listingsJson.size() <= MAX_LISTINGS;
             long now = System.currentTimeMillis() / 1000;
             for (int i = 0; i < Math.min(listingsJson.size(), MAX_LISTINGS); i++) {
                 try {
                     JsonElement el = listingsJson.get(i);
                     if (el == null || !el.isJsonObject()) {
+                        completeStock = false;
                         continue;
                     }
                     JsonObject l = el.getAsJsonObject();
+                    // Оценка продавца и рекомендации должны опираться только на продажу, а не на аренду.
+                    // Проверяем сырые строки таблички до отображаемого усечения в ListingJson.sign().
+                    if (ListingJson.isRental(l)) {
+                        rentalListings = true;
+                        continue;
+                    }
                     ListingJson.Core c = ListingJson.core(l, now);
                     List<String> lines = new ArrayList<>();
                     for (String raw : ListingJson.sign(l)) {
@@ -428,6 +465,7 @@ public final class ItemInfoScreen extends Screen {
                             c.count(), String.join(" / ", lines), seller, c.lastSeen(), c.packSize()));
                 } catch (RuntimeException ignored) {
                     // Skip malformed or out-of-range entries without failing the whole listing response.
+                    completeStock = false;
                 }
             }
             listingsPartial = !PriceApi.listingsComplete(json) || Json.bool(json, "signListingsPartial");
@@ -437,31 +475,27 @@ public final class ItemInfoScreen extends Screen {
             out.removeIf(l -> !places.add(List.of(l.world(), l.dimension(), l.pos())));
             out.sort(java.util.Comparator.comparingDouble(Listing::price));
             listings = List.copyOf(out);
+            // Older servers include rentals in the aggregate. Never substitute a partial page.
+            saleStock = rentalListings && completeStock ? out.stream().mapToLong(Listing::count).sum() : null;
         });
     }
 
 
 
     private void syncContent() {
-        Section active = view.active(layout);
-        boolean showPrices = layout.showsPrices(active);
+        Section active = view.active();
         siteButton.active = itemUrl() != null;
         unitButton.setMessage(unitLabel());
         unitButton.active = stack.getMaxStackSize() > 1;
         currencyButton.setMessage(PriceDisplay.currencyLabel(view.currency));
-        if (showPrices) {
-            prices = pricePane();
-            priceOffset = prices.scroll().offset();
-            placeInScroll(unitButton, prices.scroll(), prices.controls().buttons().getFirst());
-            placeInScroll(currencyButton, prices.scroll(), prices.controls().buttons().getLast());
-            for (Range range : Range.values()) {
-                var button = rangeButtons.get(range);
-                button.selected = range == view.range;
-                placeInScroll(button, prices.scroll(), prices.ranges().buttons().get(range.ordinal()));
-            }
-        } else {
-            unitButton.visible = currencyButton.visible = false;
-            rangeButtons.values().forEach(button -> button.visible = false);
+        prices = pricePane();
+        priceOffset = prices.scroll().offset();
+        placeInScroll(unitButton, prices.scroll(), prices.controls().buttons().getFirst());
+        placeInScroll(currencyButton, prices.scroll(), prices.controls().buttons().getLast());
+        for (Range range : Range.values()) {
+            var button = rangeButtons.get(range);
+            button.selected = range == view.range;
+            placeInScroll(button, prices.scroll(), prices.ranges().buttons().get(range.ordinal()));
         }
         if (active == Section.LOTS) {
             visibleListings = listings == null ? List.of() : listings;
@@ -477,6 +511,7 @@ public final class ItemInfoScreen extends Screen {
             sellOffset = sell.scroll().offset();
         } else {
             copyButton.visible = false;
+            filterButton.visible = false;
         }
         if (getFocused() instanceof AbstractWidget widget && !widget.visible) {
             clearFocus();
@@ -552,15 +587,12 @@ public final class ItemInfoScreen extends Screen {
         super.extractRenderState(g, mouseX, mouseY, partialTick);
         hoverTip = List.of();
         drawHeader(g, mouseX, mouseY);
-        Section active = view.active(layout);
-        if (layout.showsPrices(active)) {
-            drawPrices(g, mouseX, mouseY);
-        }
+        Section active = view.active();
+        drawPrices(g, mouseX, mouseY);
         switch (active) {
             case LOTS -> drawListings(g, mouseX, mouseY);
             case COMMENTS -> comments.draw(g, mouseX, mouseY);
-            case SELL -> drawSell(g);
-            case PRICES -> { }
+            case SELL -> drawSell(g, mouseX, mouseY);
         }
         if (!hoverTip.isEmpty()) {
             drawTooltip(g, mouseX, mouseY);
@@ -616,7 +648,7 @@ public final class ItemInfoScreen extends Screen {
         } finally {
             g.disableScissor();
         }
-        drawThumb(g, scroll);
+        drawThumb(g, scroll, mouseX, mouseY);
     }
 
     /** Title line plus one row per figure. */
@@ -637,6 +669,10 @@ public final class ItemInfoScreen extends Screen {
             return;
         }
         var figures = ItemInfoMarket.figures(market, System.currentTimeMillis() / 1000, weekMedian());
+        if (saleStock != null) {
+            figures = new ItemInfoMarket.Figures(saleStock, figures.soldPerDay(), figures.turnoverPerDay(),
+                    figures.turnoverPerSellerDay(), figures.sellers(), figures.exact());
+        }
         for (ItemInfoMarket.Row row : ItemInfoMarket.rows(figures, view.currency)) {
             int valueWidth = Math.min(font.width(row.value()), clip.width() * 3 / 5);
             drawFit(g, row.label(), clip.x() + 3, y, clip.width() - valueWidth - GAP - 3, MUTED);
@@ -824,7 +860,7 @@ public final class ItemInfoScreen extends Screen {
         } finally {
             g.disableScissor();
         }
-        drawThumb(g, lots.scroll());
+        drawThumb(g, lots.scroll(), mouseX, mouseY);
     }
 
     private void drawLotHeadings(GuiGraphicsExtractor g) {
@@ -869,6 +905,10 @@ public final class ItemInfoScreen extends Screen {
                     Rect bounds = lots.columns().get(col);
                     String visible = TextFit.plain(font, info.get(col), bounds.width() - 4);
                     int color = col == 0 ? ACCENT_TEXT : col == 4 || col == 5 ? MUTED : TEXT;
+                    if (col == 5) {
+                        long age = now - listing.lastSeen();
+                        color = age < 3600 ? GOOD : age < 86400 ? WARN : age < 259200 ? 0xFFFFAB61 : BAD;
+                    }
                     if (col == 0 && stockUnknown) {
                         color = SIGN_ONLY_PRICE; // остаток неизвестен — цена только с таблички
                     }
@@ -915,7 +955,15 @@ public final class ItemInfoScreen extends Screen {
         Double median = weekMedian();
         Double trend = median == null || week.previous() == null || week.previous().median() <= 0
                 ? null : median / week.previous().median() - 1;
-        cachedAnchors = PriceAdvisor.anchors(new PriceAdvisor.Market(lots, median, trend), minecraft.getUser().getName());
+        String player = minecraft.getUser().getName();
+        competitors = PriceAdvisor.activeLots(lots, player);
+        if (!sellFilter.equals(SellFilterScreen.Filter.ALL)) {
+            lots = lots.stream().filter(sellFilter::matches).toList();
+            // A whole-market fallback would silently ignore an empty or narrow selection.
+            median = null;
+            trend = null;
+        }
+        cachedAnchors = PriceAdvisor.anchors(new PriceAdvisor.Market(lots, median, trend), player);
         anchorMinute = now / 60;
         anchorStats = stats;
         anchorListings = listings;
@@ -923,6 +971,7 @@ public final class ItemInfoScreen extends Screen {
     }
 
     private Double weekMedian() {
+        if (rentalListings) return null; // Legacy aggregate prices may contain rental fees.
         var stats = priceStats();
         var week = stats == null ? null : stats.get(PriceStats.Window.WEEK);
         return week == null || week.current() == null ? null : week.current().median();
@@ -933,7 +982,20 @@ public final class ItemInfoScreen extends Screen {
         int w = clip.width();
         int maxStack = stack.getMaxStackSize();
         List<SellText> lines = new ArrayList<>();
-        int y = wrapSellText(lines, text("sell.title"), 0, 0, w, TEXT);
+        boolean filtered = !sellFilter.equals(SellFilterScreen.Filter.ALL);
+        filterButton.selected = filtered;
+        int fw = Math.min(w, buttonWidth(filterButton.getMessage()));
+        boolean inline = font.width(text("sell.title")) + fw + GAP <= w;
+        int y = wrapSellText(lines, text("sell.title"), 0, inline ? 5 : 0, w, TEXT);
+        Rect filterRect = new Rect(w - fw, inline ? 0 : y + 2, fw, CONTROL);
+        y = filterRect.bottom();
+        if (filtered) {
+            Component range = text("sell.filter.summary",
+                    PriceDisplay.format(sellFilter.min(), PriceCurrency.DIAMONDS),
+                    Double.isInfinite(sellFilter.max()) ? "∞" : PriceDisplay.format(sellFilter.max(), PriceCurrency.DIAMONDS),
+                    sellFilter.unit(), sellFilter.stock(), sellFilter.hours(), sellFilter.seller());
+            y = wrapSellText(lines, range, 0, y + GAP, w, ACCENT_TEXT);
+        }
         if (listingsPartial) {
             y = wrapSellText(lines, Component.translatable("ppltrades.market.partial"), 0, y + GAP, w, MUTED);
         }
@@ -941,17 +1003,21 @@ public final class ItemInfoScreen extends Screen {
         var quote = PriceSlider.quote(anchors, sellSlider, maxStack, null, 0);
         if (quote == null) {
             y = wrapSellText(lines, text(key == null ? "key_unavailable" : listings == null && !listingsFailed
-                    ? "loading" : "sell.no_data"), 0, y + GAP, w, MUTED);
+                    ? "loading" : filtered && !listingsFailed ? "sell.filter.empty" : "sell.no_data"), 0, y + GAP, w, MUTED);
             copyButton.visible = false;
-            return new SellPane(new Scroll(clip, y, sellOffset), lines, -1, null, null);
+            Scroll empty = new Scroll(clip, y, sellOffset);
+            placeInScroll(filterButton, empty, filterRect);
+            return new SellPane(empty, lines, -1, null, null);
         }
 
-        Component basis = text(anchors.fromListings() ? "sell.basis.lots" : "sell.basis.stats", anchors.active().size());
+        Component basis = filtered ? text("sell.filter.matches", anchors.active().size(), competitors.size())
+                : text(anchors.fromListings() ? "sell.basis.lots" : "sell.basis.stats", anchors.active().size());
         y = wrapSellText(lines, basis, 0, y + 2, w, MUTED);
         int sliderY = y + 6;
         y = sliderY + PriceSlider.HEIGHT + 7;
         Component sign = Component.literal(PriceAdvisor.signLine(quote, maxStack)).withStyle(ChatFormatting.BOLD);
-        var speed = PriceAdvisor.position(anchors, quote.unit(), weekMedian()).speed();
+        Double reference = filtered ? null : weekMedian();
+        var speed = PriceAdvisor.position(anchors, quote.unit(), reference).speed();
         Component speedLabel = PriceSlider.speed(speed);
         int speedX = font.width(sign) + GAP + 5;
         if (speedX + font.width(speedLabel) <= w) {
@@ -962,7 +1028,15 @@ public final class ItemInfoScreen extends Screen {
             y = wrapSellText(lines, speedLabel, 0, y + 1, w, PriceSlider.speedColor(speed));
         }
         Rect copy = new Rect(0, y + GAP, Math.min(w, buttonWidth(text("sell.copy"))), CONTROL);
-        y = wrapSellText(lines, PriceSlider.position(anchors, quote.unit(), weekMedian()), 0, copy.bottom() + 6, w, MUTED);
+        y = wrapSellText(lines, PriceSlider.position(anchors, quote.unit(), reference), 0, copy.bottom() + 6, w, MUTED);
+        if (filtered) {
+            y = wrapSellText(lines, text("sell.filter.comparison"), 0, y + 6, w, TEXT);
+            for (var lot : anchors.queue().stream().limit(3).toList()) {
+                y = wrapSellText(lines, text("sell.filter.row", lot.seller() == null ? "—" : lot.seller(),
+                        PriceDisplay.format(lot.unitPrice() * sellFilter.unit(), PriceCurrency.DIAMONDS),
+                        lot.count(), TimeText.duration(lot.ageSeconds())), 0, y + 2, w, MUTED);
+            }
+        }
         Component why = PriceSlider.why(anchors, maxStack);
         if (!why.getString().isEmpty()) {
             y = wrapSellText(lines, why, 0, y + 3, w, MUTED);
@@ -975,6 +1049,7 @@ public final class ItemInfoScreen extends Screen {
         y = wrapSellText(lines, text("sell.tip"), 0, y + 6, w, MUTED);
         Scroll scroll = new Scroll(clip, y, sellOffset);
         placeInScroll(copyButton, scroll, copy);
+        placeInScroll(filterButton, scroll, filterRect);
         int[] track = PriceSlider.trackBounds(clip.x(), scroll.y(sliderY), w);
         return new SellPane(scroll, lines, sliderY, track, quote);
     }
@@ -1029,7 +1104,7 @@ public final class ItemInfoScreen extends Screen {
         return have;
     }
 
-    private void drawSell(GuiGraphicsExtractor g) {
+    private void drawSell(GuiGraphicsExtractor g, int mouseX, int mouseY) {
         Scroll view = sell.scroll();
         if (view.clip().height() == 0 || view.clip().width() == 0) {
             return;
@@ -1050,7 +1125,7 @@ public final class ItemInfoScreen extends Screen {
         } finally {
             g.disableScissor();
         }
-        drawThumb(g, view);
+        drawThumb(g, view, mouseX, mouseY);
     }
 
     private void copySellLine() {
@@ -1065,7 +1140,7 @@ public final class ItemInfoScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
-        if (view.active(layout) == Section.COMMENTS && event.isConfirmation() && comments.submitFocused()) {
+        if (view.active() == Section.COMMENTS && event.isConfirmation() && comments.submitFocused()) {
             return true;
         }
         return finishInput(super.keyPressed(event));
@@ -1076,8 +1151,8 @@ public final class ItemInfoScreen extends Screen {
         if (delta == 0) {
             return super.mouseScrolled(x, y, scrollX, delta);
         }
-        Section active = view.active(layout);
-        if (layout.showsPrices(active) && layout.prices().contains(x, y)) {
+        Section active = view.active();
+        if (layout.prices().contains(x, y)) {
             priceOffset = scroll(prices.scroll(), delta);
         } else if (active == Section.COMMENTS && comments.mouseScrolled(x, y, delta)) {
             return true;
@@ -1087,7 +1162,7 @@ public final class ItemInfoScreen extends Screen {
             } else {
                 sellOffset = scroll(sell.scroll(), delta);
             }
-        } else if (active == Section.LOTS && lots.scroll().clip().contains(x, y)) {
+        } else if (active == Section.LOTS && layout.work().contains(x, y)) {
             lotOffset = scroll(lots.scroll(), delta);
         } else {
             return super.mouseScrolled(x, y, scrollX, delta);
@@ -1102,6 +1177,21 @@ public final class ItemInfoScreen extends Screen {
         return Math.clamp(scroll.offset() - (int) Math.signum(delta) * step, 0, scroll.limit());
     }
 
+    private boolean startScroll(MouseButtonEvent event, Scroll scroll, java.util.function.IntConsumer apply) {
+        if (scroll == null || scroll.limit() == 0 || !scroll.track().contains(event.x(), event.y())) {
+            return false;
+        }
+        Rect thumb = scroll.thumb();
+        boolean onThumb = event.y() >= thumb.y() && event.y() < thumb.bottom();
+        double grab = onThumb ? event.y() - thumb.y() : thumb.height() / 2.0;
+        scrollDrag = y -> {
+            apply.accept(scroll.offsetAt(y, grab));
+            syncContent();
+        };
+        if (!onThumb) scrollDrag.accept(event.y());
+        return true;
+    }
+
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         if (finishInput(super.mouseClicked(event, doubleClick))) {
@@ -1110,9 +1200,12 @@ public final class ItemInfoScreen extends Screen {
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
-        return switch (view.active(layout)) {
-            case COMMENTS -> comments.mouseClicked(event, this);
+        if (startScroll(event, prices.scroll(), value -> priceOffset = value)) return true;
+        return switch (view.active()) {
+            case COMMENTS -> startScroll(event, comments.currentScroll(), comments::setOffset)
+                    || comments.mouseClicked(event, this);
             case SELL -> {
+                if (startScroll(event, sell.scroll(), value -> sellOffset = value)) yield true;
                 if (overSlider(event.x(), event.y())) {
                     sellDragging = true;
                     sellSlider = PriceSlider.valueAt(sell.track(), event.x());
@@ -1121,8 +1214,8 @@ public final class ItemInfoScreen extends Screen {
                 }
                 yield false;
             }
-            case LOTS -> clickLot(event.x(), event.y());
-            case PRICES -> false;
+            case LOTS -> startScroll(event, lots.scroll(), value -> lotOffset = value)
+                    || clickLot(event.x(), event.y());
         };
     }
 
@@ -1173,6 +1266,10 @@ public final class ItemInfoScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
+        if (scrollDrag != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            scrollDrag.accept(event.y());
+            return true;
+        }
         if (sellDragging && sell.track() != null) {
             sellSlider = PriceSlider.valueAt(sell.track(), event.x());
             syncContent();
@@ -1183,6 +1280,10 @@ public final class ItemInfoScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (scrollDrag != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            scrollDrag = null;
+            return true;
+        }
         if (sellDragging && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             sellDragging = false;
             return true;
@@ -1255,10 +1356,11 @@ public final class ItemInfoScreen extends Screen {
         g.pose().popMatrix();
     }
 
-    private static void drawThumb(GuiGraphicsExtractor g, Scroll scroll) {
+    private static void drawThumb(GuiGraphicsExtractor g, Scroll scroll, int mouseX, int mouseY) {
         Rect thumb = scroll.thumb();
         if (thumb.height() > 0) {
-            scrollbar(g, thumb.x(), scroll.clip().y(), scroll.clip().bottom(), thumb.y(), thumb.height(), false);
+            scrollbar(g, thumb.x(), scroll.clip().y(), scroll.clip().bottom(), thumb.y(), thumb.height(),
+                    scroll.track().contains(mouseX, mouseY));
         }
     }
 

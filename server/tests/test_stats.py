@@ -1,6 +1,6 @@
 import pytest
 
-from app.stats import PriceRow, compute_stats, history_updates, round_sig
+from app.stats import PriceRow, compute_stats, history, history_updates, round_sig
 
 NOW = 1_000_000
 
@@ -18,7 +18,7 @@ def test_windows_and_omission() -> None:
             row(700_000, "a", 100.0, x=4), row(10, "a", None, x=5, item="dirt")]
     s = stats(rows)
     assert set(s) == {"redstone"}
-    assert s["redstone"]["hour"] == {"min": 1.0, "avg": 1.0, "median": 1.0, "n": 1}
+    assert s["redstone"]["hour"] == {"min": 1.0, "avg": 1.0, "median": 1.0, "n": 1, "sources": 1}
     assert s["redstone"]["day"]["n"] == 2
     assert s["redstone"]["week"]["n"] == 3
 
@@ -70,6 +70,37 @@ def test_outlier_filter_needs_three_samples() -> None:
     assert stats(rows)["redstone"]["hour"]["n"] == 2
 
 
+def offer(x, reporter, seller, price):
+    return row(10, reporter, price, x=x)._replace(state=f'[["Ресурс","","","{seller}"]]')
+
+
+def test_duplicate_seller_cannot_move_median_or_make_real_offers_outliers():
+    rows = [offer(i, str(i), "Shop" if i % 2 else "SHOP", 1000) for i in range(10)]
+    rows += [offer(11, "a", "Alice", 10), offer(12, "b", "Bob", 12)]
+    expected = {"min": 10, "median": 11, "avg": 11, "n": 2}
+    assert stats(rows)["redstone"]["hour"] == {**expected, "sources": 2}
+    for build in (history, history_updates):
+        point = build(rows, key="redstone", now=NOW, range_name="day")["points"][-1]
+        assert {k: point[k] for k in expected} == expected
+
+
+def test_one_reporter_cannot_multiply_votes_by_changing_seller_names():
+    rows = [offer(i, "solo", f"Shop{i}", 5) for i in range(10)]
+    rows += [offer(20, "a", "Alice", 10), offer(21, "b", "Bob", 12)]
+    result = stats(rows)["redstone"]["week"]
+    assert result["sources"] == 3
+    assert (result["median"], result["n"], result["min"], result["avg"]) == (10, 12, 5, 6)
+    # A second observer of the same state confirms a seller independently.
+    rows.append(offer(1, "other", "Shop1", 5))
+    assert stats(rows)["redstone"]["week"]["median"] == 7.5
+
+
+def test_two_prices_have_equal_weight_even_with_repeated_barrels():
+    rows = [offer(1, "a", "Alice", 1), offer(2, "b", "Bob", 100)]
+    rows.append(offer(3, "c", "bob", 100))
+    assert stats(rows)["redstone"]["week"]["median"] == 50.5
+
+
 def test_banned_excluded() -> None:
     rows = [row(10, "a", 1.0, x=1), row(10, "evil", 0.0001, x=2)]
     s = stats(rows, banned={"evil"})["redstone"]["hour"]
@@ -91,7 +122,7 @@ def test_previous_periods() -> None:
     ]
     s = stats(rows)["redstone"]
     assert s["hour"]["median"] == 2.0
-    assert s["hour_prev"] == {"min": 1.0, "avg": 1.0, "median": 1.0, "n": 1}
+    assert s["hour_prev"] == {"min": 1.0, "avg": 1.0, "median": 1.0, "n": 1, "sources": 1}
     assert s["day"]["n"] == 2  # x=1 (latest 2.0) and x=2
     assert s["day_prev"]["median"] == 4.0
     assert "week_prev" not in s
@@ -191,7 +222,7 @@ def test_current_state_new_owner_and_price_change() -> None:
     # the same owner changed the price: only the new sign counts
     repriced = PriceRow(NOW - 50, "a", "minecraft:overworld", 5, 64, 0, "redstone", 3.0, "sign-D")
     s = stats([old_owner, confirm, new_owner, other, repriced])
-    assert s["redstone"]["hour"] == {"min": 3.0, "avg": 3.0, "median": 3.0, "n": 1}
+    assert s["redstone"]["hour"] == {"min": 3.0, "avg": 3.0, "median": 3.0, "n": 1, "sources": 1}
     assert s["cobblestone"]["hour"]["median"] == 0.01
 
     # an unreadable new sign also hides the old listing

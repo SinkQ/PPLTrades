@@ -154,6 +154,15 @@ public final class SignSearchWorldTest {
         fixture.sign(sign, Direction.SOUTH, cobblestone, List.of("Stone", "1 ст - 7 алм"));
         fixture.cycle();
         equal("7", fixture.label(sign).price(), "a different front-side product cannot hide the right back-side offer");
+        fixture.sign(sign, Direction.SOUTH, List.of("Stone", "1 ст - 9 алм", "", "Alex"),
+                List.of("Stone", "1 ст - 7 алм", "", "Alex"));
+        fixture.session.start(fixture.world, SignSearchSession.mask("(?i)stone"), new ItemStack(Items.STONE),
+                (pos, price, owner, stock) -> pos.equals(sign.north()) && price * 64 <= 7 && "Alex".equals(owner));
+        fixture.tick(PriceUnit.STACK);
+        equal("7", fixture.label(sign).price(), "filter each side before choosing the priced side");
+        fixture.sign(sign, Direction.SOUTH, List.of("Stone", "1 ст - 9 алм", "", "Alex"), BLANK);
+        fixture.cycle();
+        expect(fixture.session.snapshot(fixture.world).isEmpty(), "edited sign no longer meets price limit");
     }
 
     private static void categoryBeam() {

@@ -118,6 +118,10 @@ final class SignSearchSession {
     }
 
     boolean start(Object world, Predicate<String> query, ItemStack item) {
+        return start(world, query, item, null);
+    }
+
+    boolean start(Object world, Predicate<String> query, ItemStack item, SignSearchWorld.OfferFilter filter) {
         String target = item.isEmpty() ? null : ItemVariants.priceKey(item);
         return startSearch(world, query == null ? null : (candidate, resolve) -> findOnSides(candidate, side -> {
             if (!matchesSide(query, side)) {
@@ -127,24 +131,37 @@ final class SignSearchSession {
             String product = listing.productKey();
             return target == null || product == null || product.equals(target) || product.startsWith(target + "@")
                     ? listing : null;
-        }), item);
+        }, filter), item);
     }
 
     boolean startBook(Object world, SignBookOffers books, ItemStack item) {
+        return startBook(world, books, item, null);
+    }
+
+    boolean startBook(Object world, SignBookOffers books, ItemStack item, SignSearchWorld.OfferFilter filter) {
         return startSearch(world, (candidate, resolve) -> findOnSides(candidate,
-                side -> books.inspect(side, candidate.contents())), item);
+                side -> books.inspect(side, candidate.contents()), filter), item);
     }
 
     private static SignSearchOffer.Listing findOnSides(Candidate candidate,
-                                                       Function<List<String>, SignSearchOffer.Listing> resolve) {
-        var front = resolve.apply(candidate.front());
+            Function<List<String>, SignSearchOffer.Listing> resolve, SignSearchWorld.OfferFilter filter) {
+        var front = filtered(candidate, candidate.front(), resolve, filter);
         if (hasAvailablePrice(front)) {
             return front;
         }
-        var back = resolve.apply(candidate.back());
+        var back = filtered(candidate, candidate.back(), resolve, filter);
         return front == null || hasAvailablePrice(back)
                 || front.observedEmpty() && back != null && !back.observedEmpty()
                 ? back : front;
+    }
+
+    private static SignSearchOffer.Listing filtered(Candidate candidate, List<String> side,
+            Function<List<String>, SignSearchOffer.Listing> resolve, SignSearchWorld.OfferFilter filter) {
+        var listing = resolve.apply(side);
+        if (filter == null || listing == null) return listing;
+        if (!hasAvailablePrice(listing) || SignOfferParser.isRental(side)) return null;
+        return filter.matches(candidate.barrel(), listing.offer().diamondsPerPiece(), listing.seller(),
+                candidate.contents().observedCount(listing.productKey())) ? listing : null;
     }
 
     private static boolean hasAvailablePrice(SignSearchOffer.Listing listing) {

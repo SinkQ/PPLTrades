@@ -1,5 +1,6 @@
 package ru.sink_q.ppltrades.sign;
 
+import com.google.gson.JsonParser;
 import ru.sink_q.ppltrades.sign.DealMath.Grade;
 import ru.sink_q.ppltrades.sign.DealMath.Here;
 import ru.sink_q.ppltrades.sign.DealMath.Lot;
@@ -21,7 +22,31 @@ public final class DealMathTest {
         histogramAndStats();
         briefShownOnlyWhenOverpriced();
         briefHiddenWhenCheapest();
+        spongeRentalIsNotACheaperPurchase();
         System.out.println("DealMathTest: OK");
+    }
+
+    private static void spongeRentalIsNotACheaperPurchase() {
+        long now = System.currentTimeMillis() / 1000;
+        var response = JsonParser.parseString("""
+                {"listings":[
+                  {"x":54,"y":0,"z":-1,"price":0.140625,"count":576,"lastSeen":%d,
+                   "signs":[["Губки Аренда","64.шт - 1.АБ/ч","","Kr1sTaJl"]]},
+                  {"x":87,"y":3,"z":-7,"price":1,"count":5,"lastSeen":%d,
+                   "signs":[["губки аренда","1 губка","1 час = 1 алм","Trader"]]},
+                  {"x":59,"y":3,"z":6,"price":63,"count":26,"lastSeen":%d,
+                   "signs":[["Губка","1 шт - 7 АБ","","Seller"]]}
+                ]}
+                """.formatted(now, now, now)).getAsJsonObject();
+        var data = new SignMarket.Data();
+        data.listings = SignMarket.parseListings(response);
+        var lots = SignMarket.dealLots(data);
+        check(lots.size() == 1 && lots.getFirst().unit() == 63, "Only the genuine sale should remain");
+        var here = new Here(45, 1, 27, 55, 0, -6);
+        check(DealMath.brief(DealMath.evaluate(here, lots, null, 72.0)) == null,
+                "A 5-block sponge is cheaper than 7 blocks, not 31900% overpriced");
+        check(DealMath.brief(DealMath.evaluate(new Here(90, 1, 27, 55, 0, -6), lots, null, 72.0)) != null,
+                "A genuinely cheaper sale must still trigger the warning");
     }
 
     private static void locationsIncludeWorldAndDimension() {

@@ -205,13 +205,14 @@ final class DealPanel extends AbstractWidget {
 
         // табличка: первая с распознанной ценой
         List<List<String>> signs = BarrelSigns.read(mc.level, barrelPos);
-        if (signs.isEmpty()) {
+        if (signs.isEmpty() || signs.stream().anyMatch(SignOfferParser::isRental)) {
             status = Status.WAITING; // бочка без таблички — склад, а не магазин: панель не нужна
             key = null;
             verdict = null;
+            brief = null;
             return;
         }
-        List<String> lines = signs.isEmpty() ? List.of("", "", "", "") : signs.getFirst();
+        List<String> lines = signs.getFirst();
         offer = null;
         for (List<String> s : signs) {
             SignOfferParser.Offer o = SignOfferParser.parse(s);

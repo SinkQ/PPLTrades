@@ -47,7 +47,8 @@ public final class WalletNotifier {
 
     static void observe(Minecraft mc, String origin, String uuid, List<Withdrawal> rows,
                         List<WalletMovement> movements, long historyCursor) {
-        if (mc.player == null || !uuid.equals(player(mc)) || !origin.equals(PriceApi.spotPilotOrigin())) return;
+        if (mc.player == null || !PpltradesConfig.get().walletEnabled
+                || !uuid.equals(player(mc)) || !origin.equals(PriceApi.spotPilotOrigin())) return;
         generation++;
         if (!uuid.equals(owner) || !origin.equals(source)) previous = List.of();
         owner = uuid;
@@ -97,7 +98,8 @@ public final class WalletNotifier {
         String uuid = player(mc);
         int token = ++generation;
         PriceApi.exchangeRequest(origin, "/v1/config", null, null, (status, config) -> {
-            if (generation != token || !PpltradesConfig.get().shopNotifications || mc.player == null
+            if (generation != token || !PpltradesConfig.get().shopNotifications
+                    || !PpltradesConfig.get().walletEnabled || mc.player == null
                     || !uuid.equals(player(mc)) || status != 200) return;
             if (!SpotExchangeData.officeEnabled(config)) {
                 next = Long.MAX_VALUE;

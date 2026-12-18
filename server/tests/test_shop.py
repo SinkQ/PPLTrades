@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.shop import sign_identifies_owner
+from app.shop import EMPTY_GRACE_SECONDS, ShopStore, sign_identifies_owner
 from tests.test_api import MOJANG_URL, SECRET, mojang_handler, token
 
 SELLER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -103,6 +103,78 @@ def test_buyer_purchase_creates_sale_with_exact_revenue(client: TestClient) -> N
     assert data["unread"] == 1
 
 
+def test_possible_underpayment_is_optional_sale_metadata_in_unread_and_history(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=4))
+    send(client, BUYER, "Buyer", barrel(10, payment=4), barrel(7, payment=22, phase="close"))
+    [sale] = events(client, unread=True)
+    amounts = {"expected": 27, "actual": 18, "difference": 9}
+    assert (sale["kind"], sale["quantity"], sale["revenue"], sale["estimated"]) == ("sale", 3, 18, False)
+    assert sale["underpayment"] == amounts
+    data = shop(client)
+    assert data["history"][0]["underpayment"] == amounts
+    assert data["totals"]["day"]["revenue"] == 18  # the warning is not counted as revenue or another sale
+    assert shop(client, BUYER, "Buyer")["history"] == []
+
+    client.post("/v1/shop/events/ack", headers=token(SELLER, "Seller_1"), json={"upTo": sale["id"]})
+    assert events(client, unread=True) == []
+    assert events(client)[0]["underpayment"] == amounts
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (barrel(10, payment=None), barrel(7, payment=9)),
+        (barrel(10, payment=4), barrel(7, payment=None)),
+        (barrel(10, payment=4), barrel(7, payment=4)),
+        (barrel(10, payment=4), barrel(7, payment=0)),
+        (barrel(10, payment=4), barrel(7, payment=31)),
+        (barrel(10, payment=4), barrel(7, payment=40)),
+        (barrel(10, payment=4), barrel(7, payment=9, sign=["Незерит", "1 шт - 8 алм", "", "Seller_1"])),
+        (barrel(10, payment=4), barrel(None, payment=9)),
+        (barrel(10, payment=4, sign=["Незерит", "2 шт - 9 алм", "", "Seller_1"]),
+         barrel(7, payment=9, sign=["Незерит", "2 шт - 9 алм", "", "Seller_1"])),
+        (barrel(10, payment=4, sign=["Незерит", "1 шт - 9 алм, 2 шт - 16 алм", "", "Seller_1"]),
+         barrel(7, payment=9, sign=["Незерит", "1 шт - 9 алм, 2 шт - 16 алм", "", "Seller_1"])),
+    ],
+    ids=["unknown-before", "unknown-after", "unchanged-payment", "withdrawal", "exact", "overpaid",
+         "new-price", "unknown-product-when-empty", "partial-pack", "ambiguous-offer"],
+)
+def test_existing_sales_do_not_warn_on_unreliable_or_sufficient_payment(
+    client: TestClient, before: dict, after: dict,
+) -> None:
+    send(client, SELLER, "Seller_1", before)
+    send(client, BUYER, "Buyer", after)
+    [sale] = [e for e in events(client) if e["kind"] == "sale"]
+    assert "underpayment" not in sale
+    assert "underpayment" not in shop(client)["history"][0]
+
+
+def test_retained_payment_is_not_a_known_baseline_for_possible_underpayment(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=4))
+    send(client, BUYER, "Buyer", barrel(10))
+    assert shop(client)["barrels"][0]["payment"] == 4  # retained for display, not measured on latest report
+    send(client, BUYER, "Buyer", barrel(7, payment=9, phase="close"))
+    [sale] = events(client)
+    assert sale["estimated"] and "underpayment" not in sale
+
+
+def test_underpayment_migration_preserves_existing_sales(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(10, payment=4))
+    send(client, BUYER, "Buyer", barrel(7, payment=31))
+    previous = events(client)
+
+    db = client.app.state.db
+    with db._lock:
+        db._conn.execute("ALTER TABLE shop_events DROP COLUMN expected_payment")
+    ShopStore(db)
+    assert events(client) == previous
+
+    send(client, BUYER, "Buyer", barrel(5, payment=40))
+    latest, old = events(client)
+    assert latest["underpayment"] == {"expected": 18, "actual": 9, "difference": 9}
+    assert [old] == previous
+
+
 def test_revenue_is_estimated_from_sign_without_payment(client: TestClient) -> None:
     send(client, SELLER, "Seller_1", barrel(10))
     send(client, BUYER, "Buyer", barrel(8))
@@ -120,6 +192,55 @@ def test_sold_out_raises_alert_and_keeps_product(client: TestClient) -> None:
     # Seeing it empty again is not a second alert.
     send(client, OTHER, "Other", barrel(None, payment=36))
     assert len(events(client)) == 2
+
+
+def test_empty_claim_expires_once_without_losing_sales(client: TestClient, monkeypatch) -> None:
+    now = 1_800_000_000
+    monkeypatch.setattr("app.shop.time.time", lambda: now)
+    store = client.app.state.shop
+    send(client, SELLER, "Seller_1", barrel(4, payment=0))
+    send(client, BUYER, "Buyer", barrel(4, payment=0), barrel(None, payment=36, phase="close"))
+    store.purge(now + EMPTY_GRACE_SECONDS)
+    assert shop(client)["barrels"][0]["payment"] == 36
+    now += EMPTY_GRACE_SECONDS
+    send(client, SELLER, "Seller_1", barrel(None, payment=0))
+    start = now
+    now += EMPTY_GRACE_SECONDS - 1
+    send(client, OTHER, "Other", barrel(None, payment=0))
+    store.purge(now)
+    assert shop(client)["barrels"][0]["slots"] == []
+    now = start + EMPTY_GRACE_SECONDS
+    store.purge(now)
+    assert shop(client)["barrels"] == []
+    assert [e["kind"] for e in events(client, unread=True)] == ["sale", "sold_out"]
+    assert shop(client)["history"][0]["barrel"] == -1
+    send(client, SELLER, "Seller_1", barrel(None, payment=0))
+    assert shop(client)["barrels"] == []
+    send(client, OTHER, "Other", barrel(8, payment=0, sign=[*SIGN[:3], "Other"]))
+    assert shop(client, OTHER, "Other")["barrels"][0]["count"] == 8
+    assert shop(client, OTHER, "Other")["history"] == []
+
+
+def test_legacy_empty_claims_expire_only_with_confirmed_empty_slots(client: TestClient) -> None:
+    for x in (10, 11, 12):
+        send(client, SELLER, "Seller_1", barrel(4, payment=0, x=x))
+    db = client.app.state.db
+    with db._lock:
+        db._conn.execute("DROP INDEX idx_shop_empty_since")
+        db._conn.execute("ALTER TABLE shop_barrels DROP COLUMN empty_since")
+        db._conn.execute("UPDATE shop_barrels SET count=0, slots_json='[]', last_seen=100 WHERE x IN (10,11)")
+        db._conn.execute("UPDATE shop_barrels SET payment=9 WHERE x=11")
+        db._conn.execute("UPDATE shop_barrels SET count=0, last_seen=100 WHERE x=12")
+    ShopStore(db).purge(100 + EMPTY_GRACE_SECONDS)
+    assert [b["x"] for b in shop(client)["barrels"]] == [11, 12]
+
+
+def test_restock_or_unknown_payment_cancels_expiry(client: TestClient) -> None:
+    for x in (10, 11, 12):
+        send(client, SELLER, "Seller_1", barrel(4, payment=0, x=x), barrel(None, payment=0, x=x))
+    send(client, SELLER, "Seller_1", barrel(7, payment=0), barrel(None, x=11), barrel(None, payment=9, x=12))
+    client.app.state.shop.purge(shop(client)["generatedAt"] + 2 * EMPTY_GRACE_SECONDS)
+    assert [(b["x"], b["count"]) for b in shop(client)["barrels"]] == [(10, 7), (11, 0), (12, 0)]
 
 
 def test_owner_actions_are_not_sales(client: TestClient) -> None:

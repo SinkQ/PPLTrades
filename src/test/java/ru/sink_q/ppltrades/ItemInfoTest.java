@@ -1,6 +1,8 @@
 package ru.sink_q.ppltrades;
 
 import com.mojang.blaze3d.font.GlyphInfo;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.gui.Font;
@@ -50,11 +52,37 @@ final class ItemInfoTest {
             prices(font);
         }
         market();
+        sellFilters();
         listingViewport();
         listingSign();
         commentsAndFocus(font);
         themeStates();
         System.out.println("ItemInfoTest: OK");
+    }
+
+    private static void sellFilters() {
+        var lot = new ru.sink_q.ppltrades.sign.PriceAdvisor.Lot(0.125, 64, 3600, "Alex", false, 64);
+        var pos = net.minecraft.core.BlockPos.ZERO;
+        var nearby = SellFilterScreen.Filter.parse("7,5", "8", 64, "64", 1, "alex")
+                .search(java.util.Map.of(pos, lot), true);
+        if (!nearby.matches(pos, .125, "Alex", null) || nearby.matches(pos, .125, "Alex", 63)
+                || nearby.matches(pos, .125, "Bob", 64) || nearby.matches(pos, .12, "Alex", null)
+                || nearby.matches(pos.above(), .125, "Alex", null)) throw new AssertionError("stock provenance");
+        var local = SellFilterScreen.Filter.parse("", "8", 64, "", 0, "");
+        if (!local.search(java.util.Map.of(), false).matches(pos, .125, null, null)
+                || local.search(java.util.Map.of(), true).matches(pos, .125, null, null)
+                || !local.search(java.util.Map.of(), true).matches(pos, .125, null, 1))
+            throw new AssertionError("optional stock");
+        if (!SellFilterScreen.Filter.parse("7,5", "8", 64, "64", 1, "alex").matches(lot)
+                || SellFilterScreen.Filter.parse("", "7", 64, "", 72, "").matches(lot)
+                || SellFilterScreen.Filter.parse("", "", 1, "65", 72, "").matches(lot)
+                || SellFilterScreen.Filter.parse("", "", 1, "", 1, "Other").matches(lot)) {
+            throw new AssertionError("Sell filters: stack price, stock or seller");
+        }
+        try {
+            SellFilterScreen.Filter.parse("5", "2", 1, "", 72, "");
+            throw new AssertionError("Inverted price range accepted");
+        } catch (IllegalArgumentException expected) { }
     }
 
     private static Metrics metrics(Font font, int identity, int action, int[] tabs) {
@@ -63,7 +91,7 @@ final class ItemInfoTest {
     }
 
     private static void layout(Font font) {
-        Metrics metrics = metrics(font, 205, 60, new int[]{40, 37, 90, 68});
+        Metrics metrics = metrics(font, 205, 60, new int[]{37, 90, 68});
         ItemInfoLayout wide = ItemInfoLayout.fit(830, 480, metrics);
         ItemInfoLayout narrow = ItemInfoLayout.fit(300, 400, metrics);
         ItemInfoLayout low = ItemInfoLayout.fit(830, 160, metrics);
@@ -77,13 +105,10 @@ final class ItemInfoTest {
                 && wide.prices().width() < wide.work().width(), "Work area must be wider and separate from prices");
         check(wide.search().y() < wide.bodyTop() && wide.search().y() < wide.identity().bottom()
                 && wide.identity().right() < wide.search().x(), "Wide header actions should fit inline");
-        for (ItemInfoLayout compact : List.of(narrow, low)) {
-            check(compact.compact() && compact.sections().equals(List.of(Section.PRICES, Section.LOTS, Section.COMMENTS, Section.SELL)),
-                    "Small wide or tall narrow windows must expose four tabs");
-            check(compact.work().equals(compact.prices()) && compact.work().height() >= 18,
-                    "Compact sections must share a usable viewport");
-        }
-        ItemInfoLayout cramped = ItemInfoLayout.fit(182, 122, metrics(font, 1200, 101, new int[]{83, 60, 124, 74}));
+        check(narrow.compact() && narrow.prices().bottom() < narrow.tabs().getFirst().y()
+                && narrow.work().height() >= 18, "Stacked prices must leave room for the work pane");
+        check(!low.compact() && low.prices().right() < low.work().x(), "Short windows can still fit two columns");
+        ItemInfoLayout cramped = ItemInfoLayout.fit(182, 122, metrics(font, 1200, 101, new int[]{60, 124, 74}));
         check(cramped.search().y() >= cramped.identity().bottom() && cramped.search().bottom() < cramped.bodyTop(),
                 "Long header labels and actions must use separate rows");
         for (ItemInfoLayout layout : List.of(wide, narrow, low, cramped)) {
@@ -91,6 +116,7 @@ final class ItemInfoTest {
                     && layout.panel().contains(layout.search()) && layout.panel().contains(layout.site())
                     && layout.panel().contains(layout.work()) && layout.panel().contains(layout.prices()),
                     "A pane or header action crossed the frame");
+            check(layout.sections().equals(wide.sections()) && layout.tabs().size() == 3, "Unexpected price tab");
             int edge = layout.work().x();
             for (Rect tab : layout.tabs()) {
                 check(layout.panel().contains(tab) && tab.x() >= edge && tab.bottom() <= layout.work().y(),
@@ -124,23 +150,14 @@ final class ItemInfoTest {
         var openedWide = new ItemInfoScreen.ViewState(PpltradesConfig.PriceUnit.PIECE, PriceCurrency.DIAMONDS);
         var openedNarrow = new ItemInfoScreen.ViewState(PpltradesConfig.PriceUnit.AUTO, PriceCurrency.DIAMONDS);
         check(openedNarrow.unit == PpltradesConfig.PriceUnit.PIECE, "The item window has no automatic unit");
-        openedWide.open(wide);
-        openedNarrow.open(narrow);
-        check(openedWide.active(wide) == Section.LOTS && openedNarrow.active(narrow) == Section.PRICES,
+        check(openedWide.active() == Section.LOTS && openedNarrow.active() == Section.LOTS,
                 "Wrong initial tab on wide or compact layout");
-        check(!narrow.showsPrices(Section.COMMENTS) && wide.showsPrices(Section.COMMENTS),
-                "Compact prices widgets must hide on other tabs while wide prices stay visible");
         openedWide.select(Section.COMMENTS);
         openedWide.range = Range.MONTH;
         openedWide.unit = PpltradesConfig.PriceUnit.SHULKER;
         openedWide.currency = PriceCurrency.MIXED;
-        openedWide.open(narrow);
-        check(openedWide.active(narrow) == Section.COMMENTS && openedWide.range == Range.MONTH
+        check(openedWide.active() == Section.COMMENTS && openedWide.range == Range.MONTH
                 && openedWide.unit == PpltradesConfig.PriceUnit.SHULKER && openedWide.currency == PriceCurrency.MIXED, "Resize lost the user's choices");
-        openedWide.select(Section.PRICES);
-        openedWide.open(wide);
-        check(openedWide.active(wide) == Section.COMMENTS && openedWide.active(narrow) == Section.PRICES,
-                "Expanding compact Prices lost the previous wide work tab or compact selection");
     }
 
     private static void prices(Font font) {
@@ -316,6 +333,13 @@ final class ItemInfoTest {
                 () -> { throw new AssertionError("Hidden button ran"); });
         var clip = new Rect(10, 12, 155, 40);
         Scroll controls = new Scroll(clip, 200, 0);
+        check(controls.track().contains(controls.thumb().x(), controls.thumb().y())
+                && !controls.track().contains(clip.right() - 1, clip.y()), "Scrollbar overlaps a clickable row");
+        check(controls.offsetAt(clip.y() + 3, 3) == 0
+                && controls.offsetAt(clip.bottom() + 50, 3) == controls.limit()
+                && controls.offsetAt(clip.y() - 50, 3) == 0, "Drag must clamp to each end");
+        check(controls.offsetAt(clip.y() + clip.height() / 2.0, controls.thumb().height() / 2.0)
+                == controls.limit() / 2, "Track click should center the thumb");
         var click = new MouseButtonEvent(12, 16, new MouseButtonInfo(InputConstants.MOUSE_BUTTON_LEFT, 0));
         var focus = new FocusNavigationEvent.InitialFocus();
         Rect buttonBounds = new Rect(10, 13, 55, 18);
@@ -339,6 +363,82 @@ final class ItemInfoTest {
                 "The UI must display the sign that was used to parse the offer");
         listing.addProperty("signIndex", 1.5);
         check(ru.sink_q.ppltrades.price.ListingJson.sign(listing).isEmpty(), "An invalid index must not misattribute the listing");
+
+        String fullRentalLine = "Губки " + "x".repeat(90) + " аренда";
+        JsonObject longSign = signListing(List.of(List.of(fullRentalLine, "", "", "")));
+        check(ru.sink_q.ppltrades.price.ListingJson.sign(longSign).getFirst().length()
+                        == ru.sink_q.ppltrades.price.ListingJson.MAX_SIGN_LINE
+                        && !ru.sink_q.ppltrades.price.ListingJson.sign(longSign).getFirst().contains("аренд")
+                        && ru.sink_q.ppltrades.price.ListingJson.isRental(longSign),
+                "Rental detection must inspect the full raw JSON line before display truncation");
+
+        List<String> firstRealSign = List.of("Губки Аренда", "64.шт - 1.АБ/ч", "-=-=-=-=-=-=-=-", "Kr1sTaJl");
+        List<String> secondRealSign = List.of("губки аренда", "1 губка", "1 час = 1 алм", "CyHDoochok");
+        check(ru.sink_q.ppltrades.price.ListingJson.isRental(signListing(List.of(firstRealSign)))
+                        && ru.sink_q.ppltrades.price.ListingJson.isRental(signListing(List.of(secondRealSign))),
+                "The two observed rental-sign formats must be filtered");
+
+        check(ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Губки Аренда / 1 час = 1 алм"))
+                        && ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Прокат элитр 1 алм в час"))
+                        && ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("1 алм / сутки"))
+                        && ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Губки aренда")),
+                "Rental keywords and time-based prices must match parser rules");
+        check(!ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Губки аре / 1 ст - 2 алм"))
+                        && !ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Губки арена / 1 ст - 2 алм"))
+                        && !ru.sink_q.ppltrades.price.ListingJson.isRental(signListing("Ночное зрение / 8 мин / 2 алм")),
+                "Ordinary sales, the partial prefix «аре», and non-rental durations must remain");
+
+        JsonObject oldServer = signListing(fullRentalLine);
+        check(ru.sink_q.ppltrades.price.ListingJson.isRental(oldServer),
+                "Listings from older servers without signIndex must remain supported");
+        JsonObject reverseRental = signListing(List.of(
+                List.of("Губки", "1 ст - 2 алм", "", "Seller"),
+                secondRealSign));
+        reverseRental.addProperty("signIndex", 0);
+        check(ru.sink_q.ppltrades.price.ListingJson.isRental(reverseRental)
+                        && ru.sink_q.ppltrades.price.ListingJson.sign(reverseRental).getFirst().equals("Губки"),
+                "A rental on another side must be found regardless of signIndex or displayed sign");
+        check(!ru.sink_q.ppltrades.price.ListingJson.isRental(signListing(List.of(
+                        List.of("Губки", "1 ст - 2 алм", "", "Seller"),
+                        List.of("Shop", "1 шт - 2 алм", "", "Seller"),
+                        List.of("Shop", "1 шт - 2 алм", "", "Seller"),
+                        List.of("Shop", "1 шт - 2 алм", "", "Seller"),
+                        secondRealSign))),
+                "Only the four physical signs should be inspected");
+
+        JsonObject signOnly = new JsonObject();
+        JsonArray signOnlyEntries = new JsonArray();
+        for (String line : List.of(fullRentalLine, "Губки аре / 1 ст - 2 алм")) {
+            JsonObject entry = signListing(line);
+            entry.addProperty("x", signOnlyEntries.size());
+            entry.addProperty("y", 64);
+            entry.addProperty("z", 0);
+            entry.addProperty("price", 2);
+            entry.addProperty("lastSeen", 2_000_000_000L);
+            signOnlyEntries.add(entry);
+        }
+        signOnly.add("signListings", signOnlyEntries);
+        var parsedSignOnly = ru.sink_q.ppltrades.price.SignListings.parse(signOnly, 2_000_000_000L);
+        check(parsedSignOnly.size() == 1 && parsedSignOnly.getFirst().sign().contains("аре"),
+                "Sign-only rentals must be filtered while ordinary sales remain");
+    }
+
+    private static JsonObject signListing(String firstLine) {
+        return signListing(List.of(List.of(firstLine, "", "", "")));
+    }
+
+    private static JsonObject signListing(List<List<String>> tables) {
+        JsonObject listing = new JsonObject();
+        JsonArray signs = new JsonArray();
+        for (List<String> lines : tables) {
+            JsonArray sign = new JsonArray();
+            for (String line : lines) {
+                sign.add(line);
+            }
+            signs.add(sign);
+        }
+        listing.add("signs", signs);
+        return listing;
     }
 
     private static void themeStates() {

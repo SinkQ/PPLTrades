@@ -14,7 +14,7 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
     private static final int SCROLLBAR = 5;
 
     enum Section {
-        PRICES, LOTS, COMMENTS, SELL
+        LOTS, COMMENTS, SELL
     }
 
     record Metrics(int line, int identity, int search, int site, int priceColumns, int lotColumns, int[] tabs) {
@@ -27,7 +27,10 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
         int minWide = leftWidth + Math.max(264, metrics.lotColumns() + 2 * INSET + SCROLLBAR);
         int w = Math.min(Math.clamp(minWide, 560, 600), width - 2 * mx);
         int h = Math.min(286, height - 2 * my);
-        boolean compact = w < minWide || h < 246;
+        // The lots table already wraps into two lines. Keep prices beside it
+        // until the two panes genuinely cannot fit, then stack them vertically.
+        boolean compact = w < 420;
+        if (!compact) leftWidth = Math.min(leftWidth, w * 46 / 100);
         boolean shortWindow = h < 160;
         int verticalInset = shortWindow ? 4 : INSET;
         Rect panel = new Rect((width - w) / 2, (height - h) / 2, w, h);
@@ -49,25 +52,22 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
         int bodyTop = panel.y() + header + (wrap ? actionHeight + (shortWindow ? 3 : 6) : 0);
         int divider = compact ? panel.x() : panel.x() + leftWidth;
         int workLeft = compact ? panel.x() + INSET : divider + INSET;
-        int tabY = bodyTop + verticalInset;
-        Rect tabRow = new Rect(workLeft, tabY, rights - workLeft, actionHeight);
-        int[] tabWidths = compact ? metrics.tabs() : java.util.Arrays.copyOfRange(metrics.tabs(), 1, 4);
-        List<Rect> tabs = segments(tabRow, tabWidths);
-        int workTop = tabRow.bottom() + verticalInset;
+        int pricesTop = bodyTop + verticalInset;
         int bottom = panel.bottom() - verticalInset;
+        int room = bottom - pricesTop - actionHeight - verticalInset;
+        int tabY = compact ? pricesTop + Math.min(92, Math.max(0, room * 2 / 5)) + GAP : pricesTop;
+        Rect tabRow = new Rect(workLeft, tabY, rights - workLeft, actionHeight);
+        List<Rect> tabs = segments(tabRow, metrics.tabs());
+        int workTop = tabRow.bottom() + verticalInset;
         Rect work = Rect.edges(workLeft, workTop, rights, bottom);
-        Rect prices = compact ? work : Rect.edges(panel.x() + INSET, tabY, divider - INSET, bottom);
+        Rect prices = compact ? Rect.edges(workLeft, pricesTop, rights, tabY - GAP)
+                : Rect.edges(panel.x() + INSET, pricesTop, divider - INSET, bottom);
         return new ItemInfoLayout(panel, close, identity, actions.getFirst(), actions.getLast(), prices, work,
                 tabs, compact, divider, bodyTop);
     }
 
     List<Section> sections() {
-        return compact ? List.of(Section.PRICES, Section.LOTS, Section.COMMENTS, Section.SELL)
-                : List.of(Section.LOTS, Section.COMMENTS, Section.SELL);
-    }
-
-    boolean showsPrices(Section active) {
-        return !compact || active == Section.PRICES;
+        return List.of(Section.LOTS, Section.COMMENTS, Section.SELL);
     }
 
     static List<Rect> row(Rect bounds, int gap, int... desired) {
@@ -136,12 +136,23 @@ record ItemInfoLayout(Rect panel, Rect close, Rect identity, Rect search, Rect s
             return index < count ? index : -1;
         }
 
+        Rect track() {
+            return new Rect(clip.right(), clip.y(), SCROLLBAR, clip.height());
+        }
+
+        int offsetAt(double mouseY, double grabY) {
+            int travel = clip.height() - thumb().height();
+            if (travel <= 0) return offset;
+            double fraction = Math.clamp((mouseY - clip.y() - grabY) / travel, 0.0, 1.0);
+            return (int) Math.round(fraction * limit());
+        }
+
         Rect thumb() {
             if (limit() == 0 || clip.height() == 0) {
                 return new Rect(clip.right() + 2, clip.y(), 0, 0);
             }
             int h = Math.clamp(clip.height() * clip.height() / contentHeight, Math.min(9, clip.height()), clip.height());
-            return new Rect(clip.right() + 2, clip.y() + (clip.height() - h) * offset / limit(), 2, h);
+            return new Rect(clip.right() + 2, clip.y() + (int) ((long) (clip.height() - h) * offset / limit()), 2, h);
         }
     }
 

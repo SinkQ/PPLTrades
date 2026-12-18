@@ -37,6 +37,7 @@ import ru.sink_q.ppltrades.sign.SignSearchWorld;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -58,6 +59,7 @@ public final class ItemPickerScreen extends Screen {
     private static final int ICON_SIZE = 11;
     private static final int ICON_STEP = 4;
     private static final int LABEL_INSET = 26;
+    private static final int SINGLE_ICON_LABEL_INSET = 20;
 
     private static String lastQuery = "";
     private static boolean lastPricedOnly;
@@ -68,8 +70,10 @@ public final class ItemPickerScreen extends Screen {
     private List<Entry> catalog;
     private List<Entry> shown = List.of();
     private List<ItemStack> recent = List.of();
+    private List<ItemStack> favorites = List.of();
     private Map<Category, List<ItemStack>> icons;
     private Set<String> priceKeys = Set.of();
+    private Set<String> favoriteItems = Set.of();
 
     private ItemPickerLayout layout;
     private TradeEditBox search;
@@ -86,6 +90,7 @@ public final class ItemPickerScreen extends Screen {
     private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
     private final ItemStack settingsIcon = new ItemStack(Items.COMPARATOR);
     private final ItemStack mapIcon = new ItemStack(Items.FILLED_MAP);
+    private final ItemStack favoriteIcon = new ItemStack(Items.NETHER_STAR);
     private final GalleryTextures galleryTextures = new GalleryTextures();
     private final Map<String, Lot> galleryLots = new LinkedHashMap<>();
     private List<Art> galleryArts = List.of();
@@ -131,6 +136,8 @@ public final class ItemPickerScreen extends Screen {
         }
         recent = HISTORY.items(registryContext());
         priceKeys = PriceApi.priceKeys();
+        favoriteItems = Set.copyOf(PpltradesConfig.get().favoriteItems);
+        favorites = favoriteStacks(PpltradesConfig.get().favoriteItems);
         refilter(false);
 
         Component closeLabel = Component.translatable("ppltrades.config.close");
@@ -278,7 +285,7 @@ public final class ItemPickerScreen extends Screen {
                     Set<Item> listed = creative.stream().map(ItemStack::getItem).collect(Collectors.toSet());
                     availableItems()
                             .filter(item -> item.isEnabled(features) && !listed.contains(item))
-                            .filter(item -> !"minecraft".equals(BuiltInRegistries.ITEM.getKey(item).getNamespace()))
+                            .filter(ItemPickerCatalog::includeSupplementalSearchItem)
                             .map(Item::getDefaultInstance).forEach(stacks::add);
                     return ItemPickerCatalog.entries(stacks);
                 }
@@ -670,7 +677,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private Results results(int offset) {
-        return layout.positionResults(recent.size(), shown.size(), font.lineHeight, headingHeight, offset);
+        return layout.positionResults(recent.size(), favorites.size(), shown.size(), font.lineHeight, headingHeight, offset);
     }
 
     @Override
@@ -714,7 +721,17 @@ public final class ItemPickerScreen extends Screen {
             g.text(font, text("recent.empty"), x, position.history().y(), MUTED, false);
         } else {
             drawGrid(g, position.history(), clip, recent::get,
-                    i -> hasPrice(ItemVariants.priceKey(recent.get(i))), mouseX, mouseY);
+                    i -> hasPrice(ItemVariants.priceKey(recent.get(i))),
+                    i -> isFavorite(recent.get(i)), mouseX, mouseY);
+        }
+
+        g.text(font, text("favorites"), x, position.favoritesTitleY(), TEXT, false);
+        if (favorites.isEmpty()) {
+            g.text(font, text("favorites.empty"), x, position.favorites().y(), MUTED, false);
+        } else {
+            drawGrid(g, position.favorites(), clip, favorites::get,
+                    i -> hasPrice(ItemVariants.priceKey(favorites.get(i))),
+                    i -> isFavorite(favorites.get(i)), mouseX, mouseY);
         }
 
         drawHeading(g, x, position.categoryTitleY());
@@ -722,7 +739,8 @@ public final class ItemPickerScreen extends Screen {
             g.text(font, text("empty"), x, position.items().y(), MUTED, false);
         } else {
             drawGrid(g, position.items(), clip, i -> shown.get(i).stack(),
-                    i -> shown.get(i).hasPrice(priceKeys), mouseX, mouseY);
+                    i -> shown.get(i).hasPrice(priceKeys),
+                    i -> isFavorite(shown.get(i).stack()), mouseX, mouseY);
         }
         g.disableScissor();
 
@@ -734,7 +752,10 @@ public final class ItemPickerScreen extends Screen {
         }
         ItemStack hovered = stackAt(position, mouseX, mouseY);
         if (!hovered.isEmpty()) {
-            g.setTooltipForNextFrame(font, hovered, mouseX, mouseY);
+            List<Component> tooltip = new ArrayList<>(Screen.getTooltipFromItem(minecraft, hovered));
+            tooltip.add(text(isFavorite(hovered) ? "favorite.remove_hint" : "favorite.add_hint")
+                    .copy().withColor(MUTED));
+            g.setComponentTooltipForNextFrame(font, tooltip, mouseX, mouseY);
         }
     }
 
@@ -749,7 +770,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private void drawGrid(GuiGraphicsExtractor g, Grid grid, Rect clip, IntFunction<ItemStack> stackAt,
-                          IntPredicate priced, int mouseX, int mouseY) {
+                          IntPredicate priced, IntPredicate favorite, int mouseX, int mouseY) {
         int hover = grid.hit(clip, mouseX, mouseY);
         for (int i = grid.firstVisible(clip); i < grid.endVisible(clip); i++) {
             Rect cell = grid.cell(i);
@@ -757,6 +778,68 @@ public final class ItemPickerScreen extends Screen {
             boolean hasPrice = priced.test(i);
             fill(g, cell, hasPrice || hovered ? highlightFill(hasPrice, hovered) : SURFACE);
             g.item(stackAt.apply(i), cell.x() + (cell.width() - 16) / 2, cell.y() + (cell.height() - 16) / 2);
+            if (favorite.test(i)) {
+                drawFavoriteMarker(g, cell);
+            }
+        }
+    }
+
+    private void drawFavoriteMarker(GuiGraphicsExtractor g, Rect cell) {
+        g.fill(cell.right() - 9, cell.y(), cell.right(), cell.y() + 9, 0xC0101012);
+        g.pose().pushMatrix();
+        g.pose().translate(cell.right() - 9, cell.y() + 1);
+        g.pose().scale(0.5f);
+        g.item(favoriteIcon, 0, 0);
+        g.pose().popMatrix();
+    }
+
+    private boolean isFavorite(ItemStack stack) {
+        return !stack.isEmpty() && favoriteItems.contains(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+    }
+
+    private static List<ItemStack> favoriteStacks(List<String> favoriteIds) {
+        List<ItemStack> stacks = new ArrayList<>();
+        for (String id : PpltradesConfig.limitedFavoriteItems(favoriteIds)) {
+            Identifier identifier = Identifier.tryParse(id);
+            Item item = identifier == null ? null : BuiltInRegistries.ITEM.getOptional(identifier).orElse(null);
+            if (item != null) {
+                ItemStack stack = item.getDefaultInstance();
+                if (ItemPickerCatalog.allowed(stack)) {
+                    stacks.add(stack);
+                }
+            }
+        }
+        return List.copyOf(stacks);
+    }
+
+    private void toggleFavorite(ItemStack stack) {
+        String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+        List<String> next = new ArrayList<>(PpltradesConfig.limitedFavoriteItems(PpltradesConfig.get().favoriteItems));
+        boolean added = !favoriteItems.contains(id);
+        if (added && next.size() >= PpltradesConfig.MAX_FAVORITE_ITEMS) {
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text("favorite.limit", PpltradesConfig.MAX_FAVORITE_ITEMS));
+            }
+            return;
+        }
+        next.removeIf(id::equals);
+        if (added) {
+            next.add(id);
+        }
+        try {
+            PpltradesConfig updated = PpltradesConfig.applyChanges(config -> config.favoriteItems = List.copyOf(next));
+            favoriteItems = Set.copyOf(updated.favoriteItems);
+            favorites = favoriteStacks(updated.favoriteItems);
+            refilter(true);
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text(added ? "favorite.added" : "favorite.removed",
+                        stack.getHoverName()));
+            }
+        } catch (IOException failure) {
+            Ppltrades.LOGGER.error("Не удалось сохранить избранное PPLTrades", failure);
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text("favorite.save_failed"));
+            }
         }
     }
 
@@ -772,6 +855,10 @@ public final class ItemPickerScreen extends Screen {
         int historyIndex = position.history().hit(position.clip(), x, y);
         if (historyIndex >= 0) {
             return recent.get(historyIndex);
+        }
+        int favoriteIndex = position.favorites().hit(position.clip(), x, y);
+        if (favoriteIndex >= 0) {
+            return favorites.get(favoriteIndex);
         }
         int itemIndex = position.items().hit(position.clip(), x, y);
         return itemIndex >= 0 ? shown.get(itemIndex).stack() : ItemStack.EMPTY;
@@ -805,6 +892,10 @@ public final class ItemPickerScreen extends Screen {
             return false;
         }
         var context = registryContext();
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && minecraft.hasShiftDown()) {
+            toggleFavorite(stack);
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             HISTORY.record(stack, context);
             recent = HISTORY.items(context);
@@ -915,11 +1006,16 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private CategoryLabel layoutCategoryLabel(Category target, Component label, Rect bounds) {
-        int available = Math.max(1, bounds.width() - LABEL_INSET - 3);
+        int available = Math.max(1, bounds.width() - categoryLabelInset(target) - 3);
         List<FormattedCharSequence> lines = font.split(label, available);
         if (lines.size() > 2 || !wordsFit(label, available)) {
             label = target.shortLabel();
             lines = font.split(label, available);
+        }
+        if (target == Category.GALLERY
+                && (lines.size() > 2 || !wordsFit(label, available)
+                || lines.size() * font.lineHeight > bounds.height() - 2)) {
+            return new CategoryLabel(List.of(Component.literal(fit(label, available)).getVisualOrderText()), 1f);
         }
         if (lines.size() > 2 || !wordsFit(label, available) || lines.size() * font.lineHeight > bounds.height() - 2) {
             float scale = Math.min(available / (float) Math.max(1, font.width(label)),
@@ -936,6 +1032,11 @@ public final class ItemPickerScreen extends Screen {
             }
         }
         return true;
+    }
+
+    private static int categoryLabelInset(Category target) {
+        return target == Category.GALLERY
+                ? SINGLE_ICON_LABEL_INSET : LABEL_INSET;
     }
 
     private final class PickerButton extends Button {
@@ -1043,7 +1144,8 @@ public final class ItemPickerScreen extends Screen {
 
             float textHeight = categoryLabel.lines().size() * font.lineHeight * categoryLabel.scale();
             g.pose().pushMatrix();
-            g.pose().translate(getX() + LABEL_INSET, getY() + Math.round((getHeight() - textHeight) / 2));
+            g.pose().translate(getX() + categoryLabelInset(target),
+                    getY() + Math.round((getHeight() - textHeight) / 2));
             g.pose().scale(categoryLabel.scale());
             int y = 0;
             for (FormattedCharSequence line : categoryLabel.lines()) {

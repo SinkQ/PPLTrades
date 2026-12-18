@@ -3,28 +3,27 @@
 from __future__ import annotations
 
 import bisect
-import json
 import math
-import re
 import statistics
 from collections import defaultdict
 from datetime import datetime, timezone
-from functools import lru_cache
 from typing import Iterable, NamedTuple
 
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT
-from .stats import CURRENCY_ITEMS, HISTORY_RANGES, PriceRow, current_state, history, round_sig, window_stats
+from .stats import (CURRENCY_ITEMS, HISTORY_RANGES, NICK_RE as NICK_RE, PriceRow, current_state, history,
+                    round_sig, seller_from_signs as seller_from_signs, seller_of, window_stats)
 
 DAY = 86400
 ANALYSIS_MAX_SALES = 5000  # newest raw sales sent by /v1/analysis
 WEEK = 7 * DAY
+# A stack of diamond blocks. Above this, don't rank a barrel on stock changes alone.
+UNSUPPORTED_RANK_LIMIT = 64 * 9
 SOLD_OUT_GLITCH_SECONDS = 5
 SAME_MOMENT_SECONDS = 1  # goods then "sold out" from one player: a real purchase takes longer
 SOLD_OUT_RESTORED_SECONDS = 30 * 60
 MSK_OFFSET = 3 * 3600  # Moscow time: UTC+3, no DST
 # weekly revenue per seller (diamonds), highest tier first; max is exclusive
 REVENUE_TIERS: list[tuple[float, float | None]] = [(450, None), (90, 450), (9, 90), (0, 9)]
-NICK_RE = re.compile(r"[A-Za-z0-9_]{3,16}")
 
 
 class MarketRow(NamedTuple):
@@ -53,6 +52,9 @@ class Sale(NamedTuple):
     key: str
     items: int
     revenue: float
+    payment_delta: int | None = None
+    independent: bool = False
+    location: tuple[str, int, int, int] | None = None
 
 
 Barrel = tuple[str, int, int, int]
@@ -81,28 +83,6 @@ def is_goods(row: MarketRow) -> bool:
 
 def is_sold_out(row: MarketRow) -> bool:
     return row.variant == SOLD_OUT_VARIANT
-
-
-def seller_from_signs(signs: Iterable[Iterable[str]]) -> str | None:
-    """The shop owner's nickname: the LAST sign line that is entirely a Minecraft username."""
-    found = None
-    for sign in signs:
-        for line in sign:
-            text = str(line).strip()
-            if NICK_RE.fullmatch(text):
-                found = text
-    return found
-
-
-@lru_cache(maxsize=65536)
-def seller_of(signs_json: str) -> str | None:
-    try:
-        signs = json.loads(signs_json)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(signs, list):
-        return None
-    return seller_from_signs(s for s in signs if isinstance(s, list))
 
 
 def to_price_row(row: MarketRow) -> PriceRow:
@@ -183,7 +163,10 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
         else:
             continue
         if sold > 0:
-            sales.append(Sale(cur.ts, seller_of(prev.signs), prev.key, sold, sold * prev.price))  # type: ignore[operator]
+            delta = (cur.payment - prev.payment
+                     if cur.payment is not None and prev.payment is not None else None)
+            sales.append(Sale(cur.ts, seller_of(prev.signs), prev.key, sold, sold * prev.price,
+                              delta, prev.uuid != cur.uuid, b))  # type: ignore[operator]
     return sales
 
 
@@ -337,8 +320,23 @@ def top_earners(sales: list[Sale], start: int, end: int, limit: int = 5) -> list
     count: dict[str, int] = defaultdict(int)
     by_item: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     items: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    # Keep estimated turnover for market analysis, but not every stock decrease
+    # belongs in the leaderboard. Group weak evidence before ranking so splitting
+    # one expensive withdrawal into small observations cannot evade the limit.
+    unsupported: dict[tuple[str, Barrel | None], float] = defaultdict(float)
+    candidates = []
     for sale in sales:
         if start <= sale.ts < end and sale.seller and sale.revenue > 0:
+            if sale.payment_delta is not None and not math.isclose(
+                sale.payment_delta, sale.revenue, abs_tol=1e-6
+            ):
+                continue
+            if sale.payment_delta is None or not sale.independent:
+                unsupported[sale.seller.casefold(), sale.location] += sale.revenue
+            candidates.append(sale)
+    for sale in candidates:
+        if sale.seller and ((sale.independent and sale.payment_delta is not None)
+                            or unsupported[sale.seller.casefold(), sale.location] <= UNSUPPORTED_RANK_LIMIT):
             revenue[sale.seller] += sale.revenue
             count[sale.seller] += 1
             by_item[sale.seller][sale.key] += sale.revenue
@@ -367,16 +365,30 @@ def _revenue_summary(per_seller: dict[str, float], total: float) -> dict:
 def market_stats(
     rows: list[MarketRow], *, now: int, min_reporters: int = 1, max_solo: int = 25, outlier_factor: float = 8.0,
     sign_generations: dict[Barrel, tuple[int, int, int]] | None = None,
+    ranking_rows: list[MarketRow] | None = None,
 ) -> dict:
-    """Everything /v1/stats returns. Rows: all observations of the last ~34 days in (ts, id) order."""
+    """Everything /v1/stats returns.
+
+    `rows` keeps existing metrics bounded to the last ~34 days. Optional `ranking_rows`
+    supplies the full retention-bounded observation history for long-term leaderboards.
+    """
     week_start, prev_start = now - WEEK, now - 2 * WEEK
     end = now + 1  # windows are [start, end): include reports of this very second
+    has_ranking_rows = ranking_rows is not None
+    ranking_rows = rows if ranking_rows is None else ranking_rows
     changes = seller_changes(rows, exclude_gallery=True)
     # Keep gallery observations as transitions: they still replace whatever the
     # barrel used to sell, but cannot count as stock, sales, or a sellout.
     rows = [r._replace(price=None, variant="" if r.variant == SOLD_OUT_VARIANT else r.variant)
             if is_gallery_item(r) else r for r in rows]
     sales = estimate_sales(rows)
+    if has_ranking_rows:
+        ranking_rows = [r._replace(price=None, variant="" if r.variant == SOLD_OUT_VARIANT else r.variant)
+                        if is_gallery_item(r) else r for r in ranking_rows]
+        ranking_sales = estimate_sales(ranking_rows)
+    else:
+        ranking_sales = sales
+    observed_since = ranking_rows[0].ts if ranking_rows else None
 
     cur = _kpi(rows, week_start, end, changes, sign_generations)
     prev = _kpi(rows, prev_start, week_start, changes)
@@ -426,6 +438,11 @@ def market_stats(
             "prev": _revenue_summary(prev_sellers, prev_total),
             "top": top_earners(sales, week_start, end),
             "topDay": top_earners(sales, now - DAY, end),
+            "top30": top_earners(
+                ranking_sales, max(now - 30 * DAY, observed_since if observed_since is not None else now), end,
+            ),
+            "topAll": top_earners(ranking_sales, observed_since if observed_since is not None else now, end),
+            "observedSince": observed_since,
         },
         "activity": grid,
         "activityWeeks": weeks,

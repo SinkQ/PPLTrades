@@ -357,56 +357,86 @@ class VaultStore:
 
         return self.db._tx(read)
 
+    @staticmethod
+    def active_identity(conn: sqlite3.Connection, nickname: str, now: int) -> sqlite3.Row:
+        # A nickname in a book, portfolio, old membership or pairing is not authority.
+        identities = conn.execute(
+            "SELECT uuid FROM site_login_sessions WHERE nickname=? COLLATE NOCASE "
+            "AND revoked_at IS NULL AND expires_at>? GROUP BY uuid LIMIT 2", (nickname, now),
+        ).fetchall()
+        if not identities:
+            raise HTTPException(404, "active verified identity not found")
+        if len(identities) != 1:
+            raise HTTPException(409, "ambiguous verified nickname")
+        uuid = identities[0]["uuid"]
+        if not UUID_RE.fullmatch(uuid):
+            raise HTTPException(409, "invalid verified identity")
+        return conn.execute(
+            "SELECT uuid,nickname FROM site_login_sessions WHERE uuid=? AND nickname=? COLLATE NOCASE "
+            "AND revoked_at IS NULL AND expires_at>? ORDER BY expires_at DESC,rowid DESC LIMIT 1",
+            (uuid, nickname, now),
+        ).fetchone()
+
+    @staticmethod
+    def _put_member(
+        conn: sqlite3.Connection, uuid: str, body: MemberIn, now: int, previous: sqlite3.Row | None,
+    ) -> dict:
+        if previous is None and conn.execute("SELECT COUNT(*) FROM vault_members").fetchone()[0] >= MAX_MEMBERS:
+            raise HTTPException(409, "member limit reached")
+        member = {"uuid": uuid, "nickname": body.nickname, "depositBox": body.depositBox, "pickupBox": body.pickupBox}
+        if _member(previous) == member:
+            return member
+        if previous is not None and (
+            previous["deposit_box"] != body.depositBox or previous["pickup_box"] != body.pickupBox
+        ) and conn.execute(
+            "SELECT 1 FROM vault_operations WHERE uuid=? AND status IN ('reserved','ready') LIMIT 1", (uuid,),
+        ).fetchone():
+            raise HTTPException(409, "box assignment is locked by a pending withdrawal")
+        conn.execute(
+            "INSERT INTO vault_members (uuid,nickname,deposit_box,pickup_box,deposit_box_key,pickup_box_key) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(uuid) DO UPDATE SET nickname=excluded.nickname,"
+            "deposit_box=excluded.deposit_box,pickup_box=excluded.pickup_box,"
+            "deposit_box_key=excluded.deposit_box_key,pickup_box_key=excluded.pickup_box_key",
+            (uuid, body.nickname, body.depositBox, body.pickupBox, body.depositBox.casefold(), body.pickupBox.casefold()),
+        )
+        conn.execute(
+            "INSERT INTO vault_member_assignments (uuid,nickname,deposit_box,pickup_box,actor,created_at) "
+            "VALUES (?,?,?,?,'admin',?)", (uuid, body.nickname, body.depositBox, body.pickupBox, now),
+        )
+        return member
+
     def put_member(self, body: MemberIn) -> dict:
         def write(conn: sqlite3.Connection) -> dict:
             now = int(time.time())
-            # Only a live, mod-approved website identity is authority here. A
-            # nickname in a book, portfolio, old membership or pairing is not.
-            identities = conn.execute(
-                "SELECT uuid, MAX(expires_at) FROM site_login_sessions WHERE nickname=? COLLATE NOCASE "
-                "AND revoked_at IS NULL AND expires_at>? GROUP BY uuid LIMIT 2", (body.nickname, now),
-            ).fetchall()
-            if not identities:
-                raise HTTPException(404, "active verified identity not found")
-            if len(identities) != 1:
-                raise HTTPException(409, "ambiguous verified nickname")
-            uuid = identities[0]["uuid"]
-            if not UUID_RE.fullmatch(uuid):
-                raise HTTPException(409, "invalid verified identity")
+            identity = self.active_identity(conn, body.nickname, now)
+            uuid = identity["uuid"]
             if conn.execute("SELECT 1 FROM bans WHERE uuid=?", (uuid,)).fetchone():
                 raise HTTPException(403, "banned")
-            identity = conn.execute(
-                "SELECT nickname FROM site_login_sessions WHERE uuid=? AND nickname=? COLLATE NOCASE "
-                "AND revoked_at IS NULL AND expires_at>? ORDER BY expires_at DESC,rowid DESC LIMIT 1",
-                (uuid, body.nickname, now),
-            ).fetchone()
-            nickname = identity["nickname"]
             previous = conn.execute("SELECT * FROM vault_members WHERE uuid=?", (uuid,)).fetchone()
-            if previous is None and conn.execute("SELECT COUNT(*) FROM vault_members").fetchone()[0] >= MAX_MEMBERS:
-                raise HTTPException(409, "member limit reached")
-            member = {"uuid": uuid, "nickname": nickname, "depositBox": body.depositBox, "pickupBox": body.pickupBox}
-            if _member(previous) == member:
-                return member
-            if previous is not None and (
-                previous["deposit_box"] != body.depositBox or previous["pickup_box"] != body.pickupBox
-            ) and conn.execute(
-                "SELECT 1 FROM vault_operations WHERE uuid=? AND status IN ('reserved','ready') LIMIT 1", (uuid,),
-            ).fetchone():
-                raise HTTPException(409, "box assignment is locked by a pending withdrawal")
-            conn.execute(
-                "INSERT INTO vault_members (uuid,nickname,deposit_box,pickup_box,deposit_box_key,pickup_box_key) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(uuid) DO UPDATE SET nickname=excluded.nickname,"
-                "deposit_box=excluded.deposit_box,pickup_box=excluded.pickup_box,"
-                "deposit_box_key=excluded.deposit_box_key,pickup_box_key=excluded.pickup_box_key",
-                (uuid, nickname, body.depositBox, body.pickupBox, body.depositBox.casefold(), body.pickupBox.casefold()),
-            )
-            conn.execute(
-                "INSERT INTO vault_member_assignments (uuid,nickname,deposit_box,pickup_box,actor,created_at) "
-                "VALUES (?,?,?,?,'admin',?)", (uuid, nickname, body.depositBox, body.pickupBox, now),
-            )
-            return member
+            return self._put_member(conn, uuid, body.model_copy(update={"nickname": identity["nickname"]}), now, previous)
 
         return self._write(write)
+
+    @staticmethod
+    def ensure_office_member(conn: sqlite3.Connection, uuid: str, nickname: str, now: int) -> None:
+        if conn.execute("SELECT 1 FROM vault_members WHERE uuid=?", (uuid,)).fetchone():
+            return
+        occupied = {row[0] for row in conn.execute(
+            "SELECT deposit_box_key FROM vault_members UNION SELECT pickup_box_key FROM vault_members"
+        )}
+
+        def free_box(kind: str) -> str:
+            base = f"office-{kind}-{uuid}"
+            label = base
+            suffix = 1
+            while label in occupied:
+                label = f"{base}-{suffix}"
+                suffix += 1
+            return label
+
+        VaultStore._put_member(conn, uuid, MemberIn(
+            nickname=nickname, depositBox=free_box("deposit"), pickupBox=free_box("pickup"),
+        ), now, None)
 
     @staticmethod
     def _adjust(conn: sqlite3.Connection, uuid: str, asset_id: str, available_delta: int, reserved_delta: int) -> None:
@@ -429,6 +459,19 @@ class VaultStore:
             "INSERT INTO vault_balances (uuid,asset_id,available,reserved) VALUES (?,?,?,?) "
             "ON CONFLICT(uuid,asset_id) DO UPDATE SET available=excluded.available,reserved=excluded.reserved",
             (uuid, asset_id, available, reserved),
+        )
+
+    @staticmethod
+    def record_exchange_transfer(
+        conn: sqlite3.Connection, custody_id: int, uuid: str, diamond_delta: int,
+    ) -> None:
+        """Adjust available whole diamonds and journal the linked exchange transfer."""
+        if not conn.execute("SELECT 1 FROM vault_members WHERE uuid=?", (uuid,)).fetchone():
+            raise HTTPException(404, "vault member not found")
+        VaultStore._adjust(conn, uuid, "diamond", diamond_delta, 0)
+        conn.execute(
+            "INSERT INTO vault_exchange_transfers (custody_id,uuid,diamond_delta) VALUES (?,?,?)",
+            (custody_id, uuid, diamond_delta),
         )
 
     @staticmethod

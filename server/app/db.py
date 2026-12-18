@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
 import time
 from typing import Any, Callable
 
-from .market import MarketRow, is_hidden_market_item
-from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, resolve_offer
+from .market import MarketRow, is_hidden_market_item, seller_of
+from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, resolve_offer, resolve_shulker_map_set
 from .observations import RETRY_SECONDS, advance_public, capture_ms, place_of, reserve_order
-from .parser import parse_actual_offer, shulker_size
+from .parser import has_rental_sign, is_rental, normalize, parse_actual_offer, parse_price, shulker_size
 from .stats import PriceRow
+
+# Sink_Q's authenticated Minecraft identity. Never trust a nickname or a seller sign.
+MAP_REVIEWER_UUID = "6724d020ffd14c0696664a11424bc9a9"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reports (
@@ -38,6 +42,9 @@ CREATE TABLE IF NOT EXISTS reports (
     parse_error TEXT NULL,
     mod_version TEXT NOT NULL,
     map_preview TEXT NULL DEFAULT NULL,
+    map_set_kind TEXT NULL,
+    map_set_count INTEGER NULL,
+    map_set_epoch INTEGER NULL,
     slot_size INTEGER NULL,
     phase TEXT NOT NULL DEFAULT 'legacy',
     payment INTEGER NULL,
@@ -48,6 +55,10 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE INDEX IF NOT EXISTS idx_reports_ts ON reports(ts);
 CREATE INDEX IF NOT EXISTS idx_reports_uuid_ts ON reports(uuid, ts);
+CREATE TABLE IF NOT EXISTS approved_map_previews (
+    report_id INTEGER PRIMARY KEY REFERENCES reports(id) ON DELETE CASCADE,
+    map_preview TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sign_scans (
     world TEXT NOT NULL,
     dimension TEXT NOT NULL,
@@ -235,6 +246,12 @@ class Database:
             self._conn.execute("ALTER TABLE reports ADD COLUMN world TEXT NOT NULL DEFAULT ''")
         if "map_preview" not in columns:
             self._conn.execute("ALTER TABLE reports ADD COLUMN map_preview TEXT NULL DEFAULT NULL")
+        for field, declaration in (("map_set_kind", "TEXT"), ("map_set_count", "INTEGER"),
+                                   ("map_set_epoch", "INTEGER")):
+            if field not in columns:
+                self._conn.execute(f"ALTER TABLE reports ADD COLUMN {field} {declaration}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_map_set_epoch ON reports(map_set_epoch, ts) "
+                           "WHERE map_set_epoch IS NOT NULL")
         if "slot_size" not in columns:
             self._conn.execute("ALTER TABLE reports ADD COLUMN slot_size INTEGER NULL")
         if "phase" not in columns:
@@ -367,27 +384,48 @@ class Database:
                     continue
                 variant = r.get("variant", "")
                 slot_size = _slot_size(r.get("candidates_json", ""), r["item"], variant)
+                map_kind, map_count = r.get("map_set_kind"), r.get("map_set_count")
+                if map_kind is not None:
+                    slot_size = 1  # Slots have been checked to contain one container each.
                 state = (r["item"], variant, r["signs_json"], r["count"], r["max_stack"],
-                         r["price_per_item"], r["parse_error"], slot_size)
+                         r["price_per_item"], r["parse_error"], slot_size, generation, map_kind, map_count)
+                last = conn.execute(
+                    "SELECT item, variant, signs_json, count, max_stack, price_per_item, parse_error, "
+                    "slot_size, generation, map_set_kind, map_set_count, map_set_epoch "
+                    "FROM reports WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND ts<=? "
+                    "AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
+                    (*place, r["ts"]),
+                ).fetchone()
+                same_state = last is not None and tuple(last)[:-1] == state
+                # Set votes belong to a continuous inventory state, not just a sign
+                # generation. In particular A -> B -> A never resurrects A's old votes.
+                epoch = None if map_kind is None else (last["map_set_epoch"] if same_state else order)
                 # A stock-only close is not an earlier price witness for a later open.
                 sample = r.get("phase") != "close" or r["item"] == EMPTY_ITEM
                 duplicate_row = conn.execute(
-                    "SELECT id FROM reports WHERE uuid=? AND ts BETWEEN ? AND ? "
+                    "SELECT id, map_preview, observation_order FROM reports WHERE uuid=? AND ts BETWEEN ? AND ? "
                     "AND dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
                     "AND signs_json=? AND count=? AND max_stack=? AND price_per_item IS ? AND parse_error IS ? "
-                    "AND slot_size IS ? AND generation=? AND (NOT ? OR phase<>'close' OR item='air') "
+                    "AND slot_size IS ? AND generation=? AND map_set_kind IS ? AND map_set_count IS ? "
+                    "AND map_set_epoch IS ? AND (NOT ? OR phase<>'close' OR item='air') "
                     "ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
-                    (r["uuid"], r["ts"] - duplicate_window, r["ts"], *place, *state, generation, sample),
-                ).fetchone()
+                    (r["uuid"], r["ts"] - duplicate_window, r["ts"], *place, *state, epoch, sample),
+                ).fetchone() if same_state else None
                 dup = duplicate_row is not None
-                if dup:
-                    last = conn.execute(
-                        "SELECT item, variant, signs_json, count, max_stack, price_per_item, parse_error, slot_size, ts, observation_order "
-                        "FROM reports WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND ts<=? "
-                        "AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1",
-                        (*place, r["ts"]),
-                    ).fetchone()
-                    dup = last is None or tuple(last)[:-2] == state
+                if (dup and epoch is None and r["item"] == "filled_map" and sample
+                        and r["uuid"] == MAP_REVIEWER_UUID and r.get("map_preview") is not None
+                        and duplicate_row["map_preview"] != r["map_preview"]):
+                    # Preserve the order of reviews even within the deduplication window.
+                    dup = False
+                if dup and epoch is not None and r.get("map_preview") is not None:
+                    # Preserve the order of changed covers rather than retroactively
+                    # changing a vote. A matching image before a conflicting one is
+                    # not a duplicate of the reporter's new corroboration.
+                    dup = duplicate_row["map_preview"] == r["map_preview"] and conn.execute(
+                        "SELECT 1 FROM reports WHERE map_set_epoch=? AND observation_order>? "
+                        "AND phase<>'close' AND map_preview<>? AND uuid NOT IN (SELECT uuid FROM bans) LIMIT 1",
+                        (epoch, duplicate_row["observation_order"], r["map_preview"]),
+                    ).fetchone() is None
                 # A stock-only close does not increment the API's historic price-report counters.
                 if dup:
                     duplicates += int(sample)
@@ -395,7 +433,7 @@ class Database:
                     # retain it on the exact same observation if the old client
                     # report had no preview. Current-state listing selection still
                     # decides whether that observation is current.
-                    if r.get("map_preview") is not None:
+                    if epoch is None and r.get("map_preview") is not None:
                         updated = conn.execute(
                             "UPDATE reports SET map_preview=? WHERE id=? AND map_preview IS NULL",
                             (r["map_preview"], duplicate_row["id"]),
@@ -406,18 +444,21 @@ class Database:
                 if changed_keys is not None:
                     self.add_listing_keys(conn, place, changed_keys)
                     changed_keys.add((r["item"], variant))
+                    if epoch is not None:
+                        changed_keys.add(("filled_map", ""))
                 conn.execute(
                     "INSERT INTO reports (ts, uuid, name, server, world, dimension, x, y, z, item, "
                     "variant, candidates_json, count, max_stack, distinct_items, signs_json, price_per_item, "
-                    "parse_error, mod_version, map_preview, slot_size, phase, payment, observation_order,capture_ms,verified_close,generation) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "parse_error, mod_version, map_preview, slot_size, phase, payment, observation_order,capture_ms,verified_close,generation, "
+                    "map_set_kind, map_set_count, map_set_epoch) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (r["ts"], r["uuid"], r["name"], r["server"], r.get("world", ""), r["dimension"],
                      r["x"], r["y"], r["z"], r["item"], r.get("variant", ""), r.get("candidates_json", ""),
                      r["count"],
                      r["max_stack"], r["distinct_items"], r["signs_json"], r["price_per_item"],
                      r["parse_error"], r["mod_version"], r.get("map_preview"), slot_size,
                      r.get("phase", "legacy"), r.get("payment"), order, r.get("capture_ms"),
-                     int(r.get("verified_close", False)), generation),
+                     int(r.get("verified_close", False)), generation, map_kind, map_count, epoch),
                 )
                 accepted += int(sample)
                 if r["price_per_item"] is None:
@@ -430,13 +471,15 @@ class Database:
     def add_listing_keys(conn: sqlite3.Connection, place: tuple, keys: set[tuple[str, str]]) -> None:
         """The stock key and sign key displaced by the next observation at this place."""
         where = " WHERE dimension=? AND world=? AND x=? AND y=? AND z=?"
-        stocked = conn.execute("SELECT item,variant FROM reports" + where +
+        stocked = conn.execute("SELECT item,variant,map_set_epoch FROM reports" + where +
                                " AND uuid NOT IN (SELECT uuid FROM bans) ORDER BY ts DESC,observation_order DESC,id DESC LIMIT 1",
                                place).fetchone()
         sign = conn.execute("SELECT item,variant FROM sign_scans" + where, place).fetchone()
         for previous in (stocked, sign):
             if previous is not None:
                 keys.add((previous[0], previous[1]))
+        if stocked is not None and stocked["map_set_epoch"] is not None:
+            keys.add(("filled_map", ""))
 
     # stats key: "enchanted_book@sharpness=1" for items with a variant, else the item id
     _KEY_SQL = "CASE WHEN variant='' THEN item ELSE item || '@' || variant END"
@@ -524,6 +567,7 @@ class Database:
         *,
         supersede_with_sign_scans: bool = False,
         place_scope: tuple[str, str] | None = None,
+        include_map_sets: bool = False,
     ) -> tuple[list[dict], tuple[float, str, str, int, int, int] | None]:
         """Barrels whose CURRENT state (latest observation at the position, any item) sells this key.
 
@@ -536,9 +580,25 @@ class Database:
         """
         if is_hidden_market_item(item, variant):
             return [], None
+        include_map_sets = include_map_sets and (item, variant) == ("filled_map", "")
         where, params = self._world_filter("r")
         scope_sql = " AND r.world=? AND r.dimension=?" if place_scope is not None else ""
         args: list[Any] = [since, item, variant, since, *params, *(place_scope or ()), since]
+        product_sql = "(r.item=? AND r.variant=?)"
+        supporters_sql = ""
+        if include_map_sets:
+            set_votes = (
+                " FROM reports s WHERE s.map_set_epoch=r.map_set_epoch "
+                "AND s.phase<>'close' AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans)"
+            )
+            # Keep all map offers in one price-ordered query; filter uncorroborated
+            # sets *before* pagination so a page never has holes or duplicate barrels.
+            product_sql = (
+                f"({product_sql} OR (r.map_set_epoch IS NOT NULL AND "
+                f"(SELECT COUNT(DISTINCT uuid)>=2 OR MAX(uuid=?) {set_votes})))"
+            )
+            supporters_sql = f"CASE WHEN r.map_set_epoch IS NOT NULL THEN (SELECT COUNT(DISTINCT uuid){set_votes}) ELSE "
+            args = [since, since, item, variant, MAP_REVIEWER_UUID, since, since, *params, *(place_scope or ()), since]
         # Only the public current-lots view uses sign-only data, not seller competition.
         # A newer sign scan that starts another offer generation hides the stale stocked state.
         scan_sql = (
@@ -559,12 +619,13 @@ class Database:
             cur = self._conn.execute(
                 "SELECT r.id, r.dimension, r.x, r.y, r.z, r.price_per_item, r.count, r.max_stack, "
                 "r.signs_json, r.ts, r.world, r.candidates_json, r.item, r.variant, "
-                "(SELECT COUNT(DISTINCT uuid) FROM reports s WHERE s.dimension=r.dimension AND "
+                f"{supporters_sql}(SELECT COUNT(DISTINCT uuid) FROM reports s WHERE s.dimension=r.dimension AND "
                 "s.world=r.world AND s.x=r.x AND s.y=r.y AND s.z=r.z AND s.item=r.item AND s.variant=r.variant "
                 "AND s.signs_json=r.signs_json AND s.price_per_item=r.price_per_item "
-                "AND s.generation=r.generation AND s.phase<>'close' AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans)) "
+                "AND s.generation=r.generation AND s.phase<>'close' AND s.ts>=? AND s.uuid NOT IN (SELECT uuid FROM bans))"
+                + (" END" if include_map_sets else "") + ", r.map_set_kind, r.map_set_count, r.map_set_epoch, r.observation_order "
                 "FROM reports r "
-                f"WHERE r.item=? AND r.variant=? AND r.ts>=? AND r.price_per_item IS NOT NULL{where}{scope_sql} "
+                f"WHERE {product_sql} AND r.ts>=? AND r.price_per_item IS NOT NULL{where}{scope_sql} "
                 "AND r.id = (SELECT id FROM reports t WHERE t.dimension=r.dimension AND t.world=r.world "
                 "AND t.x=r.x AND t.y=r.y AND t.z=r.z AND t.ts>=? AND t.uuid NOT IN (SELECT uuid FROM bans) "
                 "ORDER BY t.ts DESC, t.observation_order DESC, t.id DESC LIMIT 1) "
@@ -584,17 +645,27 @@ class Database:
                 # Which picture to show: the latest report alone is not trusted, otherwise any
                 # account could post a "fresh" report of someone else's barrel with its own image.
                 # Among reports of the barrel's CURRENT state (same item and sign text) the preview
-                # confirmed by the most distinct accounts wins; on a tie, the earliest one.
+                # needs two accounts, explicit approval, or a verified reviewer observation.
                 for row in page_rows[:30]:
+                    if include_map_sets and row["map_set_epoch"] is not None:
+                        cover = self._map_set_cover(row["map_set_epoch"], row["observation_order"], since)
+                        if cover is not None:
+                            previews[row["id"]] = cover
+                        continue
                     if row["item"] != "filled_map":
                         continue
                     best = self._conn.execute(
-                        "SELECT map_preview, COUNT(DISTINCT uuid) AS n, MIN(id) AS first FROM reports "
+                        "WITH votes AS MATERIALIZED (SELECT id, uuid, map_preview, observation_order, "
+                        "(uuid=? AND phase<>'close') AS reviewed FROM reports "
                         "WHERE dimension=? AND world=? AND x=? AND y=? AND z=? AND item=? AND variant=? "
                         "AND signs_json=? AND generation=(SELECT generation FROM reports WHERE id=?) AND ts>=? AND map_preview IS NOT NULL "
-                        "AND uuid NOT IN (SELECT uuid FROM bans) "
-                        "GROUP BY map_preview ORDER BY n DESC, first ASC LIMIT 1",
-                        (row["dimension"], row["world"], row["x"], row["y"], row["z"], row["item"],
+                        "AND uuid NOT IN (SELECT uuid FROM bans)) "
+                        "SELECT map_preview, COUNT(DISTINCT uuid) AS n, MIN(id) AS first FROM votes "
+                        "WHERE observation_order >= COALESCE((SELECT MAX(observation_order) FROM votes WHERE reviewed), 0) "
+                        "GROUP BY map_preview HAVING MAX(reviewed) OR COUNT(DISTINCT uuid) >= 2 OR MAX(EXISTS ("
+                        "SELECT 1 FROM approved_map_previews a WHERE a.report_id=votes.id "
+                        "AND a.map_preview=votes.map_preview)) ORDER BY n DESC, first ASC LIMIT 1",
+                        (MAP_REVIEWER_UUID, row["dimension"], row["world"], row["x"], row["y"], row["z"], row["item"],
                          row["variant"], row["signs_json"], row["id"], since),
                     ).fetchone()
                     if best is not None:
@@ -603,21 +674,26 @@ class Database:
         listings = []
         for row in page_rows:
             (report_id, dimension, x, y, z, price, count, max_stack, signs_json, ts, world,
-             candidates_json, stored_item, stored_variant, reporters) = row
+             candidates_json, stored_item, stored_variant, reporters, map_kind, map_count, epoch, _) = row
             signs = json.loads(signs_json)
+            if has_rental_sign(signs):  # Old price rows may predate the rental parser.
+                continue
             listing = {
                 "dimension": dimension, "x": x, "y": y, "z": z, "price": price, "count": count,
                 "maxStack": max_stack, "signs": signs, "lastSeen": ts, "reporters": reporters,
             }
             if world:
                 listing["world"] = world
-            if stored_item == "filled_map" and report_id in previews:
+            map_set = include_map_sets and epoch is not None
+            if map_set:
+                listing["mapSet"] = {"kind": map_kind, "count": map_count}
+            if report_id in previews:
                 listing["mapPreview"] = previews[report_id]
 
             # Only use slot metadata from the candidate matching the exact stored product. Older
             # reports may have no candidate data; their normalized price remains available, while
             # an explicit "slot" offer cannot be represented as a trustworthy purchase pack.
-            slot_size = _slot_size(candidates_json, stored_item, stored_variant)
+            slot_size = 1 if epoch is not None and map_set else _slot_size(candidates_json, stored_item, stored_variant)
             terms = parse_actual_offer(signs, max_stack, slot_size, expected_price=price,
                                        shulker=shulker_size(stored_item, max_stack))
             if terms is not None:
@@ -633,6 +709,82 @@ class Database:
             next_after = (last["price_per_item"], last["dimension"], last["world"],
                           last["x"], last["y"], last["z"])
         return listings, next_after
+
+    def _map_set_cover(self, epoch: int, order: int, since: int) -> str | None:
+        # A conflicting image starts new evidence; neither old pictures nor one
+        # account's repetitions can put an uncorroborated changed image on the market.
+        cover = self._conn.execute(
+            """WITH pictures AS MATERIALIZED (
+                SELECT uuid, map_preview, observation_order FROM reports
+                WHERE map_set_epoch=? AND observation_order<=? AND ts>=? AND phase<>'close'
+                AND map_preview IS NOT NULL AND uuid NOT IN (SELECT uuid FROM bans)
+            ), latest AS (
+                SELECT map_preview FROM pictures ORDER BY observation_order DESC LIMIT 1
+            )
+            SELECT map_preview FROM pictures WHERE observation_order > COALESCE((
+                SELECT MAX(observation_order) FROM pictures WHERE map_preview<>(SELECT map_preview FROM latest)
+            ), 0)
+            GROUP BY map_preview HAVING COUNT(DISTINCT uuid)>=2 OR MAX(uuid=?)""",
+            (epoch, order, since, MAP_REVIEWER_UUID),
+        ).fetchone()
+        return cover["map_preview"] if cover is not None else None
+
+    def barrel_price_history(
+        self, item: str, variant: str, seller: str, dimension: str, world: str,
+        x: int, y: int, z: int, since: int,
+    ) -> list[dict[str, int | float]]:
+        """Public price changes for one barrel, product and sign-named seller.
+
+        Reporter identity, signs, payment and seller names stay server-side. A change
+        of product, owner, rental terms, close, or unreadable price breaks the series.
+        """
+        if is_hidden_market_item(item, variant):
+            return []
+        where, params = self._world_filter("r")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.ts, r.item, r.variant, r.signs_json, r.price_per_item, r.phase "
+                "FROM reports r WHERE r.dimension=? AND r.world=? AND r.x=? AND r.y=? AND r.z=? "
+                f"AND r.ts>=? AND r.uuid NOT IN (SELECT uuid FROM bans){where} "
+                "ORDER BY r.ts, r.observation_order, r.id",
+                (dimension, world, x, y, z, since, *params),
+            ).fetchall()
+
+        points: list[dict[str, int | float]] = []
+        previous: float | None = None
+        wanted_seller = seller.casefold()
+        for row in rows:
+            try:
+                signs = json.loads(row["signs_json"])
+            except (TypeError, ValueError):
+                previous = None
+                continue
+            if (
+                row["item"] != item or row["variant"] != variant
+                or (seller_of(row["signs_json"]) or "").casefold() != wanted_seller
+                or row["phase"] == "close"
+            ):
+                previous = None
+                continue
+            if not isinstance(signs, list):
+                previous = None
+                continue
+            if any(
+                is_rental(normalize(" ".join(str(line) for line in sign)))
+                for sign in signs if isinstance(sign, list)
+            ):
+                previous = None
+                continue
+            price = row["price_per_item"]
+            if (isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not math.isfinite(price) or price <= 0):
+                previous = None
+                continue
+            value = float(price)
+            if previous != value:
+                points.append({"t": row["ts"], "price": value})
+            previous = value
+        return points
 
     def overview(self, since: int) -> dict:
         where, params = self._world_filter()
@@ -688,7 +840,7 @@ class Database:
             total = parsed = changed = 0
             rows = conn.execute(
                 "SELECT id, signs_json, item, variant, count, max_stack, candidates_json, "
-                "price_per_item, parse_error FROM reports"
+                "price_per_item, parse_error, map_set_kind FROM reports"
             ).fetchall()
             for row in rows:
                 total += 1
@@ -696,10 +848,13 @@ class Database:
                     continue  # an empty barrel has no product or price, whatever its sign says
                 signs = json.loads(row["signs_json"])
                 candidates = json.loads(row["candidates_json"]) if row["candidates_json"] else []
-                item, variant, count, max_stack, price, error = resolve_offer(
-                    candidates, signs, {"item": row["item"], "variant": row["variant"],
-                                        "count": row["count"], "maxStack": row["max_stack"]},
-                )
+                if row["map_set_kind"] == "shulker":
+                    item, variant, count, max_stack, price, error = resolve_shulker_map_set(signs, row["count"])
+                else:
+                    item, variant, count, max_stack, price, error = resolve_offer(
+                        candidates, signs, {"item": row["item"], "variant": row["variant"],
+                                            "count": row["count"], "maxStack": row["max_stack"]},
+                    )
                 if price is not None:
                     parsed += 1
                 if (price, error, item, variant, count, max_stack) != (
@@ -710,8 +865,20 @@ class Database:
                         "UPDATE reports SET price_per_item=?, parse_error=?, item=?, variant=?, count=?, "
                         "max_stack=?, slot_size=? WHERE id=?",
                         (price, error, item, variant, count, max_stack,
-                         _slot_size(row["candidates_json"], item, variant), row["id"]),
+                         1 if row["map_set_kind"] is not None else _slot_size(row["candidates_json"], item, variant),
+                         row["id"]),
                     )
+            # Keep the scan as a generation barrier: deleting it would expose old stock.
+            scans = conn.execute(
+                "SELECT rowid, signs_json, item, max_stack FROM sign_scans WHERE price_per_item>0"
+            ).fetchall()
+            for scan in scans:
+                signs = json.loads(scan["signs_json"])
+                if not has_rental_sign(signs):
+                    continue
+                price, _ = parse_price(signs, scan["max_stack"],
+                                       shulker=shulker_size(scan["item"], scan["max_stack"]))
+                conn.execute("UPDATE sign_scans SET price_per_item=? WHERE rowid=?", (price or 0, scan["rowid"]))
             return {"total": total, "parsed": parsed, "unparsed": total - parsed,
                     "changed": changed}
 

@@ -40,13 +40,17 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import config
 from .avatars import BROWSER_TTL_SECONDS, NEGATIVE_TTL_SECONDS, AvatarOverloaded, AvatarService, normalize_avatar_uuid
-from .auth import ChallengeStore, Identity, derive_session_server_id, issue_token, verify_token
+from .auth import (
+    FINANCIAL_SCOPE, FINANCIAL_TOKEN_TTL_SECONDS, STANDARD_SCOPE, ChallengeStore, Identity,
+    derive_session_server_id, issue_token, verify_token,
+)
 from .comment_moderation import contains_blocked_word
 from .config import Settings
 from .db import Database
 from .market import NICK_RE, key_analysis, market_stats
 from .players import PROFILE_LOOKBACK, build_profiles, profile_details
-from .matching import EMPTY_ITEM, resolve_offer
+from .matching import EMPTY_ITEM, map_set_stock, resolve_offer, resolve_shulker_map_set
+from .rentals import current_rentals
 from .sign_scan import (MAX_SCANS_PER_REQUEST, MAX_SIGN_LISTINGS, SCANS_PER_HOUR_PER_ACCOUNT,
                         SCANS_PER_HOUR_PER_IP, SignScanStore, resolve_scan)
 from .observations import (ACK_VERSION, RETRY_SECONDS, LegacyDeliveryError, capture_ms, observed_at,
@@ -57,6 +61,8 @@ from .shop import ShopStore, shulker_blind
 from .site_login import PairingNotFound, PairingUnavailable, SiteLoginStore
 from .spot import OrderIn as SpotOrderIn, SpotStore
 from .paper import Action as PaperAction, PaperStore
+from . import exchange as ex
+from .exchange import ExchangeStore
 from .stats import (HISTORY_RANGES, MAX_UPDATE_ROWS, WINDOWS, HistoryLimit, compute_stats, history,
                     history_updates)
 from .vault import EmptyIn as VaultEmptyIn, MemberIn as VaultMemberIn, OperationIn as VaultOperationIn
@@ -195,6 +201,7 @@ class ReportIn(CaptureIn):
     # This is deliberately untyped/uncapped at model validation: an invalid optional
     # preview must not invalidate the containing report.
     mapPreview: Any = None
+    mapSet: Any = None
     # world id = hashed seed in hex (all PepeLand worlds are "minecraft:overworld"); '' from old mods
     world: str = Field(default="", pattern=r"^[0-9a-f]{0,16}$")
     # Seller dashboard (optional, newer mods): diamonds in the barrel (blocks count as 9), the slot layout,
@@ -501,32 +508,54 @@ class BodySizeLimit:
 class SiteSessionGuard:
     """CSRF/content-type policy and no-store even on validation/limit failures."""
 
-    def __init__(self, app: ASGIApp, local_site: bool, public_profiles: bool = False) -> None:
+    def __init__(self, app: ASGIApp, local_site: bool, public_profiles: bool = False,
+                 pilot_origin: str = "", spot_pilot: bool = False, office_wallet: bool = False) -> None:
         self.app = app
         self.local_site = local_site
         self.public_profiles = public_profiles
+        self.pilot_origin = pilot_origin
+        self.spot_pilot = spot_pilot
+        self.office_wallet = office_wallet
         self.origins = {config.SITE_LOGIN_ORIGIN}
         if local_site:
             self.origins.add(config.SITE_LOGIN_LOCAL_ORIGIN)
+        self.wallet_origins = self.origins | {config.SITE_LOGIN_MIRROR_ORIGIN}
+        if pilot_origin:
+            self.wallet_origins.add(pilot_origin)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         path = scope["path"]
+        financial_auth = path.startswith("/v1/auth/financial/")
         login = path == "/v1/site-login" or path.startswith("/v1/site-login/")
+        site_wallet = path == "/v1/site-wallet" or path.startswith("/v1/site-wallet/")
         comment = path == "/v1/comments" and scope["method"] == "POST"
         portfolio = path == "/v1/portfolio" or path.startswith("/v1/portfolio/") or path == "/v1/site-shop"
         admin_portfolio = path == "/v1/admin/portfolio/assets" or path.startswith("/v1/admin/portfolio/assets/")
         vault = path == "/v1/vault" or path.startswith("/v1/vault/")
+        exchange = path.startswith("/v1/exchange/")
         paper = path == "/v1/site-paper"
         admin_vault = path == "/v1/admin/vault" or path.startswith("/v1/admin/vault/")
         admin_api = path == "/v1/admin" or path.startswith("/v1/admin/")
         players = path == "/v1/players" or path.startswith("/v1/players/")
         shop = path == "/v1/shop" or path.startswith("/v1/shop/")
         if (not login and not comment and not portfolio and not admin_portfolio and not vault
-                and not admin_api and not shop and not players and not paper):
+                and not admin_api and not shop and not players and not exchange and not financial_auth
+                and not site_wallet and not paper):
             await self.app(scope, receive, send)
+            return
+        if exchange:
+            if self.spot_pilot and scope["method"] in {"GET", "HEAD"} and path in {
+                "/v1/exchange/pilot", "/v1/exchange/pilot.js", "/v1/exchange/pilot.css",
+            }:
+                # The public terminal shell carries no account data. Direct
+                # navigation/bookmarks can carry a session cookie and
+                # Sec-Fetch-Site: none; private API requests still use _exchange.
+                await self.app(scope, receive, send)
+                return
+            await self._exchange(scope, receive, send)
             return
 
         response_started = False
@@ -542,6 +571,51 @@ class SiteSessionGuard:
 
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
+        if site_wallet:
+            if not self.office_wallet:
+                await JSONResponse({"error": "office wallet unavailable"}, status_code=404)(
+                    scope, receive, no_store,
+                )
+                return
+            write = scope["method"] not in {"GET", "HEAD"}
+            origins = [v.decode("latin-1") for k, v in raw_headers if k == b"origin"]
+            fetch_sites = [v for k, v in raw_headers if k == b"sec-fetch-site"]
+            public_origin = "https://" + headers.get(b"host", b"").decode("latin-1").lower()
+            # The Pages proxy can rewrite Host. Require the exact public Origin
+            # AND browser-generated same-origin metadata for writes; neither an
+            # allowlisted sibling Origin alone nor a client-supplied forwarding
+            # header establishes the browser's destination.
+            if (
+                ((origins or write) and (len(origins) != 1 or origins[0] not in self.wallet_origins))
+                or (write and public_origin in self.wallet_origins and origins[0] != public_origin)
+                or ((fetch_sites or write) and fetch_sites != [b"same-origin"])
+            ):
+                await JSONResponse({"error": "same origin required"}, status_code=403)(
+                    scope, receive, no_store,
+                )
+                return
+            if b"authorization" in headers:
+                await JSONResponse({"error": "website sign-in required"}, status_code=401)(
+                    scope, receive, no_store,
+                )
+                return
+            if scope["method"] == "POST":
+                receive = await self._strict_json(scope, receive, no_store)
+                if receive is None:
+                    return
+            try:
+                await self.app(scope, receive, no_store)
+            except Exception:
+                if response_started:
+                    raise
+                log.exception("site wallet request failed")
+                await JSONResponse({"error": "office wallet temporarily unavailable"}, status_code=500)(
+                    scope, receive, no_store,
+                )
+            return
+        if financial_auth:
+            await self.app(scope, receive, no_store)
+            return
         if shop:
             # Shop API callers authenticate with bearer tokens, not browser cookies;
             # apply only the cache policy, never the cookie-site CSRF checks below.
@@ -557,11 +631,17 @@ class SiteSessionGuard:
                     scope, receive, no_store,
                 )
             return
+        if paper:
+            await self._local_preview(scope, receive, no_store, vault=True)
+            return
         if players and self.public_profiles:
             await self.app(scope, receive, no_store)
             return
-        if paper:
-            await self._local_preview(scope, receive, no_store, vault=True)
+        pilot_admin = (self.spot_pilot or self.office_wallet) and (
+            admin_vault or path == "/v1/admin/exchange" or path.startswith("/v1/admin/exchange/")
+        )
+        if pilot_admin:
+            await self._local_preview(scope, receive, no_store, vault=True, pilot_admin=True)
             return
         if vault or admin_vault or players:
             await self._local_preview(scope, receive, no_store, vault=not players)
@@ -580,6 +660,10 @@ class SiteSessionGuard:
             await self.app(scope, receive, no_store)
             return
         if admin_api:
+            if path.startswith("/v1/admin/exchange/") and scope["method"] == "POST":
+                receive = await self._strict_json(scope, receive, no_store)
+                if receive is None:
+                    return
             await self.app(scope, receive, no_store)
             return
         # Only cookie-based posts need CSRF checks; the existing mod uses
@@ -601,7 +685,10 @@ class SiteSessionGuard:
             if origin is not None:
                 error = (403, "native client required")
         elif origin is not None:
-            if origin.decode("latin-1") not in self.origins:
+            request_origin = origin.decode("latin-1")
+            login_origin = login and (request_origin == config.SITE_LOGIN_MIRROR_ORIGIN
+                                      or (self.pilot_origin and request_origin == self.pilot_origin))
+            if request_origin not in self.origins and not login_origin:
                 error = (403, "origin not allowed")
         elif scope["method"] != "GET":
             error = (403, "origin required")
@@ -616,7 +703,153 @@ class SiteSessionGuard:
             return
         await self.app(scope, receive, no_store)
 
-    async def _local_preview(self, scope: Scope, receive: Receive, send: Send, *, vault: bool) -> None:
+    async def _exchange(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """/v1/exchange/*: anonymous GETs stay cacheable; credentials mean no-store.
+
+        Bearer (mod) requests carry no ambient browser credential and skip the
+        cookie CSRF checks; cookie (website) requests get the same Origin /
+        Sec-Fetch-Site rules as other private site routes. Every POST must be a
+        single unambiguous JSON object.
+        """
+        raw_headers = scope.get("headers") or []
+        headers = dict(raw_headers)
+        bearer = b"authorization" in headers
+        cookie = b"cookie" in headers
+        method = scope["method"]
+        if method in {"GET", "HEAD"} and not bearer and not cookie:
+            async def vary(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    message["headers"] = [*message.get("headers", []), (b"vary", b"Authorization, Cookie")]
+                await send(message)
+
+            await self.app(scope, receive, vary)
+            return
+
+        async def no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    (k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"
+                ] + [(b"cache-control", b"no-store"), (b"vary", b"Authorization, Cookie")]
+            await send(message)
+
+        error: tuple[int, str] | None = None
+        if not bearer:
+            origin = headers.get(b"origin")
+            fetch_site = headers.get(b"sec-fetch-site")
+            if sum(k == b"origin" for k, _ in raw_headers) > 1 or sum(
+                k == b"sec-fetch-site" for k, _ in raw_headers
+            ) > 1:
+                error = (403, "cross-origin request not allowed")
+            elif fetch_site is not None and fetch_site != b"same-origin":
+                error = (403, "cross-origin request not allowed")
+            elif origin is not None and origin.decode("latin-1") not in self.origins and not (
+                self.pilot_origin and origin.decode("latin-1") == self.pilot_origin
+            ):
+                error = (403, "origin not allowed")
+            elif method not in {"GET", "HEAD"} and origin is None:
+                error = (403, "origin required")
+        if error:
+            await JSONResponse({"error": error[1]}, status_code=error[0])(scope, receive, no_store)
+            return
+        if method == "POST":
+            receive = await self._strict_json(scope, receive, no_store)
+            if receive is None:
+                return
+        started = False
+
+        async def tracked(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await no_store(message)
+
+        try:
+            await self.app(scope, receive, tracked)
+        except Exception:
+            if started:
+                raise
+            log.exception("exchange request failed")
+            await JSONResponse({"error": "exchange temporarily unavailable"}, status_code=500)(
+                scope, receive, no_store,
+            )
+
+    @staticmethod
+    async def _strict_json(scope: Scope, receive: Receive, send: Send) -> Receive | None:
+        """Read the whole body once; reject non-JSON, duplicate keys, NaN or non-objects.
+
+        Returns a replaying receive callable, or None once an error response was sent.
+        """
+        raw_headers = scope.get("headers") or []
+        headers = dict(raw_headers)
+        if (
+            sum(k == b"content-type" for k, _ in raw_headers) != 1
+            or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
+        ):
+            await JSONResponse({"error": "application/json required"}, status_code=415)(scope, receive, send)
+            return None
+        # FastAPI's normal JSON parser accepts duplicate keys and NaN. A
+        # custody mutation must have exactly one unambiguous JSON meaning.
+        length = headers.get(b"content-length")
+        try:
+            too_big = length is not None and int(length) > config.MAX_BODY_BYTES
+            invalid_length = length is not None and int(length) < 0
+        except ValueError:
+            too_big, invalid_length = False, True
+        if sum(k == b"content-length" for k, _ in raw_headers) > 1 or invalid_length:
+            await JSONResponse({"error": "invalid content length"}, status_code=400)(scope, receive, send)
+            return None
+        if too_big:
+            await BodySizeLimit._reject(scope, receive, send)
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return None
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > config.MAX_BODY_BYTES:
+                await BodySizeLimit._reject(scope, receive, send)
+                return None
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict:
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+
+        def invalid_constant(_: str) -> None:
+            raise ValueError("invalid JSON constant")
+
+        try:
+            parsed = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
+                                parse_constant=invalid_constant)
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON object required")
+        except (ValueError, RecursionError):
+            await JSONResponse({"error": "invalid JSON object"}, status_code=400)(scope, receive, send)
+            return None
+        original_receive = receive
+        sent = False
+
+        async def replay() -> Message:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await original_receive()
+
+        return replay
+
+    async def _local_preview(self, scope: Scope, receive: Receive, send: Send, *,
+                             vault: bool, pilot_admin: bool = False) -> None:
         """Fail closed before routing/body parsing; forwarded headers are not authority."""
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
@@ -628,7 +861,7 @@ class SiteSessionGuard:
         except ValueError:
             loopback = False
         if (
-            not self.local_site or not loopback or scope.get("scheme") != "http"
+            not (self.local_site or pilot_admin) or not loopback or scope.get("scheme") != "http"
             or origin_url.scheme != "http" or origin_url.path or origin_url.query or origin_url.fragment
             or origin_url.username is not None or origin_url.password is not None
             or sum(k == b"host" for k, _ in raw_headers) != 1
@@ -649,72 +882,9 @@ class SiteSessionGuard:
             await JSONResponse({"error": "same local origin required"}, status_code=403)(scope, receive, send)
             return
         if vault and scope["method"] == "POST":
-            if (
-                sum(k == b"content-type" for k, _ in raw_headers) != 1
-                or headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower() != b"application/json"
-            ):
-                await JSONResponse({"error": "application/json required"}, status_code=415)(scope, receive, send)
+            receive = await self._strict_json(scope, receive, send)
+            if receive is None:
                 return
-            # FastAPI's normal JSON parser accepts duplicate keys and NaN. A
-            # custody mutation must have exactly one unambiguous JSON meaning.
-            length = headers.get(b"content-length")
-            try:
-                too_big = length is not None and int(length) > config.MAX_BODY_BYTES
-                invalid_length = length is not None and int(length) < 0
-            except ValueError:
-                too_big, invalid_length = False, True
-            if sum(k == b"content-length" for k, _ in raw_headers) > 1 or invalid_length:
-                await JSONResponse({"error": "invalid content length"}, status_code=400)(scope, receive, send)
-                return
-            if too_big:
-                await BodySizeLimit._reject(scope, receive, send)
-                return
-            chunks: list[bytes] = []
-            size = 0
-            while True:
-                message = await receive()
-                if message["type"] == "http.disconnect":
-                    return
-                chunk = message.get("body", b"")
-                size += len(chunk)
-                if size > config.MAX_BODY_BYTES:
-                    await BodySizeLimit._reject(scope, receive, send)
-                    return
-                chunks.append(chunk)
-                if not message.get("more_body", False):
-                    break
-            body = b"".join(chunks)
-
-            def unique_object(pairs: list[tuple[str, Any]]) -> dict:
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            def invalid_constant(_: str) -> None:
-                raise ValueError("invalid JSON constant")
-
-            try:
-                parsed = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
-                                    parse_constant=invalid_constant)
-                if not isinstance(parsed, dict):
-                    raise ValueError("JSON object required")
-            except (ValueError, RecursionError):
-                await JSONResponse({"error": "invalid JSON object"}, status_code=400)(scope, receive, send)
-                return
-            original_receive = receive
-            sent = False
-
-            async def replay() -> Message:
-                nonlocal sent
-                if not sent:
-                    sent = True
-                    return {"type": "http.request", "body": body, "more_body": False}
-                return await original_receive()
-
-            receive = replay
         started = False
 
         async def mark_started(message: Message) -> None:
@@ -806,7 +976,7 @@ class KeyedCache:
             return
         names = {f"{item}@{variant}" if variant else item for item, variant in keys}
         def invalid(key):
-            return key[0] in {"listings", "analysis", "history", "history-updates"} and key[1] in names
+            return key[0] in {"listings", "listing-history", "analysis", "history", "history-updates"} and key[1] in names
 
         with self._lock:
             for key in list(self._values):
@@ -832,6 +1002,7 @@ LISTINGS_DEFAULT_LIMIT = 200
 LISTINGS_MAX_LIMIT = 250
 LISTINGS_PREVIEW_MAX_LIMIT = 30
 LOCAL_SITE_DIRECTORY = Path(__file__).resolve().parent.parent / "site"
+SPOT_PILOT_DIRECTORY = Path(__file__).resolve().parent / "spot_pilot"
 
 
 # --- application -----------------------------------------------------------------
@@ -850,11 +1021,18 @@ def create_app(
     sign_scans = SignScanStore(db)
     local_site = os.environ.get("PPLTRADES_LOCAL_SITE") == "1"
     public_profiles = os.environ.get("PPLTRADES_PUBLIC_PROFILES") == "1"
-    vault_store = VaultStore(db) if local_site else None
-    spot_store = SpotStore(db) if vault_store is not None else None
+    vault = VaultStore(db)
+    office_wallet = os.environ.get("PPLTRADES_OFFICE_WALLET") == "1"
+    vault_store = vault if local_site or settings.exchange.spot_pilot or office_wallet else None
+    spot_store = SpotStore(db) if local_site else None
     paper_store = PaperStore() if local_site else None
+    # Always installed (CREATE IF NOT EXISTS); EXCHANGE_ENABLED gates every write.
+    exchange = ExchangeStore(db, settings.exchange)
     vault_point = os.environ.get("PPLTRADES_VAULT_POINT", "").strip()[:120] or None
+    moh_bank = {key: os.environ.get("PPLTRADES_MOH_" + key.upper(), "").strip()[:1024]
+                for key in ("description", "deposit", "withdraw", "url")}
     challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
+    financial_challenges = ChallengeStore(config.CHALLENGE_TTL_SECONDS)
     limiter = RateLimiter()
     public_cache = KeyedCache()
     avatars = AvatarService()
@@ -879,21 +1057,36 @@ def create_app(
                 log.exception("purge failed")
             await asyncio.sleep(3600)
 
+    async def exchange_risk_loop() -> None:
+        # Marks, interest, circuit-breaker reopen and liquidations; idempotent.
+        while True:
+            await asyncio.sleep(settings.exchange.risk_interval_seconds)
+            # A paused spot pilot still releases unsold primary inventory at expiry.
+            if not settings.exchange.enabled and not settings.exchange.spot_pilot:
+                continue
+            try:
+                await asyncio.to_thread(exchange.risk_tick)
+            except Exception:  # keep the loop alive
+                log.exception("exchange risk tick failed")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.http = httpx.AsyncClient(transport=http_transport, timeout=10.0)
         task = asyncio.create_task(purge_loop())
+        risk_task = asyncio.create_task(exchange_risk_loop())
         try:
             yield
         finally:
             task.cancel()
+            risk_task.cancel()
             await app.state.http.aclose()
             db.close()
 
     app = FastAPI(title="PPLTrades", lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url=None)
     app.add_middleware(BodySizeLimit, limit=config.MAX_BODY_BYTES)
-    app.add_middleware(SiteSessionGuard, local_site=local_site, public_profiles=public_profiles)
+    app.add_middleware(SiteSessionGuard, local_site=local_site, public_profiles=public_profiles, office_wallet=office_wallet,
+                       pilot_origin=settings.exchange.pilot_origin, spot_pilot=settings.exchange.spot_pilot)
     app.state.settings = settings
     app.state.db = db
     app.state.avatars = avatars
@@ -902,6 +1095,7 @@ def create_app(
     app.state.sign_scans = sign_scans
     app.state.vault = vault_store
     app.state.spot = spot_store
+    app.state.exchange = exchange
 
     @app.exception_handler(HTTPException)
     async def http_error(_: Request, exc: HTTPException) -> JSONResponse:
@@ -958,6 +1152,20 @@ def create_app(
         ident = verify_token(settings.secret, authorization[len("Bearer "):].strip())
         if ident is None:
             raise HTTPException(401, "invalid token")
+        if db.is_banned(ident.uuid):
+            raise HTTPException(403, "banned")
+        return ident
+
+    def financial_identity(authorizations: list[str]) -> Identity:
+        if len(authorizations) != 1 or not authorizations[0].startswith("Bearer "):
+            raise HTTPException(401, "financial token required")
+        ident = verify_token(settings.secret, authorizations[0][len("Bearer "):].strip(), scope=FINANCIAL_SCOPE)
+        if ident is None or not UUID_RE.fullmatch(ident.uuid):
+            raise HTTPException(401, "financial token required")
+        return ident
+
+    def require_financial_identity(request: Request) -> Identity:
+        ident = financial_identity(request.headers.getlist("authorization"))
         if db.is_banned(ident.uuid):
             raise HTTPException(403, "banned")
         return ident
@@ -1024,7 +1232,8 @@ def create_app(
         set_site_cookie(request, response, secret)
         # A fresh login supersedes both pending attempts and the old account.
         clear_site_cookie(request, response, session=True)
-        return {"code": code, "expiresAt": expires_at}
+        return {"code": code, "expiresAt": expires_at,
+                **({"spotPilot": True} if settings.exchange.spot_pilot else {})}
 
     @app.post("/v1/site-login/status")
     def site_login_status(body: SiteLoginEmptyIn, request: Request, response: Response) -> dict:
@@ -1054,6 +1263,12 @@ def create_app(
     def site_login_session(request: Request, response: Response) -> dict:
         rate_limit("site-session", client_ip(request), 120, 60)
         _, session = site_cookies(request)
+        if office_wallet and request.query_params.get("balance") == "1":
+            result = site_logins.with_session(session, lambda conn, player: {
+                "account": player, "availableUnits": ex._balance(conn, player["uuid"], ex.DIA)[0],
+            })
+            if result is not None:
+                return result
         account = site_logins.session(session)
         if account is None and session is not None:
             clear_site_cookie(request, response, session=True)
@@ -1128,7 +1343,7 @@ def create_app(
 
     @app.post("/v1/site-login/approve", dependencies=[Depends(site_mod_ip_limit)])
     def site_login_approve(
-        body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_identity)],
+        body: SiteLoginCodeIn, ident: Annotated[Identity, Depends(require_financial_identity)],
     ) -> dict:
         rate_limit("site-mod-account", ident.uuid, 60, 60)
         site_logins.approve(body.code, ident)
@@ -1144,10 +1359,17 @@ def create_app(
     def client_config() -> dict:
         """Settings the mod reads on join: barrels are collected only in these worlds (empty = all),
         plus the latest mod release for the in-game update notice (omitted when not configured)."""
-        result: dict[str, Any] = {"tradingWorlds": list(settings.trading_worlds)}
+        result: dict[str, Any] = {
+            "tradingWorlds": list(settings.trading_worlds),
+            "observationProtocol": 2,
+        }
         if settings.latest_mod_version and settings.mod_download_url.startswith("https://"):
             result["latestVersion"] = settings.latest_mod_version
             result["downloadUrl"] = settings.mod_download_url
+        if office_wallet:
+            result["officeWallet"] = True
+        if moh_bank["deposit"] or moh_bank["withdraw"]:
+            result["mohBank"] = moh_bank
         if settings.mc_oauth_enabled:
             # The website shows "login through the Minecraft server" only when set.
             result["mcAuthServer"] = settings.mc_oauth_display_server
@@ -1158,12 +1380,20 @@ def create_app(
         rate_limit("auth", client_ip(request), settings.auth_per_minute_per_ip, 60)
         return {"serverId": challenges.create(), "authVersion": 2}
 
-    @app.post("/v1/auth/verify")
-    async def verify(body: VerifyIn, request: Request) -> dict:
+    @app.get("/v1/auth/financial/challenge")
+    def financial_challenge(request: Request) -> dict:
         rate_limit("auth", client_ip(request), settings.auth_per_minute_per_ip, 60)
+        return {"serverId": financial_challenges.create(), "authVersion": 2}
+
+    async def verify_mojang(
+        body: VerifyIn, request: Request, store: ChallengeStore, *, financial: bool,
+    ) -> dict:
+        rate_limit("auth", client_ip(request), settings.auth_per_minute_per_ip, 60)
+        if financial and body.clientNonce is None:
+            raise HTTPException(400, "clientNonce required")
         if not USERNAME_RE.fullmatch(body.username) or not SERVER_ID_RE.fullmatch(body.serverId):
             raise HTTPException(401, "invalid username or serverId")
-        if not challenges.consume(body.serverId):
+        if not store.consume(body.serverId):
             raise HTTPException(401, "unknown or expired serverId")
         # Derive only from a live, single-use challenge, never a supplied Mojang proof.
         session_server_id = (
@@ -1188,9 +1418,22 @@ def create_app(
             raise HTTPException(401, "session not verified")
         if db.is_banned(uuid):
             raise HTTPException(403, "banned")
-        exp = int(time.time()) + settings.token_ttl_seconds
-        return {"token": issue_token(settings.secret, uuid, name, exp), "expiresAt": exp,
-                "uuid": uuid, "name": name, "expiresIn": settings.token_ttl_seconds}
+        ttl = FINANCIAL_TOKEN_TTL_SECONDS if financial else settings.token_ttl_seconds
+        scope = FINANCIAL_SCOPE if financial else STANDARD_SCOPE
+        exp = int(time.time()) + ttl
+        result = {"token": issue_token(settings.secret, uuid, name, exp, scope=scope),
+                  "expiresAt": exp, "uuid": uuid, "name": name, "expiresIn": ttl}
+        if financial:
+            result["scope"] = scope
+        return result
+
+    @app.post("/v1/auth/verify")
+    async def verify(body: VerifyIn, request: Request) -> dict:
+        return await verify_mojang(body, request, challenges, financial=False)
+
+    @app.post("/v1/auth/financial/verify")
+    async def financial_verify(body: VerifyIn, request: Request) -> dict:
+        return await verify_mojang(body, request, financial_challenges, financial=True)
 
     @app.get("/v2/observation-window")
     def observation_window(request: Request, ident: Annotated[Identity, Depends(require_identity)]) -> dict:
@@ -1250,6 +1493,10 @@ def create_app(
                 {"item": r.item, "variant": r.variant, "count": r.count, "maxStack": r.maxStack},
                 empty=r.empty,
             )
+            slots = [s.model_dump(exclude_none=True) for s in r.slots] if r.slots is not None else None
+            map_set = map_set_stock(r.mapSet, slots or [], item, variant, count)
+            if map_set is not None and map_set[0] == "shulker":
+                item, variant, count, max_stack, price, error = resolve_shulker_map_set(r.signs, map_set[2])
             rows.append({
                 "ts": now, "uuid": ident.uuid, "name": ident.name,
                 "server": body.server, "world": r.world, "dimension": r.dimension,
@@ -1258,14 +1505,15 @@ def create_app(
                 "candidates_json": json.dumps(candidates, ensure_ascii=False) if candidates else "",
                 "distinct_items": r.distinctItems,
                 "signs_json": json.dumps(r.signs, ensure_ascii=False),
-                "map_preview": normalize_map_preview(r.mapPreview) if item == "filled_map" else None,
+                "map_preview": normalize_map_preview(r.mapPreview)
+                if map_set is not None or (item == "filled_map" and r.mapSet is None) else None,
+                **({"map_set_kind": map_set[0], "map_set_count": map_set[1]} if map_set is not None else {}),
                 "price_per_item": price, "parse_error": error,
                 "mod_version": body.modVersion,
                 **capture, "payment": r.payment, "phase": r.phase,
                 "observation_id": r.observationId, "open_observation_id": r.openObservationId,
                 "buyer": buyer_hash,
-                "slots_json": json.dumps([s.model_dump(exclude_none=True) for s in r.slots], separators=(",", ":"))
-                if r.slots is not None else None,
+                "slots_json": json.dumps(slots, separators=(",", ":")) if slots is not None else None,
                 # Mods before 1.0.6.2 count a shulker box as itself, not its goods: their reading of
                 # a barrel with shulkers says nothing about the stock kept inside them.
                 "shulker_blind": shulker_blind(
@@ -1318,6 +1566,9 @@ def create_app(
             if capture is None:
                 record_outcome(outcomes, scan.observationId, "rejected", "missing_capture")
                 continue
+            # Older clients mark unknown sign text as withdrawn. Only an absent sign is
+            # an explicit withdrawal; unchanged unknown text must not erase known stock.
+            explicit_withdrawal = scan.withdrawn and not scan.signs
             price = None if scan.withdrawn else resolve_scan(scan.item, scan.variant, scan.maxStack, scan.signs)
             # A legacy, now-unparseable update can supersede an earlier offer at a
             # known place without occupying storage for arbitrary new non-offers.
@@ -1327,7 +1578,7 @@ def create_app(
                 "variant": scan.variant if price is not None else "", "max_stack": scan.maxStack,
                 "signs_json": json.dumps(scan.signs, ensure_ascii=False), "price_per_item": price or 0.0,
                 **capture, "ts": capture["observed_at"], "received_at": now_ms // 1000,
-                "uuid": ident.uuid, "only_known": price is None and not scan.withdrawn,
+                "uuid": ident.uuid, "only_known": price is None and not explicit_withdrawal,
                 "observation_id": scan.observationId,
             })
         changed_keys: set[tuple[str, str]] = set()
@@ -1356,6 +1607,15 @@ def create_app(
     def prices(request: Request) -> dict:
         rate_limit("prices", client_ip(request), config.PRICES_PER_MINUTE_PER_IP, 60)
         return price_snapshot()
+
+    @app.get("/v1/rentals")
+    def rentals(request: Request) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+
+        def load() -> dict:
+            return {"listings": current_rentals(db, int(time.time()) - WINDOWS["week"])}
+
+        return public_cache.get_or_compute(("rentals",), min(settings.prices_cache_seconds, 60), load)
 
     # --- seller dashboard (the mod's "My barrels") -------------------------------
 
@@ -1583,6 +1843,460 @@ def create_app(
             raise HTTPException(404, "Not Found")
         return {"operation": require_vault_store().admin_transition(operation_id, target)}
 
+    # --- real-diamond share exchange (docs/exchange-api.md) ---------------------
+
+    def spot_pilot_file(name: str, media_type: str) -> FileResponse:
+        if not settings.exchange.spot_pilot:
+            raise HTTPException(404, "Not Found")
+        return FileResponse(SPOT_PILOT_DIRECTORY / name, media_type=media_type, headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+                                       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "X-Robots-Tag": "noindex, nofollow",
+        })
+
+    @app.get("/v1/exchange/pilot", include_in_schema=False)
+    def spot_pilot_page() -> FileResponse:
+        return spot_pilot_file("index.html", "text/html")
+
+    @app.get("/v1/exchange/pilot.js", include_in_schema=False)
+    def spot_pilot_js() -> FileResponse:
+        return spot_pilot_file("pilot.js", "text/javascript")
+
+    @app.get("/v1/exchange/pilot.css", include_in_schema=False)
+    def spot_pilot_css() -> FileResponse:
+        return spot_pilot_file("pilot.css", "text/css")
+
+    def exchange_account(request: Request, action: Callable[[Any, str], Any], *, write: bool) -> Any:
+        """Run ``action(conn, uuid)`` in one BEGIN IMMEDIATE transaction.
+
+        Identity is the Minecraft UUID from either the mod's financial Bearer token or the
+        website session cookie; Bearer wins when both are present.
+        """
+        ip = client_ip(request)
+        rate_limit("exchange-write-ip" if write else "exchange-read-ip", ip, 120 if write else 240, 60)
+        authorizations = request.headers.getlist("authorization")
+
+        def limited(conn, uuid: str) -> Any:
+            expected = request.headers.getlist("x-exchange-account")
+            if (expected or (write and settings.exchange.spot_pilot and not authorizations)) and expected != [uuid]:
+                raise HTTPException(409, "exchange account changed; refresh before trading")
+            mode = request.headers.getlist("x-exchange-mode") if write else []
+            if mode and (mode != ["spot-pilot"] or not settings.exchange.spot_pilot):
+                raise HTTPException(409, "server is not running the spot pilot")
+            rate_limit("exchange-write-account" if write else "exchange-read-account", uuid,
+                       60 if write else 120, 60)
+            return action(conn, uuid)
+
+        if authorizations:
+            ident = financial_identity(authorizations)
+
+            def run(conn) -> Any:
+                if conn.execute("SELECT 1 FROM bans WHERE uuid=?", (ident.uuid,)).fetchone():
+                    raise HTTPException(403, "banned")
+                return limited(conn, ident.uuid)
+
+            return db._tx(run, immediate=True)
+        _, session = site_cookies(request)
+        result = site_logins.with_session(session, lambda conn, account: limited(conn, account["uuid"]))
+        if result is None:
+            raise HTTPException(401, "login required")
+        return result
+
+    def has_credentials(request: Request) -> bool:
+        return "authorization" in request.headers or site_cookies(request)[1] is not None
+
+    def exchange_public(key: tuple, max_age: int, loader: Callable[[Any], dict]) -> dict:
+        return public_cache.get_or_compute(("exchange",) + key, max_age, lambda: db._tx(loader))
+
+    def after_trades(result: dict) -> None:
+        # Risk is re-evaluated right after every trade, outside the order's transaction.
+        if result.get("trades"):
+            try:
+                exchange.risk_tick()
+            except Exception:
+                log.exception("post-trade exchange risk tick failed")
+
+    @app.get("/v1/exchange/instruments")
+    def exchange_instruments(request: Request, response: Response) -> dict:
+        rate_limit("exchange-public-ip", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        response.headers["Cache-Control"] = "public, max-age=10"
+        return exchange_public(("instruments",), 5, lambda conn: {
+            "unitsPerDiamond": ex.UNITS, "exchangeEnabled": settings.exchange.enabled,
+            "spotPilot": settings.exchange.spot_pilot,
+            "minecraftCodeServer": settings.mc_oauth_display_server if settings.mc_oauth_enabled else None,
+            "instruments": exchange.instruments(conn),
+        })
+
+    @app.get("/v1/exchange/market")
+    def exchange_market(
+        request: Request, response: Response,
+        symbol: Annotated[str, Query(pattern=ex.SYMBOL_PATTERN)],
+        depth: Annotated[int, Query(ge=1, le=50)] = 20,
+    ) -> dict:
+        rate_limit("exchange-public-ip", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        public = exchange_public(("market", symbol, depth), 1, lambda conn: exchange.market(conn, symbol, depth))
+        if not has_credentials(request):
+            response.headers["Cache-Control"] = "public, max-age=2"
+            return {**public, "account": None}
+        account = exchange_account(request, lambda conn, uuid: exchange.account(conn, uuid, symbol), write=False)
+        return {**public, "account": account}
+
+    @app.get("/v1/exchange/candles")
+    def exchange_candles(
+        request: Request, response: Response,
+        symbol: Annotated[str, Query(pattern=ex.SYMBOL_PATTERN)],
+        interval: Annotated[str, Query(pattern=r"^(1m|5m|1h|1d)$")] = "5m",
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    ) -> dict:
+        rate_limit("exchange-public-ip", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        response.headers["Cache-Control"] = "public, max-age=15"
+        return exchange_public(("candles", symbol, interval, limit), 10,
+                               lambda conn: exchange.candles(conn, symbol, interval, limit))
+
+    def office_player(request: Request, response: Response) -> Identity:
+        if not office_wallet:
+            raise HTTPException(404, "office wallet unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        if "origin" in request.headers or "cookie" in request.headers:
+            raise HTTPException(401, "mod authentication required")
+        ident = require_financial_identity(request)
+        if request.headers.getlist("x-exchange-account") != [ident.uuid]:
+            raise HTTPException(409, "account changed")
+        rate_limit("office-ip", client_ip(request), 120, 60)
+        rate_limit("office-player", ident.uuid, 30, 60)
+        return ident
+
+    def office_balance_for(conn, uuid: str) -> dict:
+        account = exchange.account(conn, uuid)
+        requests = exchange.office_requests(conn, uuid)
+        journal = exchange.history(conn, uuid, None, 100)
+        entries = journal["entries"]
+        trade_ids = [entry["tradeId"] for entry in entries if entry["tradeId"] is not None]
+        trades = {}
+        if trade_ids:
+            marks = ",".join("?" for _ in trade_ids)
+            trades = {
+                row["id"]: row for row in conn.execute(
+                    "SELECT t.id,t.buyer,t.seller,t.buyer_fee,t.seller_fee,i.symbol "
+                    "FROM ex_trades t JOIN ex_instruments i ON i.id=t.instrument_id "
+                    f"WHERE t.id IN ({marks}) AND (t.buyer=? OR t.seller=?)",
+                    (*trade_ids, uuid, uuid),
+                ).fetchall()
+            }
+        movements = []
+        for entry in entries:
+            delta = sum(line["available"] + line["reserved"] for line in entry["lines"]
+                        if line["asset"] == ex.DIA)
+            if not delta:
+                continue
+            movement = {"id": entry["id"], "kind": entry["kind"], "createdAt": entry["createdAt"],
+                        "delta": delta}
+            trade = trades.get(entry["tradeId"])
+            if trade is not None:
+                buyer = trade["buyer"] == uuid
+                movement.update({"symbol": trade["symbol"], "side": "buy" if buyer else "sell",
+                                 "fee": trade["buyer_fee"] if buyer else trade["seller_fee"]})
+            movements.append(movement)
+        return {"uuid": uuid, "unitsPerDiamond": ex.UNITS, "diamonds": account["diamonds"],
+                "officeWallet": True, "withdrawals": requests, "withdrawal": requests[0] if requests else None,
+                "history": movements, "historyCursor": max((entry["id"] for entry in entries), default=0)}
+
+    @app.get("/v1/exchange/wallet")
+    def office_balance(ident: Annotated[Identity, Depends(office_player)]) -> dict:
+        return db._tx(lambda conn: office_balance_for(conn, ident.uuid))
+
+    @app.post("/v1/exchange/wallet/withdrawals")
+    def office_withdrawal(body: ex.OfficeWithdrawalIn, ident: Annotated[Identity, Depends(office_player)]) -> dict:
+        rate_limit("office-withdraw", ident.uuid, 10, 60)
+        return db._tx(lambda conn: exchange.office_withdraw(conn, ident.uuid, body), immediate=True)
+
+    @app.post("/v1/exchange/wallet/deposit-notices")
+    def office_deposit_notice(
+        body: ex.OfficeWithdrawalIn, ident: Annotated[Identity, Depends(office_player)],
+    ) -> dict:
+        return db._tx(
+            lambda conn: exchange.office_deposit_notice(conn, ident.uuid, ident.name, body),
+            immediate=True,
+        )
+
+    def site_office_account(
+        request: Request, action: Callable[[Any, dict[str, str]], dict], *, write_limit: str | None = None,
+    ) -> dict:
+        rate_limit("office-ip", client_ip(request), 120, 60)
+        _, session = site_cookies(request)
+        if not session:
+            raise HTTPException(401, "login required")
+
+        def run(conn, account: dict[str, str]) -> dict:
+            uuid = account["uuid"]
+            if not UUID_RE.fullmatch(uuid) or request.headers.getlist("x-exchange-account") != [uuid]:
+                raise HTTPException(409, "account changed")
+            rate_limit("office-player", uuid, 30, 60)
+            if write_limit:
+                rate_limit(write_limit, uuid, 10, 60)
+            return action(conn, account)
+
+        result = site_logins.with_session(session, run)
+        if result is None:
+            raise HTTPException(401, "login required")
+        return result
+
+    @app.get("/v1/site-wallet")
+    def site_wallet_balance(request: Request) -> dict:
+        return site_office_account(request, lambda conn, account: office_balance_for(conn, account["uuid"]))
+
+    @app.post("/v1/site-wallet/withdrawals")
+    def site_wallet_withdrawal(body: ex.OfficeWithdrawalIn, request: Request) -> dict:
+        return site_office_account(
+            request, lambda conn, account: exchange.office_withdraw(conn, account["uuid"], body),
+            write_limit="office-withdraw",
+        )
+
+    @app.post("/v1/site-wallet/deposit-notices")
+    def site_wallet_deposit_notice(body: ex.OfficeWithdrawalIn, request: Request) -> dict:
+        return site_office_account(
+            request, lambda conn, account: exchange.office_deposit_notice(
+                conn, account["uuid"], account["nickname"], body,
+            ),
+            write_limit="office-deposit-notice",
+        )
+
+    @app.get("/v1/exchange/account")
+    def exchange_get_account(request: Request) -> dict:
+        return exchange_account(request, lambda conn, uuid: exchange.account(conn, uuid), write=False)
+
+    @app.get("/v1/exchange/history")
+    def exchange_history(
+        request: Request,
+        before: Annotated[int | None, Query(ge=1, le=MAX_SAFE_INTEGER)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> dict:
+        return exchange_account(request, lambda conn, uuid: exchange.history(conn, uuid, before, limit), write=False)
+
+    @app.get("/v1/exchange/orders")
+    def exchange_orders(
+        request: Request,
+        before: Annotated[int | None, Query(ge=1, le=MAX_SAFE_INTEGER)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> dict:
+        def read(conn, uuid: str) -> dict:
+            orders = exchange.order_history(conn, uuid, before, limit)
+            return {"orders": orders, "nextBefore": orders[-1]["id"] if len(orders) == limit else None}
+
+        return exchange_account(request, read, write=False)
+
+    @app.post("/v1/exchange/preview")
+    def exchange_preview(body: ex.OrderPreviewIn, request: Request) -> dict:
+        return exchange_account(request, lambda conn, uuid: exchange.preview_order(conn, uuid, body), write=False)
+
+    def require_offering_pilot() -> None:
+        if not settings.exchange.spot_pilot:
+            raise HTTPException(404, "Not Found")
+
+    def company_site_account(request: Request, action: Callable[[Any, str], Any], *, write: bool) -> Any:
+        require_offering_pilot()
+        if request.headers.getlist("authorization"):
+            raise HTTPException(401, "website sign-in required")
+        return exchange_account(request, action, write=write)
+
+    @app.get("/v1/exchange/companies/mine")
+    def exchange_my_companies(request: Request) -> dict:
+        return company_site_account(request, exchange.company_dashboard, write=False)
+
+    @app.post("/v1/exchange/companies/{symbol}/draft")
+    def exchange_save_company_draft(
+        symbol: Annotated[str, ApiPath(pattern=ex.SYMBOL_PATTERN)], body: ex.OfferingDraftIn, request: Request,
+    ) -> dict:
+        return company_site_account(
+            request, lambda conn, uuid: exchange.save_company_draft(conn, uuid, symbol, body), write=True,
+        )
+
+    @app.get("/v1/exchange/offerings")
+    def exchange_offerings(request: Request, response: Response) -> dict:
+        require_offering_pilot()
+        rate_limit("exchange-public-ip", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        response.headers["Cache-Control"] = "no-store"
+        return db._tx(lambda conn: {"serverTime": int(ex.time.time()), **exchange.public_offerings(conn)})
+
+    def primary_account(request: Request, action: Callable[[Any, str], Any]) -> Any:
+        require_offering_pilot()
+        if request.headers.getlist("authorization"):
+            if "cookie" in request.headers or "origin" in request.headers:
+                raise HTTPException(401, "mixed credentials")
+            if ("x-exchange-account" not in request.headers
+                    or request.headers.getlist("x-exchange-mode") != ["spot-pilot"]):
+                raise HTTPException(409, "refresh exchange account before buying")
+        return exchange_account(request, action, write=True)
+
+    @app.post("/v1/exchange/offerings/{sale_id}/preview")
+    def exchange_offering_preview(
+        sale_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)],
+        body: ex.PrimaryQuoteIn, request: Request,
+    ) -> dict:
+        return primary_account(
+            request, lambda conn, uuid: exchange.primary_quote(conn, uuid, sale_id, body.quantity),
+        )
+
+    @app.post("/v1/exchange/offerings/{sale_id}/buy")
+    def exchange_offering_buy(
+        sale_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)], body: ex.PrimaryOrderIn, request: Request,
+    ) -> dict:
+        result = primary_account(
+            request, lambda conn, uuid: exchange.primary_buy(conn, uuid, sale_id, body),
+        )
+        after_trades(result)
+        return result
+
+    @app.post("/v1/exchange/orders")
+    def exchange_place(body: ex.OrderIn, request: Request) -> dict:
+        result = exchange_account(request, lambda conn, uuid: exchange.place_order(conn, uuid, body), write=True)
+        after_trades(result)
+        return result
+
+    @app.post("/v1/exchange/orders/cancel-all")
+    def exchange_cancel_all(body: ex.CancelAllIn, request: Request) -> dict:
+        return exchange_account(
+            request, lambda conn, uuid: {"cancelled": exchange.cancel_all(conn, uuid, body.symbol)}, write=True,
+        )
+
+    @app.post("/v1/exchange/orders/{order_id}/cancel")
+    def exchange_cancel(
+        order_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)], body: ex.EmptyIn, request: Request,
+    ) -> dict:
+        return exchange_account(
+            request, lambda conn, uuid: {"order": exchange.cancel(conn, uuid, order_id)}, write=True,
+        )
+
+    @app.post("/v1/exchange/lending")
+    def exchange_lending(body: ex.LendingIn, request: Request) -> dict:
+        return exchange_account(request, lambda conn, uuid: exchange.lending(conn, uuid, body), write=True)
+
+    @app.post("/v1/exchange/margin/repay")
+    def exchange_repay(body: ex.RepayIn, request: Request) -> dict:
+        return exchange_account(request, lambda conn, uuid: exchange.repay(conn, uuid), write=True)
+
+    @app.post("/v1/exchange/margin/close")
+    def exchange_close(body: ex.CloseIn, request: Request) -> dict:
+        result = exchange_account(
+            request, lambda conn, uuid: exchange.close_position(conn, uuid, body.symbol), write=True,
+        )
+        after_trades(result)
+        return result
+
+    def exchange_admin(request: Request) -> None:
+        # Admin token only; never a website session. Not exposed by the public worker.
+        rate_limit("exchange-admin-ip", client_ip(request), 180, 60)
+        tokens = request.headers.getlist("x-admin-token")
+        if len(tokens) > 1:
+            raise HTTPException(401, "invalid admin token")
+        require_admin(tokens[0] if tokens else None)
+
+    exchange_admin_dependencies = [Depends(exchange_admin)]
+
+    def admin_symbol(symbol: str) -> str:
+        if not ex.SYMBOL_RE.fullmatch(symbol):
+            raise HTTPException(404, "instrument not found")
+        return symbol
+
+    @app.get("/v1/admin/exchange", dependencies=exchange_admin_dependencies)
+    def admin_exchange() -> dict:
+        return exchange.admin_dashboard()
+
+    @app.get("/v1/admin/exchange/accounts/{uuid}", dependencies=exchange_admin_dependencies)
+    def admin_exchange_account(uuid: str) -> dict:
+        target = normalize_uuid(uuid)
+        return db._tx(lambda conn: {**exchange.account(conn, target),
+                                    "history": exchange.history(conn, target, None, 100)})
+
+    @app.get("/v1/admin/exchange/companies", dependencies=exchange_admin_dependencies)
+    def admin_exchange_companies() -> dict:
+        require_offering_pilot()
+        return exchange.admin_companies()
+
+    @app.post("/v1/admin/exchange/companies", dependencies=exchange_admin_dependencies)
+    def admin_exchange_company(body: ex.CompanyOwnerIn) -> dict:
+        require_offering_pilot()
+        result = exchange.admin_company(body)
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/offerings", dependencies=exchange_admin_dependencies)
+    def admin_exchange_offering(body: ex.OfferingIn) -> dict:
+        require_offering_pilot()
+        result = exchange.admin_offering(body)
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/offerings/{campaign_id}/cancel", dependencies=exchange_admin_dependencies)
+    def admin_exchange_cancel_offering(
+        campaign_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)], body: ex.EmptyIn,
+    ) -> dict:
+        require_offering_pilot()
+        result = exchange.admin_cancel_offering(campaign_id)
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/instruments", dependencies=exchange_admin_dependencies)
+    def admin_exchange_create(body: ex.InstrumentCreateIn) -> dict:
+        result = {"instrument": exchange.admin_create_instrument(body)}
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/instruments/{symbol}", dependencies=exchange_admin_dependencies)
+    def admin_exchange_update(symbol: str, body: ex.InstrumentParams) -> dict:
+        result = {"instrument": exchange.admin_update_instrument(admin_symbol(symbol), body)}
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/instruments/{symbol}/{action}", dependencies=exchange_admin_dependencies)
+    def admin_exchange_status(symbol: str, action: str, body: ex.HaltIn | ex.EmptyIn) -> dict:
+        if action not in {"halt", "resume", "delist"}:
+            raise HTTPException(404, "Not Found")
+        reason = getattr(body, "reason", None)
+        result = {"instrument": exchange.admin_status(admin_symbol(symbol), action, reason)}
+        public_cache.clear()
+        return result
+
+    @app.post("/v1/admin/exchange/custody", dependencies=exchange_admin_dependencies)
+    def admin_exchange_custody(body: ex.CustodyIn) -> dict:
+        return exchange.admin_custody(body)
+
+    if office_wallet:
+        @app.post("/v1/admin/exchange/office-deposit", dependencies=exchange_admin_dependencies)
+        def admin_exchange_office_deposit(body: ex.OfficeDepositIn) -> dict:
+            return exchange.admin_office_deposit(body)
+
+    @app.post("/v1/admin/exchange/shares", dependencies=exchange_admin_dependencies)
+    def admin_exchange_shares(body: ex.SharesIn) -> dict:
+        return exchange.admin_shares(body)
+
+    @app.post("/v1/admin/exchange/transfer", dependencies=exchange_admin_dependencies)
+    def admin_exchange_transfer(body: ex.TransferIn) -> dict:
+        return exchange.admin_transfer(body)
+
+    @app.post("/v1/admin/exchange/margin", dependencies=exchange_admin_dependencies)
+    def admin_exchange_margin(body: ex.MarginSwitchIn) -> dict:
+        return exchange.admin_margin(body.enabled)
+
+    @app.post("/v1/admin/exchange/orders/{order_id}/cancel", dependencies=exchange_admin_dependencies)
+    def admin_exchange_cancel(order_id: Annotated[int, ApiPath(ge=1, le=MAX_SAFE_INTEGER)], body: ex.EmptyIn) -> dict:
+        return {"order": exchange.admin_cancel_order(order_id)}
+
+    @app.post("/v1/admin/exchange/accounts/{uuid}/cancel-all", dependencies=exchange_admin_dependencies)
+    def admin_exchange_cancel_all(uuid: str, body: ex.EmptyIn) -> dict:
+        return exchange.admin_cancel_all(normalize_uuid(uuid))
+
+    @app.post("/v1/admin/exchange/accounts/{uuid}/liquidate", dependencies=exchange_admin_dependencies)
+    def admin_exchange_liquidate(uuid: str, body: ex.ForceLiquidateIn) -> dict:
+        return exchange.admin_liquidate(normalize_uuid(uuid), body)
+
+    @app.post("/v1/admin/exchange/risk/run", dependencies=exchange_admin_dependencies)
+    def admin_exchange_risk(body: ex.EmptyIn) -> dict:
+        return exchange.risk_tick()
+
     # --- public read API for the website --------------------------------------
 
     def parse_key(key: str) -> tuple[str, str]:
@@ -1642,10 +2356,11 @@ def create_app(
         return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
 
     def encode_listings_cursor(
-        key: str, after: tuple[float, str, str, int, int, int],
+        key: str, after: tuple[float, str, str, int, int, int], include_map_sets: bool,
     ) -> str:
+        scope = {"mapSets": True} if include_map_sets else {}
         payload = json.dumps(
-            {"v": 1, "key": key, "after": after},
+            {"v": 1, "key": key, "after": after, **scope},
             ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         ).encode("utf-8")
         signature = hmac.new(
@@ -1655,7 +2370,7 @@ def create_app(
         return f"{token.decode('ascii')}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode('ascii')}"
 
     def decode_listings_cursor(
-        value: str, key: str,
+        value: str, key: str, include_map_sets: bool,
     ) -> tuple[float, str, str, int, int, int]:
         def invalid() -> HTTPException:
             return HTTPException(400, "invalid cursor")
@@ -1683,6 +2398,8 @@ def create_app(
             raise invalid()
         if not isinstance(decoded, dict) or decoded.get("v") != 1 or decoded.get("key") != key:
             raise invalid()
+        if decoded.get("mapSets", False) is not include_map_sets:
+            raise invalid()
         after = decoded.get("after")
         if (
             not isinstance(after, list) or len(after) != 6
@@ -1701,29 +2418,33 @@ def create_app(
         limit: Annotated[int | None, Query(ge=1, le=LISTINGS_MAX_LIMIT)] = None,
         cursor: Annotated[str | None, Query(max_length=1024)] = None,
         include_map_previews: Annotated[bool, Query(alias="includeMapPreviews")] = False,
+        include_map_sets: Annotated[bool, Query(alias="includeMapSets")] = False,
     ) -> dict:
         """Return a bounded price-ordered page; concurrent changes are not snapshot-isolated."""
         rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
         item, variant = parse_key(key)
         if include_map_previews and item != "filled_map":
             raise HTTPException(400, "map previews are only available for filled_map")
+        if include_map_sets and (item, variant) != ("filled_map", ""):
+            raise HTTPException(400, "map sets are only available for the filled_map key")
         if include_map_previews and limit is not None and limit > LISTINGS_PREVIEW_MAX_LIMIT:
             raise HTTPException(400, f"limit must be at most {LISTINGS_PREVIEW_MAX_LIMIT} with map previews")
         page_limit = limit if limit is not None else (
             LISTINGS_PREVIEW_MAX_LIMIT if include_map_previews else LISTINGS_DEFAULT_LIMIT
         )
-        after = decode_listings_cursor(cursor, key) if cursor is not None else None
-        cache_key = ("listings", key, page_limit, cursor, include_map_previews)
+        after = decode_listings_cursor(cursor, key, include_map_sets) if cursor is not None else None
+        cache_key = ("listings", key, page_limit, cursor, include_map_previews, include_map_sets)
         def load() -> dict:
             now = int(time.time())
             since = now - WINDOWS["week"]
             rows, next_after = db.latest_listings(
-                item, variant, since, page_limit, after, include_map_previews, supersede_with_sign_scans=True,
+                item, variant, since, page_limit, after, include_map_previews,
+                supersede_with_sign_scans=True, include_map_sets=include_map_sets,
             )
             result = {
                 "key": key,
                 "listings": rows,
-                "nextCursor": encode_listings_cursor(key, next_after) if next_after is not None else None,
+                "nextCursor": encode_listings_cursor(key, next_after, include_map_sets) if next_after is not None else None,
             }
             if cursor is None and not include_map_previews:
                 # Barrels known only by their sign (price, unknown stock). A separate field, omitted when empty:
@@ -1743,6 +2464,37 @@ def create_app(
             return result
 
         # The cache charges each result by its retained size (inline map previews included).
+        return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
+
+    @app.get("/v1/listing-history")
+    def listing_history(
+        request: Request,
+        key: Annotated[str, Query(max_length=230)],
+        dimension: Annotated[str, Query(pattern=r"^[a-z0-9_.-]+:[a-z0-9_./-]+$")],
+        x: Annotated[int, Query(ge=-30_000_000, le=30_000_000)],
+        y: Annotated[int, Query(ge=-2048, le=2048)],
+        z: Annotated[int, Query(ge=-30_000_000, le=30_000_000)],
+        seller: Annotated[str, Query(pattern=r"^[A-Za-z0-9_]{3,16}$")],
+        world: Annotated[str, Query(pattern=r"^[0-9a-f]{0,16}$")] = "",
+        range_name: Annotated[str, Query(alias="range", pattern="^(day|week|month)$")] = "month",
+    ) -> dict:
+        """Public, privacy-minimal price changes for the exact place, product and sign seller."""
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        item, variant = parse_key(key)
+        cache_key = ("listing-history", key, dimension, world, x, y, z, seller.casefold(), range_name)
+
+        def load() -> dict:
+            now = int(time.time())
+            since = now - HISTORY_RANGES[range_name][0]
+            return {
+                "key": key,
+                "range": range_name,
+                "generatedAt": now,
+                "points": db.barrel_price_history(
+                    item, variant, seller, dimension, world, x, y, z, since,
+                ),
+            }
+
         return public_cache.get_or_compute(cache_key, settings.prices_cache_seconds, load)
 
     @app.get("/v1/comments")
@@ -1875,8 +2627,21 @@ def create_app(
         ttl = max(settings.prices_cache_seconds, 300)  # heavier than the other endpoints, changes slowly
         def load() -> dict:
             now = int(time.time())
+            recent_since = now - market_span
+            retention_since = (
+                now - settings.retention_days * 86400 if settings.retention_days > 0 else 0
+            )
+            # One indexed read serves both the existing ~34-day metrics and the
+            # retention-bounded leaderboard; the cache above keeps this work off
+            # the request path except once per stats refresh.
+            loaded_rows = db.market_rows_since(min(recent_since, retention_since))
+            rows = [row for row in loaded_rows if row.ts >= recent_since]
+            ranking_rows = (
+                [row for row in loaded_rows if row.ts >= retention_since]
+                if settings.retention_days > 0 else loaded_rows
+            )
             result = market_stats(
-                db.market_rows_since(now - market_span), now=now,
+                rows, ranking_rows=ranking_rows, now=now,
                 sign_generations=sign_scans.current_generations(now - WINDOWS["week"]),
                 min_reporters=settings.min_reporters,
                 max_solo=settings.max_solo_listings_per_account,
@@ -1952,6 +2717,7 @@ def create_app(
             # bans under BEGIN IMMEDIATE. Release resting collateral immediately
             # so the existing operator custody flow can return physical items.
             spot_store.reconcile()
+        exchange.reconcile_bans()
         public_cache.clear()
         return {"ok": True, "uuid": uuid}
 

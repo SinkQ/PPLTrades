@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.chat.Component;
+import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.PpltradesConfig.SearchCommandHandler;
 import ru.sink_q.ppltrades.sign.SignSearchWorld;
 
@@ -31,11 +32,15 @@ public final class SignSearchCommands {
     }
 
     public static boolean handle(ClientPacketListener connection, String input) {
-        return route(input, PpltradesConfig.get().searchCommandHandler,
+        SearchCommandHandler handler = PpltradesConfig.get().searchCommandHandler;
+        boolean tradingWorld = handler != SearchCommandHandler.AUTO || (PepeLand.isConnected()
+                && PriceApi.isTradingWorld(PepeLand.worldId()));
+        return route(input, handler, tradingWorld,
                 command -> pochatokLoaded() && runPochatok(connection, command), SignSearch::searchText);
     }
 
-    static boolean route(String input, SearchCommandHandler handler, Predicate<String> delegate, Consumer<String> own) {
+    static boolean route(String input, SearchCommandHandler handler, boolean tradingWorld,
+                         Predicate<String> delegate, Consumer<String> own) {
         if (!input.startsWith(COMMAND)) {
             return false;
         }
@@ -45,7 +50,9 @@ public final class SignSearchCommands {
         }
         String query = input.substring(end).strip();
         String command = query.isEmpty() ? COMMAND : COMMAND + " " + query;
-        if (handler != SearchCommandHandler.POCHATOK || !delegate.test(command)) {
+        boolean preferPochatok = handler == SearchCommandHandler.POCHATOK
+                || handler == SearchCommandHandler.AUTO && !tradingWorld;
+        if (!preferPochatok || !delegate.test(command)) {
             own.accept(query);
         }
         return true;

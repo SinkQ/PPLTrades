@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+from .exchange import ExchangeConfig
 
 PRICES_PER_MINUTE_PER_IP = 120
 SHOP_PER_MINUTE_PER_ACCOUNT = 60
 CHALLENGE_TTL_SECONDS = 120
 MAX_BODY_BYTES = 64 * 1024
 SITE_LOGIN_ORIGIN = "https://ppltrades.pages.dev"
+SITE_LOGIN_MIRROR_ORIGIN = "https://ppltrades.chickenkiller.com"
 SITE_LOGIN_LOCAL_ORIGIN = "http://127.0.0.1:8788"
 SITE_LOGIN_TTL_SECONDS = 300
 SITE_SESSION_TTL_SECONDS = 7 * 86400
@@ -72,6 +75,8 @@ class Settings:
     mc_oauth_secret: str = ""
     mc_oauth_server: str = ""
     mc_oauth_timeout_seconds: float = 4.0
+    # Real-diamond share exchange (see docs/exchange.md). Off unless EXCHANGE_ENABLED=true.
+    exchange: ExchangeConfig = field(default_factory=ExchangeConfig)
 
     @property
     def mc_oauth_enabled(self) -> bool:
@@ -146,4 +151,5 @@ class Settings:
             trading_worlds=tuple(
                 w.strip().lower() for w in os.environ.get("TRADING_WORLDS", "").split(",") if w.strip()
             ),
+            exchange=ExchangeConfig.from_env(),
         )

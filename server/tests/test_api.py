@@ -320,6 +320,11 @@ def test_duplicates(client: TestClient) -> None:
     assert r.json()["accepted"] == 1
 
 
+def confirm_map(client: TestClient, *reports: dict) -> None:
+    response = client.post("/v1/reports", headers=token("a" * 32, "Alex"), json=body(*reports))
+    assert response.status_code == 200 and response.json()["accepted"] == len(reports)
+
+
 def test_filled_map_preview_is_sanitized_and_listed(client: TestClient) -> None:
     preview = map_preview()
     response = client.post(
@@ -328,6 +333,7 @@ def test_filled_map_preview_is_sanitized_and_listed(client: TestClient) -> None:
     )
     assert response.status_code == 200
     assert response.json()["accepted"] == 1
+    confirm_map(client, {**report(item="filled_map"), "mapPreview": preview})
 
     listings = client.get(
         "/v1/listings", params={"key": "filled_map", "includeMapPreviews": "true"},
@@ -358,6 +364,7 @@ def test_preview_only_refresh_does_not_break_duplicate_dedup(client: TestClient)
     )
     assert refreshed.status_code == 200
     assert report_counts(refreshed.json()) == {"accepted": 0, "duplicates": 1, "unparsed": 0, "ignored": 0}
+    confirm_map(client, {**map_report, "mapPreview": map_preview()})
     listings = client.get(
         "/v1/listings", params={"key": "filled_map", "includeMapPreviews": "true"},
     ).json()["listings"]
@@ -638,6 +645,78 @@ def test_listings_legacy_shape_and_bounded_stable_keyset_pages(
     ).status_code == 400
 
 
+def test_listing_history_is_scoped_public_and_excludes_bans_and_rentals(
+    client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = int(time.time())
+    monkeypatch.setattr("app.main.time.time", lambda: now)
+    prices = {
+        1: 1.0, 2: 2.0, 3: 75.0, 4: 99.0, 5: 3.0, 6: 777.0, 7: 4.0,
+        8: 88.0, 9: 66.0,
+    }
+
+    def observe(
+        number: int, age: int, owner: str, *, item: str = "redstone", x: int = 100,
+        world: str = "abcdef12", sign_price: str = "1 шт - 1 алм",
+    ) -> str:
+        uuid = f"{number:032x}"
+        entry = {
+            **report(x=x, item=item, sign=["Редстоун", sign_price, "", owner]),
+            "world": world, "age": age,
+        }
+        response = client.post("/v1/reports", headers=token(uuid, f"Reporter{number}"), json=body(entry))
+        assert response.status_code == 200 and response.json()["accepted"] == 1
+        return uuid
+
+    uuid_by_number = {
+        1: observe(1, 600, "SellerA"),
+        2: observe(2, 500, "SellerA", sign_price="2 шт - 1 алм"),
+        # A different product and another sign seller at the same place stay out of scope.
+        3: observe(3, 480, "SellerA", item="cobblestone"),
+        4: observe(4, 450, "SellerB"),
+        5: observe(5, 400, "SellerA", sign_price="3 шт - 1 алм"),
+        6: observe(6, 300, "SellerA", sign_price="Аренда 1 минута - 5 алм"),
+        7: observe(7, 200, "SellerA", sign_price="4 шт - 1 алм"),
+        # Same coordinates elsewhere and a different barrel are both out of scope.
+        8: observe(8, 100, "SellerA", world="abcdef13"),
+        9: observe(9, 90, "SellerA", x=101),
+    }
+    with closing(sqlite3.connect(settings.db_path)) as db, db:
+        for number, price in prices.items():
+            db.execute("UPDATE reports SET price_per_item=? WHERE uuid=?", (price, uuid_by_number[number]))
+    banned_uuid = uuid_by_number[5]
+    banned = client.post(
+        "/v1/admin/bans", headers={"X-Admin-Token": ADMIN},
+        json={"uuid": banned_uuid, "reason": "history test"},
+    )
+    assert banned.status_code == 200
+
+    response = client.get("/v1/listing-history", params={
+        "key": "redstone", "range": "month", "dimension": "minecraft:overworld",
+        "world": "abcdef12", "x": 100, "y": 64, "z": -5, "seller": "SellerA",
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == {"key", "range", "generatedAt", "points"}
+    assert data["key"] == "redstone" and data["range"] == "month"
+    assert all(set(point) == {"t", "price"} for point in data["points"])
+    assert data["points"] == [
+        {"t": now - 600, "price": 1.0},
+        {"t": now - 500, "price": 2.0},
+        {"t": now - 200, "price": 4.0},
+    ]
+
+
+def test_listing_history_validates_range_seller_and_location(client: TestClient) -> None:
+    params = {
+        "key": "redstone", "dimension": "minecraft:overworld",
+        "x": 100, "y": 64, "z": -5, "seller": "SellerA",
+    }
+    assert client.get("/v1/listing-history", params={**params, "range": "year"}).status_code == 400
+    assert client.get("/v1/listing-history", params={**params, "seller": "not a nick"}).status_code == 400
+    assert client.get("/v1/listing-history", params={**params, "x": 40_000_000}).status_code == 400
+
+
 def test_map_previews_are_opt_in_and_limited_to_filled_maps(client: TestClient) -> None:
     assert client.post(
         "/v1/reports", headers=token(),
@@ -645,6 +724,7 @@ def test_map_previews_are_opt_in_and_limited_to_filled_maps(client: TestClient) 
     ).json()["accepted"] == 1
     default_listing = client.get("/v1/listings", params={"key": "filled_map"}).json()["listings"][0]
     assert "mapPreview" not in default_listing
+    confirm_map(client, {**report(item="filled_map"), "mapPreview": map_preview()})
 
     opt_in = client.get(
         "/v1/listings", params={"key": "filled_map", "includeMapPreviews": "true"},
@@ -673,6 +753,9 @@ def test_listing_cache_varies_by_page_and_preview_options(
         )
         assert response.status_code == 200 and response.json()["accepted"] == 2
 
+        confirm_map(client, *[
+            {**report(x=x, item="filled_map"), "mapPreview": preview} for x in (70, 71)
+        ])
         one = client.get("/v1/listings", params={"key": "filled_map", "limit": 1}).json()
         two = client.get("/v1/listings", params={"key": "filled_map", "limit": 2}).json()
         assert len(one["listings"]) == 1 and len(two["listings"]) == 2
@@ -791,6 +874,42 @@ def test_product_chosen_by_sign(client: TestClient) -> None:
     assert r["changed"] == 0  # the choice is stable on reparse
 
 
+def test_reparse_moves_legacy_netherite_block_to_correct_listing(client: TestClient) -> None:
+    rep = report(x=90, item="netherite_ingot", sign=["Незеритовый бл", "Незерит", "1шт - 45аб", "Zadenda1"])
+    rep["candidates"] = [
+        {"item": "netherite_ingot", "count": 5, "maxStack": 64},
+        {"item": "netherite_block", "count": 1, "maxStack": 64},
+    ]
+    assert client.post("/v1/reports", headers=token(), json=body(rep)).json()["accepted"] == 1
+    # Simulate the old persisted classification without altering the observed sign/candidates.
+    client.app.state.db._tx(lambda conn: conn.execute(
+        "UPDATE reports SET item='netherite_ingot', count=5 WHERE item='netherite_block'",
+    ))
+    result = client.post("/v1/admin/reparse", headers={"X-Admin-Token": ADMIN})
+    assert result.status_code == 200 and result.json()["changed"] == 1
+    assert client.get("/v1/listings", params={"key": "netherite_ingot"}).json()["listings"] == []
+    listings = client.get("/v1/listings", params={"key": "netherite_block"}).json()["listings"]
+    assert len(listings) == 1
+    assert client.get("/v1/prices").json()["items"]["netherite_block"]["hour"]["median"] == 405
+
+
+@pytest.mark.parametrize(("item", "count", "price", "sign"), [
+    ("wind_charge", 11, 261, ["порыв ветра 1", "1 шт - 29 аб", "", "Seller"]),
+    ("light_blue_stained_glass_pane", 9, 72, ["Губки", "", "1 шт 8 АБ!!!", "Seller"]),
+])
+def test_reparse_removes_display_stock_from_prices(client, item, count, price, sign):
+    rep = {**report(item=item, sign=sign), "count": count,
+           "candidates": [{"item": item, "count": count, "maxStack": 64}]}
+    result = client.post("/v1/reports", headers=token(), json=body(rep)).json()
+    assert result["accepted"] == result["unparsed"] == 1
+    client.app.state.db._tx(lambda conn: conn.execute(
+        "UPDATE reports SET item=?, variant='', count=?, price_per_item=?, parse_error=NULL", (item, count, price)))
+    assert client.get("/v1/prices").json()["items"][item]["week"]["median"] == price
+    assert client.post("/v1/admin/reparse", headers={"X-Admin-Token": ADMIN}).json()["changed"] == 1
+    assert item not in client.get("/v1/prices").json()["items"]
+    assert not client.get("/v1/listings", params={"key": item}).json()["listings"]
+
+
 def test_mismatched_shop_signs_do_not_price_filler(client: TestClient) -> None:
     reports = []
     cases = (
@@ -835,7 +954,7 @@ def test_ambiguous_barrel_invalidates_old_listing_and_can_restock(client: TestCl
 def test_trading_world_filter(settings: Settings, joined: dict[str, str]) -> None:
     trade, other = "a1b2c3d4e5f60718", "ffff000011112222"
     with make_client(replace(settings, trading_worlds=(trade,)), joined) as c:
-        assert c.get("/v1/config").json() == {"tradingWorlds": [trade]}
+        assert c.get("/v1/config").json() == {"tradingWorlds": [trade], "observationProtocol": 2}
         r = c.post("/v1/reports", headers=token(), json=body(
             {**report(x=1), "world": trade},
             {**report(x=1, sign=["Редстоун", "1 ст - 1 алм", "", "x"]), "world": other},  # same coords, other world
@@ -885,7 +1004,9 @@ def test_slot_size_from_barrel(client: TestClient) -> None:
 def test_config_update_notice(settings: Settings, joined: dict[str, str]) -> None:
     url = "https://github.com/SinkQ/PPLTrades/releases/download/v1.0.1%2B26.3/ppltrades-1.0.1+26.3.jar"
     with make_client(replace(settings, latest_mod_version="1.0.1+26.3", mod_download_url=url), joined) as c:
-        assert c.get("/v1/config").json() == {"tradingWorlds": [], "latestVersion": "1.0.1+26.3", "downloadUrl": url}
+        assert c.get("/v1/config").json() == {
+            "tradingWorlds": [], "observationProtocol": 2, "latestVersion": "1.0.1+26.3", "downloadUrl": url,
+        }
     # not configured, or not https -> no notice
     with make_client(replace(settings, latest_mod_version="1.0.1+26.3", mod_download_url="http://x"), joined) as c:
         assert "latestVersion" not in c.get("/v1/config").json()

@@ -25,6 +25,7 @@ public final class ShopNotifier {
     /** Сколько пропущенных событий показать в чате при входе; остальные — в «Мои бочки». */
     private static final int MAX_MISSED_LINES = 8;
     private static final SystemToast.SystemToastId SALE_TOAST = new SystemToast.SystemToastId(6000L);
+    private static final SystemToast.SystemToastId UNDERPAYMENT_TOAST = new SystemToast.SystemToastId(10000L);
     private static final SystemToast.SystemToastId SOLD_OUT_TOAST = new SystemToast.SystemToastId(10000L);
     private static final SystemToast.SystemToastId UNDERCUT_TOAST = new SystemToast.SystemToastId(10000L);
 
@@ -148,6 +149,8 @@ public final class ShopNotifier {
             SystemToast.add(mc.gui.toastManager(), SOLD_OUT_TOAST,
                     Component.translatable("ppltrades.shop.toast.sold_out", item),
                     Component.translatable("ppltrades.shop.toast.restock", ShopText.coords(e.x(), e.y(), e.z())));
+        } else if (e.underpayment() != null) {
+            showUnderpayment(mc, e);
         } else if (e.isSale()) {
             Component detail = e.revenue() != null
                     ? Component.translatable("ppltrades.shop.toast.earned", ShopText.money(e.revenue(), e.estimated()))
@@ -159,6 +162,11 @@ public final class ShopNotifier {
         }
         mc.player.sendSystemMessage(prefix().append(ShopText.event(e, true)));
         return true;
+    }
+
+    private static void showUnderpayment(Minecraft mc, ShopData.Event event) {
+        SystemToast.add(mc.gui.toastManager(), UNDERPAYMENT_TOAST,
+                ShopText.underpaymentTitle(event), ShopText.underpaymentDetail(event.underpayment()));
     }
 
     private static Long showLiveEvents(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts) {
@@ -200,11 +208,24 @@ public final class ShopNotifier {
                     sales, quantity, ShopText.money(revenue, estimated).withStyle(ChatFormatting.AQUA))
                     .withStyle(ChatFormatting.GOLD)));
             int from = Math.max(0, visible.size() - MAX_MISSED_LINES);
+            int omitted = from;
+            // Reserve a chat line for the latest possible shortfall if it falls outside the cap.
+            for (int i = visible.size() - 1; i >= 0; i--) {
+                ShopData.Event event = visible.get(i);
+                if (event.underpayment() != null) {
+                    if (i < from) {
+                        mc.player.sendSystemMessage(Component.literal("  ").append(ShopText.event(event, true)));
+                        from++;
+                    }
+                    showUnderpayment(mc, event);
+                    break;
+                }
+            }
             for (ShopData.Event e : visible.subList(from, visible.size())) {
                 mc.player.sendSystemMessage(Component.literal("  ").append(ShopText.event(e, true)));
             }
-            if (from > 0) {
-                mc.player.sendSystemMessage(Component.translatable("ppltrades.shop.missed.more", from,
+            if (omitted > 0) {
+                mc.player.sendSystemMessage(Component.translatable("ppltrades.shop.missed.more", omitted,
                         ShopScreen.keyName()).withStyle(ChatFormatting.GRAY));
             }
             long undercuts = visible.stream().filter(ShopData.Event::isUndercut).count();

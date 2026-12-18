@@ -1,5 +1,7 @@
 package ru.sink_q.ppltrades.shop;
 
+import com.google.gson.JsonParser;
+
 import java.util.List;
 
 public final class ShopNotifierTest {
@@ -7,6 +9,7 @@ public final class ShopNotifierTest {
         filtersDisabledUndercutsWithoutBlockingTheCursor();
         unsupportedEventsBlockCursorAdvancement();
         undercutsRemainAcknowledgableWhenEnabled();
+        optionalUnderpaymentKeepsOldSalesCompatible();
         System.out.println("ShopNotifierTest: OK");
     }
 
@@ -28,9 +31,26 @@ public final class ShopNotifierTest {
                 List.of(event(1, "sale"), event(2, "undercut")), true));
     }
 
+    private static void optionalUnderpaymentKeepsOldSalesCompatible() {
+        List<ShopData.Event> events = ShopData.events(JsonParser.parseString("""
+                {"events":[
+                  {"id":1,"kind":"sale","item":"stone","quantity":3,"revenue":27},
+                  {"id":2,"kind":"sale","item":"stone","quantity":3,"revenue":18,
+                   "underpayment":{"expected":27,"actual":18,"difference":9}},
+                  {"id":3,"kind":"sale","item":"stone","quantity":3,"revenue":18,
+                   "underpayment":{"expected":27}}
+                ]}
+                """).getAsJsonObject());
+        assertEquals(3, events.size());
+        assertEquals(null, events.get(0).underpayment());
+        assertEquals(new ShopData.Underpayment(27, 18, 9), events.get(1).underpayment());
+        assertEquals(null, events.get(2).underpayment());
+        assertEquals(3L, ShopNotifier.acknowledgedThrough(events, true));
+    }
+
     private static ShopData.Event event(long id, String kind) {
         return new ShopData.Event(id, 0, null, kind, "", "", 0, 0, 0, "stone", "", 1,
-                null, false, null, null, null, null, null);
+                null, false, null, null, null, null, null, null);
     }
 
     private static void assertEquals(Object expected, Object actual) {

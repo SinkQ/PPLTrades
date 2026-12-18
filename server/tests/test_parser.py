@@ -1,6 +1,6 @@
 import pytest
 
-from app.parser import normalize, parse_actual_offer, parse_price
+from app.parser import RENTAL, normalize, parse_actual_offer, parse_price
 
 CASES = [
     # real signs from the trading zone (second batch)
@@ -222,3 +222,27 @@ def test_actual_offer_allows_repeated_matching_sign_terms_and_price_only_nonstac
     assert (terms.pack_size, terms.pack_price, terms.sign_index) == (64, 1, 1)
     assert parse_actual_offer([["15 алмазов"]], 1, expected_price=15) == (1, 15, 0)
     assert parse_actual_offer([["15 алмазов"]], 64) is None
+
+
+@pytest.mark.parametrize("sign, max_stack", [
+    (["губки аренда", "1 губка", "1 час = 1 алм", "CyHDooochok"], 64),
+    (["Элитры", "аренда 1 алм 1 час", "", ""], 1),
+    (["Элитры", "1 час 1 алм", "", ""], 1),
+    (["Трезубец", "1 алм / час", "", ""], 1),
+    (["Прокат элитр", "5 алм", "", ""], 1),
+    (["Маяк", "3 аб в сутки", "", ""], 64),
+])
+def test_rental_signs_are_not_sale_prices(sign: list[str], max_stack: int) -> None:
+    assert parse_price([sign], max_stack) == (None, RENTAL)
+    assert parse_actual_offer([sign], max_stack) is None
+
+
+@pytest.mark.parametrize("sign, max_stack, expected", [
+    (["Часы", "1 шт - 2 алм", "", ""], 64, 2),
+    (["Сундук", "1 дк - 5 аб", "", ""], 64, 45 / (54 * 64)),
+    (["Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"], 1, 3),
+    (["Ночное зрение", "8 мин", "2 алм", ""], 1, 2),
+])
+def test_rental_detection_keeps_sale_signs(sign: list[str], max_stack: int, expected: float) -> None:
+    price, error = parse_price([sign], max_stack)
+    assert error is None and price == pytest.approx(expected)

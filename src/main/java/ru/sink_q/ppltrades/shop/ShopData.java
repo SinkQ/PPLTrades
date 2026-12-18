@@ -93,9 +93,13 @@ public final class ShopData {
     public record Sale(long ts, int barrel, int quantity, double revenue, boolean estimated, Integer buyer) {
     }
 
+    public record Underpayment(double expected, double actual, double difference) {
+    }
+
     public record Event(long id, long ts, Long since, String kind, String world, String dimension,
                         int x, int y, int z, String item, String variant, int quantity, Double revenue,
-                        boolean estimated, Double price, Double myPrice, Integer cx, Integer cy, Integer cz) {
+                        boolean estimated, Double price, Double myPrice, Integer cx, Integer cy, Integer cz,
+                        Underpayment underpayment) {
         public boolean isSale() {
             return "sale".equals(kind);
         }
@@ -266,15 +270,26 @@ public final class ShopData {
         }
         Long since = Json.optLong(o, "since");
         Double revenue = Json.number(o, "revenue");
+        boolean estimated = Json.bool(o, "estimated");
         JsonObject c = Json.object(o, "competitor");
         return new Event((long) Json.numberOr(o, "id", 0), (long) Json.numberOr(o, "ts", 0), since, kind,
                 world, dimension, (int) Json.numberOr(o, "x", 0),
                 (int) Json.numberOr(o, "y", 0), (int) Json.numberOr(o, "z", 0), item, variant,
-                (int) Json.numberOr(o, "quantity", 0), revenue, Json.bool(o, "estimated"),
+                (int) Json.numberOr(o, "quantity", 0), revenue, estimated,
                 Json.number(o, "price"), Json.number(o, "myPrice"),
                 Json.optInt(c, "x"),
                 Json.optInt(c, "y"),
-                Json.optInt(c, "z"));
+                Json.optInt(c, "z"),
+                "sale".equals(kind) && !estimated ? underpayment(Json.object(o, "underpayment")) : null);
+    }
+
+    private static Underpayment underpayment(JsonObject o) {
+        Double expected = Json.number(o, "expected");
+        Double actual = Json.number(o, "actual");
+        Double difference = Json.number(o, "difference");
+        return expected != null && actual != null && difference != null
+                && expected > actual && actual > 0 && difference > 0
+                ? new Underpayment(expected, actual, difference) : null;
     }
 
     private static Sales sales(JsonObject o) {

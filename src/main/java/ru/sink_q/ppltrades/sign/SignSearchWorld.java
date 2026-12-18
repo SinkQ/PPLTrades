@@ -97,17 +97,22 @@ public final class SignSearchWorld {
         return toggle;
     }
 
-    public static boolean startMask(Minecraft mc, String mask, ItemStack item) {
-        boolean started = SESSION.start(mc.level, SignSearchSession.mask(mask), item);
+    @FunctionalInterface
+    public interface OfferFilter {
+        boolean matches(BlockPos barrel, double price, String seller, Integer stock);
+    }
+
+    public static boolean startMask(Minecraft mc, String mask, ItemStack item, OfferFilter filter) {
+        boolean started = SESSION.start(mc.level, SignSearchSession.mask(mask), item, filter);
         if (started) {
             updateCategoryBeam(mc, PpltradesConfig.get());
         }
         return started;
     }
 
-    public static boolean startBook(Minecraft mc, String variant, ItemStack item) {
+    public static boolean startBook(Minecraft mc, String variant, ItemStack item, OfferFilter filter) {
         boolean started = mc.level != null
-                && SESSION.startBook(mc.level, new SignBookOffers(mc.level.registryAccess(), variant), item);
+                && SESSION.startBook(mc.level, new SignBookOffers(mc.level.registryAccess(), variant), item, filter);
         if (started) {
             updateCategoryBeam(mc, PpltradesConfig.get());
         }

@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades.shop;
 import ru.sink_q.ppltrades.TextFit;
 import ru.sink_q.ppltrades.TimeText;
 import com.google.gson.JsonObject;
+import ru.sink_q.ppltrades.util.Json;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.ChatFormatting;
@@ -10,6 +11,7 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -197,10 +199,10 @@ public final class ShopScreen extends Screen {
             }
         });
         highlight.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.highlight.tooltip")));
-        untrack = addButton(Component.translatable("ppltrades.shop.untrack"), ButtonStyle.DANGER, () -> {
+        untrack = addButton(tr("not_mine"), ButtonStyle.DANGER, () -> {
             ShopData.Barrel barrel = current();
             if (barrel != null) {
-                untrack(barrel);
+                confirmUntrack(barrel, false);
             }
         });
         untrack.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.untrack.tooltip")));
@@ -272,8 +274,22 @@ public final class ShopScreen extends Screen {
         } else if (BarrelHighlight.showOwnBarrel(new BlockPos(b.x(), b.y(), b.z()))) {
             SignSearch.returnToWorld(this);
         } else {
-            notice = Component.translatable("ppltrades.shop.highlight.missing");
+            confirmUntrack(b, true);
         }
+    }
+
+    private void confirmUntrack(ShopData.Barrel b, boolean missing) {
+        Minecraft mc = minecraft;
+        if (mc == null || mc.gui.screen() != this) {
+            return;
+        }
+        mc.gui.setScreen(new ConfirmScreen(yes -> {
+            mc.gui.setScreen(this);
+            if (yes) {
+                untrack(b);
+            }
+        }, tr(missing ? "highlight.missing" : "not_mine"),
+                tr("not_mine.confirm", ShopText.coords(b.x(), b.y(), b.z()))));
     }
 
     private void untrack(ShopData.Barrel b) {
@@ -287,7 +303,8 @@ public final class ShopScreen extends Screen {
             if (minecraft == null || minecraft.gui.screen() != this) {
                 return;
             }
-            notice = Component.translatable(code == 200 ? "ppltrades.shop.untracked" : "ppltrades.shop.error");
+            notice = code != 200 || json == null || !json.has("removed") ? tr("error")
+                    : tr(Json.bool(json, "removed") ? "untracked" : "already_removed");
             load();
         });
     }
@@ -736,7 +753,7 @@ public final class ShopScreen extends Screen {
         y += line + 4;
 
         // Превью содержимого: 3 ряда по 9 ячеек, как в самой бочке.
-        if (b.slots() != null) {
+        if (b.slots() != null && !b.slots().isEmpty()) {
             ItemStack hovered = ItemStack.EMPTY;
             ShopData.Slot hoveredSlot = null;
             for (int i = 0; i < 27; i++) {
@@ -888,22 +905,39 @@ public final class ShopScreen extends Screen {
             return;
         }
         Rect clip = ShopLayout.clip(layout.content());
-        heights.put(Area.HISTORY, history.size() * HISTORY_ROW);
+        int detailHeight = font.lineHeight + 4;
+        int contentHeight = history.size() * HISTORY_ROW;
+        for (var event : history) if (event.underpayment() != null) contentHeight += detailHeight;
+        heights.put(Area.HISTORY, contentHeight);
         int offset = scroll(Area.HISTORY);
         g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
-        for (int i = Math.max(0, offset / HISTORY_ROW); i < history.size(); i++) {
-            int y = clip.y() - offset + i * HISTORY_ROW;
+        int nextY = clip.y() - offset;
+        for (int i = 0; i < history.size(); i++) {
+            int y = nextY;
             if (y >= clip.bottom()) {
                 break;
             }
             ShopData.Event e = history.get(i);
+            nextY += HISTORY_ROW + (e.underpayment() == null ? 0 : detailHeight);
+            if (nextY <= clip.y()) continue;
             if ((i & 1) == 0) {
-                g.fill(clip.x(), y, clip.right(), y + HISTORY_ROW, STRIPE);
+                g.fill(clip.x(), y, clip.right(), nextY, STRIPE);
             }
             g.item(ShopText.stack(e.item()), clip.x() + 1, y + 1);
-            int color = e.isSoldOut() ? BAD : e.isUndercut() ? WARN : TEXT;
-            g.text(font, clip(ShopText.event(e, true), clip.width() - 24), clip.x() + 22,
+            int color = e.isSoldOut() ? BAD : e.isUndercut() || e.underpayment() != null ? WARN : TEXT;
+            Component text = e.underpayment() == null ? ShopText.event(e, true)
+                    : ShopText.when(e.ts(), e.since()).append(" · ").append(ShopText.underpaymentTitle(e));
+            int textWidth = clip.width() - 24;
+            g.text(font, clip(text, textWidth), clip.x() + 22,
                     y + (HISTORY_ROW - font.lineHeight + 1) / 2, color, false);
+            if (e.underpayment() != null) {
+                var details = ShopText.underpaymentDetail(e.underpayment());
+                g.text(font, clip(details, textWidth), clip.x() + 22, y + HISTORY_ROW, TEXT, false);
+                if (clip.contains(mx, my) && my >= y && my < nextY) {
+                    g.setComponentTooltipForNextFrame(font, List.of(ShopText.underpaymentTitle(e),
+                            details, ShopText.coords(e.x(), e.y(), e.z())), mx, my);
+                }
+            }
         }
         g.disableScissor();
         drawScrollbar(g, Area.HISTORY, mx, my);

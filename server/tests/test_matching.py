@@ -7,6 +7,18 @@ def c(item: str, count: int, variant: str = "", max_stack: int = 64) -> dict:
     return {"item": item, "variant": variant, "count": count, "maxStack": max_stack}
 
 
+def test_real_products_win_over_wind_charges_and_display_panes() -> None:
+    charges = c("wind_charge", 11)
+    book = c("enchanted_book", 1, "wind_burst=1", 1)
+    pane = c("light_blue_stained_glass_pane", 9)
+    sponge = c("sponge", 3)
+    for title, product, filler in [("Губки", sponge, pane), ("Порыв ветра I", book, charges),
+                                   ("Заряды ветра", charges, None), ("Голубая стеклянная панель", pane, None)]:
+        signs = [[title, "1 шт - 8 АБ", "", "Seller"]]
+        result = resolve_offer([filler, product] if filler else [product], signs, filler or product)
+        assert (result[0], result[2], result[4]) == (product["item"], product["count"], 72)
+
+
 def test_book_named_on_sign_beats_numerous_filler() -> None:
     # real case: wind charges and breeze rods as filler, one "Wind Burst I" book is the product
     candidates = [c("wind_charge", 6), c("breeze_rod", 3), c("enchanted_book", 1, "wind_burst=1", 1)]
@@ -123,6 +135,29 @@ def test_netherite_slang() -> None:
     assert choose(stocked, sign)["item"] == "netherite_ingot"
     # a full name still wins over the slang
     assert missing_product([c("netherrack", 16)], [["незерит. лом", "1шт - 8 алм", "", ""]]) == "netherite_scrap"
+
+
+def test_netherite_block_abbreviation_beats_ingot_slang_on_reparse() -> None:
+    sign = [["Незеритовый бл", "Незерит", "1шт - 45аб", "Zadenda1"]]
+    candidates = [c("netherite_ingot", 5), c("netherite_block", 1)]
+    resolved = resolve_offer(candidates, sign, c("netherite_ingot", 5))
+    assert resolved[0] == "netherite_block"
+    assert resolved[1] == ""
+    assert resolved[4] == 405
+
+    # A block sign must not publish the leftover ingot's price as an ingot offer.
+    sold_out = resolve_offer([c("netherite_ingot", 5)], sign, c("netherite_ingot", 5))
+    assert sold_out[0] == "netherite_block"
+    assert sold_out[1] == "sold_out"
+    assert sold_out[4] is None
+
+    # The one-word alias remains an ingot when the sign explicitly says "слиток".
+    ingot_sign = [["Незеритовый", "слиток", "1 шт - 64 алм", "Seller"]]
+    ingot = resolve_offer([c("netherite_block", 2), c("netherite_ingot", 1)],
+                          ingot_sign, c("netherite_block", 2))
+    assert ingot[0] == "netherite_ingot"
+    assert ingot[1] == ""
+    assert ingot[4] == 64
 
 
 def test_audit_cases_sold_out() -> None:
@@ -433,3 +468,16 @@ def test_plain_title_with_the_item_name_keeps_its_price() -> None:
     bones = c("bone", 832)
     _, variant, _, _, price, error = resolve_offer([bones], [["Кости", "64 шт - 7 алм", "", "Maharishi_F"]], bones)
     assert variant == "" and error is None and price is not None
+
+
+def test_music_disc_song_on_sign_picks_that_record() -> None:
+    discs = [{"item": f"music_disc_{song}", "variant": "", "count": 1, "maxStack": 1}
+             for song in ("cat", "pigstep", "lava_chicken")]
+    for sign, expected in ((["Пластинка", "Pigstep", "10 аб", ""], "music_disc_pigstep"),
+                           (["Pigstep", "Пластинка", "10 аб", ""], "music_disc_pigstep"),
+                           (["Пластинка Cat", "1 шт - 5 алм", "", ""], "music_disc_cat"),
+                           (["Пластинка", "Lava Chicken", "5 алм", ""], "music_disc_lava_chicken")):
+        item, _, _, _, price, error = resolve_offer(discs, [sign], discs[0])
+        assert (item, error) == (expected, None) and price is not None, sign
+    # a bare "Пластинка" over several records does not say which one is sold
+    assert resolve_offer(discs, [["Пластинка", "1 шт - 5 алм", "", ""]], discs[0])[4] is None

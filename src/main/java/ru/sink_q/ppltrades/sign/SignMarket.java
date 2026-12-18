@@ -129,7 +129,7 @@ final class SignMarket {
         return out;
     }
 
-    private static List<Listing> parseListings(JsonObject json) {
+    static List<Listing> parseListings(JsonObject json) {
         JsonArray arr = Json.array(json, "listings");
         if (arr == null || arr.size() > MAX_LISTINGS) {
             return null;
@@ -137,7 +137,7 @@ final class SignMarket {
         List<Listing> out = new ArrayList<>(arr.size());
         long now = System.currentTimeMillis() / 1000;
         for (JsonElement el : arr) {
-            if (!(el instanceof JsonObject l)) {
+            if (!(el instanceof JsonObject l) || ListingJson.isRental(l)) {
                 continue;
             }
             try {

@@ -178,6 +178,66 @@ def test_daily_top_excludes_sales_older_than_24_hours() -> None:
     assert (entry["revenue"], entry["sales"], entry["topItemCount"]) == (3, 2, 6)
 
 
+def test_long_term_tops_use_available_history_and_exclude_maps_and_inflated_sales() -> None:
+    now = int(time.time())
+    day = 86400
+    old_sign = ["", "", "", "OldSeller"]
+    recent_sign = ["", "", "", "Kiozort"]
+    inflated_sign = ["", "", "", "InflatedGuy"]
+    map_sign = ["", "", "", "MapSeller"]
+    rows = [
+        row(now - 40 * day, x=0, count=10, price=1, sign=old_sign),
+        row(now - 40 * day + 60, x=0, count=9, price=1, sign=old_sign),
+        row(now - 10 * day, x=1, key="player_head", count=50, price=432, sign=inflated_sign),
+        sold_out(now - 10 * day + 60, x=1, sign=inflated_sign),
+        row(now - 5 * day, x=2, count=10, price=5, sign=recent_sign),
+        row(now - 5 * day + 60, x=2, count=9, price=5, sign=recent_sign),
+        row(now - 4 * day, x=3, key="filled_map", count=5, price=100, sign=map_sign),
+        sold_out(now - 4 * day + 60, x=3, sign=map_sign),
+    ]
+    rows.sort(key=lambda r: r.ts)
+    stats = market_stats(
+        [r for r in rows if r.ts >= now - 34 * day], now=now, ranking_rows=rows,
+    )
+    assert stats["revenue"]["observedSince"] == rows[0].ts
+    assert [entry["nick"] for entry in stats["revenue"]["top30"]] == ["Kiozort"]
+    assert [entry["nick"] for entry in stats["revenue"]["topAll"]] == ["Kiozort", "OldSeller"]
+    assert stats["revenue"]["topAll"][0]["revenue"] == 5
+
+    # When retention has removed older data, "all time" starts at the first
+    # retained observation instead of suggesting that the older records exist.
+    retained = [r for r in rows if r.ts >= now - 30 * day]
+    retained_stats = market_stats(
+        [r for r in retained if r.ts >= now - 34 * day], now=now, ranking_rows=retained,
+    )
+    assert retained_stats["revenue"]["observedSince"] == retained[0].ts
+    assert [entry["nick"] for entry in retained_stats["revenue"]["topAll"]] == ["Kiozort"]
+
+
+def test_leaderboard_filters_inflated_sales_without_rewriting_estimates() -> None:
+    now = int(time.time())
+    heads = row(now - 100, key="player_head", count=50, price=432)
+    rows = [heads, sold_out(now), row(now - 80, x=1), row(now, x=1, count=60)]
+    stats = market_stats(sorted(rows, key=lambda r: r.ts), now=now)
+    assert stats["revenue"]["week"]["total"] == 21602
+    for key in ("top", "topDay"):
+        assert stats["revenue"][key][0]["revenue"] == 2
+
+
+def test_rank_requires_consistent_payment_and_catches_split_claims() -> None:
+    before = row(100, count=10, price=100)._replace(payment=0)
+    after = row(200, count=4, price=100)._replace(payment=600)
+    assert not top_earners(estimate_sales([before, after]), 0, 300)
+    independent = after._replace(uuid="b" * 32)
+    assert top_earners(estimate_sales([before, independent]), 0, 300)[0]["revenue"] == 600
+    for delta in (0, 99, 101):
+        wrong = independent._replace(count=9, payment=delta)
+        assert not top_earners(estimate_sales([before, wrong]), 0, 300)
+    split = [row(t, count=10 - t, price=100) for t in range(7)]
+    assert not top_earners(estimate_sales(split), 0, 10)
+    assert top_earners(estimate_sales(split), 2, 10)[0]["revenue"] == 500
+
+
 def test_top_earners() -> None:
     def sale(ts: int, seller: str | None, key: str, revenue: float) -> Sale:
         return Sale(ts, seller, key, 1, revenue)
@@ -254,9 +314,13 @@ def test_stats_endpoint(client: TestClient) -> None:
     assert set(stats) == STATS_KEYS
     assert stats["kpi"]["listings"] == 1 and stats["stock"] == {"glass": 1280}
     assert stats["revenue"]["week"]["total"] == 10.0  # 1280 redstone at 2 stacks per diamond sold out
-    assert set(stats["revenue"]) == {"tiers", "days", "week", "prev", "top", "topDay"}
+    assert set(stats["revenue"]) == {
+        "tiers", "days", "week", "prev", "top", "topDay", "top30", "topAll", "observedSince",
+    }
+    assert stats["revenue"]["observedSince"] <= stats["generatedAt"]
+    assert stats["revenue"]["topAll"] == stats["revenue"]["top30"] == stats["revenue"]["top"]
     assert all(set(t) == {"nick", "revenue", "sales", "topItem", "topItemShare",
-                                     "topItemCount", "topItemPrice"} for t in stats["revenue"]["top"])
+                                      "topItemCount", "topItemPrice"} for t in stats["revenue"]["top"])
     assert client.get("/v1/stats").json() == stats  # cached
 
     # a ban drops the caches and the banned account's reports

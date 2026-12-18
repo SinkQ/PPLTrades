@@ -12,7 +12,7 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
     private static final int CELL_GAP = 2;
     static final int PITCH = CELL + CELL_GAP;
     /** Сетка 3 × 3 и под ней «Галерея» на всю ширину. */
-    static final int CATEGORY_COUNT = 10;
+    static final int CATEGORY_COUNT = ItemPickerCatalog.Category.values().length;
     static final int TILE_MIN = 92;
     static final int TILE_GAP = 4;
     private static final int TILE_IMAGE_MAX = 96;
@@ -36,7 +36,9 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         int gridHeight = rows * categoryHeight + (rows - 1) * GAP;
         int controlsHeight = 2 * INSET + 2 * FIELD + 2 * GAP + gridHeight;
         boolean stacked = w < 430 || bodyHeight < controlsHeight;
-        boolean compact = stacked && bodyHeight < controlsHeight + 68;
+        // Two shortcut sections (Recent and Favorites), a heading and one clickable row.
+        int minResults = 3 * INSET + 4 * lineHeight + 3 * GAP + 3 * PITCH;
+        boolean compact = stacked && bodyHeight < controlsHeight + minResults;
 
         int controlsX = panel.x() + INSET;
         int controlsWidth = (stacked ? w : SIDEBAR) - 2 * INSET;
@@ -55,11 +57,11 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         }
         int categoryWidth = (controlsWidth - 2 * GAP) / 3;
         List<Rect> categories = new ArrayList<>();
-        for (int i = 0; i < 9; i++) {
+        for (int i = 0; i < CATEGORY_COUNT - 1; i++) {
             categories.add(new Rect(controlsX + (i % 3) * (categoryWidth + GAP),
                     gridY + (i / 3) * (categoryHeight + GAP), categoryWidth, categoryHeight));
         }
-        // Галерея — отдельной строкой: она показывает не предметы, а арты на картах.
+        // Галерея показывает арты на картах, а не предметы каталога.
         categories.add(new Rect(controlsX, gridY + 3 * (categoryHeight + GAP),
                 3 * categoryWidth + 2 * GAP, categoryHeight));
 
@@ -111,23 +113,28 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         return Math.max(1, results.width() - SCROLLBAR - 2 * INSET);
     }
 
-    Results positionResults(int historySize, int itemCount, int fontHeight, int headingHeight, int requestedScroll) {
+    Results positionResults(int historySize, int favoriteCount, int itemCount, int fontHeight, int headingHeight,
+                            int requestedScroll) {
         int contentWidth = contentWidth();
         int columns = Math.max(1, (contentWidth + CELL_GAP) / PITCH);
         int historyColumns = columns >= ItemPickerHistory.LIMIT ? ItemPickerHistory.LIMIT : Math.min(5, columns);
         int historyHeight = historySize == 0 ? fontHeight : rows(historySize, historyColumns) * PITCH;
+        int favoriteHeight = favoriteCount == 0 ? fontHeight : rows(favoriteCount, columns) * PITCH;
         int resultsHeight = itemCount == 0 ? fontHeight : rows(itemCount, columns) * PITCH;
         int historyY = INSET + fontHeight + GAP;
-        int headingY = historyY + historyHeight + INSET;
+        int favoritesTitleY = historyY + historyHeight + INSET;
+        int favoritesY = favoritesTitleY + fontHeight + GAP;
+        int headingY = favoritesY + favoriteHeight + INSET;
         int itemsY = headingY + headingHeight + GAP;
         int contentHeight = itemsY + resultsHeight + INSET;
         Scroll scroll = scroll(contentHeight, requestedScroll);
         int x = results.x() + INSET;
         int y = results.y() - scroll.offset();
         Grid history = new Grid(x, y + historyY, historyColumns * PITCH - CELL_GAP, historyColumns, historySize);
+        Grid favorites = new Grid(x, y + favoritesY, contentWidth, columns, favoriteCount);
         Grid items = new Grid(x, y + itemsY, contentWidth, columns, itemCount);
-        return new Results(scroll.clip(), scroll.track(), scroll.thumb(), history, items, x, y + INSET,
-                y + headingY, scroll.offset(), scroll.max());
+        return new Results(scroll.clip(), scroll.track(), scroll.thumb(), history, favorites, items, x, y + INSET,
+                y + favoritesTitleY, y + headingY, scroll.offset(), scroll.max());
     }
 
     /**
@@ -187,8 +194,9 @@ record ItemPickerLayout(Rect panel, Rect close, Rect search, Rect clear, Rect pr
         int maxScroll();
     }
 
-    record Results(Rect clip, Rect track, Rect thumb, Grid history, Grid items, int textX, int historyTitleY,
-                   int categoryTitleY, int scroll, int maxScroll) implements Viewport {
+    record Results(Rect clip, Rect track, Rect thumb, Grid history, Grid favorites, Grid items, int textX,
+                   int historyTitleY, int favoritesTitleY, int categoryTitleY, int scroll,
+                   int maxScroll) implements Viewport {
     }
 
     record Gallery(Rect clip, Rect track, Rect thumb, TileGrid tiles, Rect footer, int textX, int headingY,
