@@ -104,6 +104,8 @@ final class ConfigDraft {
                     c -> c.panelStyle, (c, v) -> c.panelStyle = v),
             toggle(Tab.BARRELS, "", "shop_notifications", c -> c.shopNotifications, (c, v) -> c.shopNotifications = v),
             toggle(Tab.BARRELS, "", "shop_undercut_alerts", c -> c.shopUndercutAlerts, (c, v) -> c.shopUndercutAlerts = v),
+            toggle(Tab.BARRELS, "exchange", "exchange_enabled", c -> c.exchangeEnabled, (c, v) -> c.exchangeEnabled = v),
+            toggle(Tab.BARRELS, "exchange", "wallet_enabled", c -> c.walletEnabled, (c, v) -> c.walletEnabled = v),
             toggle(Tab.DEALS, "", "deal_hints", c -> c.dealHints, (c, v) -> c.dealHints = v),
             choice(Tab.DEALS, "", "deal_panel_style", "panel_style", PanelStyle.values(),
                     c -> c.dealPanelStyle, (c, v) -> c.dealPanelStyle = v),

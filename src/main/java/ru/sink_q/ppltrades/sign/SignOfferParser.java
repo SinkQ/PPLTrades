@@ -77,7 +77,7 @@ public final class SignOfferParser {
     private static final String NUM = "(?<![\\p{L}\\d.,])([-−]?\\d{1,6}(?:[.,]\\d{1,2})?)";
     private static final String UNIT = "(?<![\\p{L}])(шт(?:ук[аи]?|уки)?|pcs|ст(?:ак(?:а|ов|и)?|ек(?:а|ов|и)?|к)?|stacks?|слот(?:а|ов)?|сл"
             + "|шалкер(?:а|ов)?|шалк|шулкер(?:а|ов)?|шб|бл(?:ок(?:а|ов)?)?)(?![\\p{L}])\\.?";
-    private static final String CUR = "(?<![\\p{L}])(аб|ab|алм(?:аз(?:ик)?(?:а|ов|ы|ик(?:а|ов)?)?)?|ал|diamonds?|dia)(?![\\p{L}])\\.?";
+    private static final String CUR = "(?<![\\p{L}])(аб|ab|а\\.\\s*б|a\\.\\s*b|алм(?:аз(?:ик)?(?:а|ов|ы|ик(?:а|ов)?)?)?|ал|diamonds?|dia)(?![\\p{L}])\\.?";
     private static final String RELATION = "[-‐‑‒–—―=:]";
     private static final String SEPARATOR = "[-‐‑‒–—―=:→>/\\\\|]";
     private static final String SEP = "\\s*(?:" + separators(SEPARATOR) + "|за|по)?\\s*";
@@ -234,7 +234,7 @@ public final class SignOfferParser {
     }
 
     static Currency currency(String word) {
-        String w = word.toLowerCase(Locale.ROOT);
+        String w = word.toLowerCase(Locale.ROOT).replaceAll("[.\\s]", ""); // «а.б.» = «аб»
         return w.equals("аб") || w.equals("ab") ? Currency.BLOCK : Currency.DIAMOND;
     }
 }

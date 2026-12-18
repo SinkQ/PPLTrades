@@ -14,6 +14,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.Ppltrades;
 import ru.sink_q.ppltrades.TextFit;
 import ru.sink_q.ppltrades.TradeEditBox;
@@ -186,7 +187,8 @@ public final class ExchangeScreen extends Screen {
     /** A hotkey must not bypass the launch gate or replace a newly opened screen. */
     public static void tickOpen(Minecraft mc) {
         while (key != null && key.consumeClick()) {
-            if (checkingShortcut || mc.player == null || mc.gui.screen() != null) continue;
+            if (checkingShortcut || mc.player == null || mc.gui.screen() != null
+                    || !PpltradesConfig.get().exchangeEnabled) continue;
             var player = mc.player;
             String origin = PriceApi.spotPilotOrigin();
             checkingShortcut = true;
@@ -1301,8 +1303,9 @@ public final class ExchangeScreen extends Screen {
         placeHeader(reset, header.reset(), panelBottom);
         reset.visible &= !spotMode;
         placeHeader(wallet, header.reset(), panelBottom);
-        wallet.visible &= spotMode;
-        wallet.active = spotMode;
+        boolean walletShown = spotMode && PpltradesConfig.get().walletEnabled;
+        wallet.visible &= walletShown;
+        wallet.active = walletShown;
         boolean armed = resetUntil > System.nanoTime();
         reset.setMessage(tr(armed ? "reset.confirm" : "reset"));
         reset.style = armed ? ButtonStyle.DANGER : ButtonStyle.STANDARD;

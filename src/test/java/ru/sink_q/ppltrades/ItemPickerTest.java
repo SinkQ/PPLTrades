@@ -452,6 +452,15 @@ public final class ItemPickerTest {
                 "The wallet must fit the available balance");
         check(wide.headerActions(38, 62, 80, wide.close().right() + 58).exchange().width() == 62,
                 "The exchange label should be shown when it fits");
+        var full = wide.headerActions(38, 62, 80, wide.close().right() + 58);
+        var noExchange = wide.headerActions(38, 62, 80, wide.close().right() + 58, true, false);
+        check(noExchange.exchange().width() == 0 && noExchange.barrels().x() - noExchange.wallet().right() == 4,
+                "A disabled exchange should leave no gap between the wallet and My barrels");
+        var neither = wide.headerActions(38, 62, 80, wide.close().right() + 58, false, false);
+        check(neither.wallet().width() == 0 && neither.exchange().width() == 0
+                        && neither.settings().right() < neither.barrels().x()
+                        && neither.settings().x() > full.settings().x(),
+                "Hidden wallet and exchange should move Settings next to My barrels");
         var start = wide.positionResults(10, 300, 9, 17, 0);
         var resized = narrow.positionResults(10, 300, 9, 17, 0);
         check(start.history().columns() == 10 && resized.history().columns() == 5,
