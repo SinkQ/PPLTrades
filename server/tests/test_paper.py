@@ -1,3 +1,4 @@
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -39,6 +40,17 @@ def step(client, action, **fields):
     return response.json()
 
 
+def set_exchange_last(client, symbol, price):
+    now = int(time.time())
+    client.app.state.db._tx(
+        lambda conn: conn.execute(
+            "UPDATE ex_instruments SET last_price=?,last_trade_at=? WHERE symbol=?",
+            (price, now, symbol),
+        ),
+        immediate=True,
+    )
+
+
 def test_short_pnl_and_take_profit(client):
     initial = client.get(PATH)
     assert initial.headers["Cache-Control"] == "no-store"
@@ -54,6 +66,78 @@ def test_short_pnl_and_take_profit(client):
     assert closed["balance"] == closed["equity"] == 10100
     assert closed["events"][0]["kind"] == "take_profit"
     assert closed["events"][0]["pnl"] == 100
+
+
+def test_symbol_paper_is_per_ticker_and_uses_server_last(client):
+    set_exchange_last(client, "YLW", 100)
+    set_exchange_last(client, "RED", 200)
+
+    yellow = client.get(PATH, params={"symbol": "YLW"})
+    assert yellow.status_code == 200
+    assert (yellow.json()["mark"], yellow.json()["balance"]) == (100, 64_000)
+    red = client.get(PATH, params={"symbol": "RED"})
+    assert (red.json()["mark"], red.json()["balance"]) == (200, 64_000)
+
+    opened = client.post(
+        PATH, params={"symbol": "RED"}, headers={"Origin": LOCAL},
+        json={"action": "open", "side": "long", "quantity": 10, "leverage": 5, "stopLoss": 190},
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["position"]["entry"] == 200
+    assert opened.json()["balance"] == 63_600
+    assert client.get(PATH, params={"symbol": "YLW"}).json() == yellow.json()
+
+    set_exchange_last(client, "RED", 190)
+    moved = client.get(PATH, params={"symbol": "RED"}).json()
+    assert moved["mark"] == 190 and moved["ticks"] == 2
+    assert moved["position"] is None and moved["balance"] == 63_900
+    assert moved["events"][0]["kind"] == "stop_loss"
+
+    rejected = client.post(
+        PATH, params={"symbol": "RED"}, headers={"Origin": LOCAL},
+        json={"action": "tick", "price": 150},
+    )
+    assert rejected.status_code == 422
+    assert client.get(PATH, params={"symbol": "RED"}).json() == moved
+    reset = client.post(PATH, params={"symbol": "RED"}, headers={"Origin": LOCAL}, json={"action": "reset"}).json()
+    assert (reset["mark"], reset["balance"]) == (190, 64_000)
+    assert client.get(PATH).json()["balance"] == 10_000
+    assert client.get(PATH, params={"symbol": "ZZZ"}).status_code == 404
+    assert client.get(PATH, params={"symbol": "ylw"}).status_code == 400
+
+
+def test_symbol_mark_changes_run_take_profit_and_limit_fills(client):
+    set_exchange_last(client, "YLW", 100)
+    assert client.get(PATH, params={"symbol": "YLW"}).status_code == 200
+
+    opened = client.post(
+        PATH, params={"symbol": "YLW"}, headers={"Origin": LOCAL},
+        json={"action": "open", "side": "long", "quantity": 10, "leverage": 5, "takeProfit": 100},
+    )
+    assert opened.status_code == 422  # target must be above the current mark
+    opened = client.post(
+        PATH, params={"symbol": "YLW"}, headers={"Origin": LOCAL},
+        json={"action": "open", "side": "long", "quantity": 10, "leverage": 5, "takeProfit": 110},
+    )
+    assert opened.status_code == 200, opened.text
+    set_exchange_last(client, "YLW", 110)
+    target = client.get(PATH, params={"symbol": "YLW"}).json()
+    assert target["mark"] == 110 and target["position"] is None
+    assert target["events"][0]["kind"] == "take_profit"
+
+    pending = client.post(
+        PATH, params={"symbol": "YLW"}, headers={"Origin": LOCAL},
+        json={"action": "open", "side": "long", "quantity": 10, "leverage": 5, "limitPrice": 100},
+    )
+    assert pending.status_code == 200 and pending.json()["orders"]
+    set_exchange_last(client, "YLW", 99)
+    filled = client.get(PATH, params={"symbol": "YLW"}).json()
+    assert filled["mark"] == 99 and filled["orders"] == []
+    assert filled["position"]["entry"] == 99
+
+
+def test_symbol_paper_requires_exchange_last(client):
+    assert client.get(PATH, params={"symbol": "YLW"}).status_code == 409
 
 
 @pytest.mark.parametrize(("side", "price", "stop"), [("long", 70, 90), ("short", 140, 110)])

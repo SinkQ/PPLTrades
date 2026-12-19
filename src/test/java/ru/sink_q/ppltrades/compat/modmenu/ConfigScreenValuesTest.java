@@ -19,7 +19,8 @@ import static ru.sink_q.ppltrades.compat.modmenu.ConfigDraft.*;
 public final class ConfigScreenValuesTest {
     public static void main(String[] args) {
         var upgraded = new com.google.gson.Gson().fromJson("{\"showPrices\": true}", PpltradesConfig.class);
-        if (!upgraded.exchangeEnabled || !upgraded.walletEnabled
+        if (!upgraded.exchangeEnabled || !upgraded.walletEnabled || !upgraded.shopSoldOutAlerts
+                || upgraded.shopLowStock != 8 || upgraded.priceRefreshMinutes != 10 || upgraded.walletRefreshMinutes != 5
                 || upgraded.searchCommandHandler != PpltradesConfig.SearchCommandHandler.AUTO) {
             throw new AssertionError("Old config fields should retain their defaults when missing");
         }
@@ -77,7 +78,8 @@ public final class ConfigScreenValuesTest {
         config.signSearchAliases = aliases;
         config.uploadMapPreviews = false;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 46 || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
+        if (SETTINGS.size() != 51 || config.signSearchSort != PpltradesConfig.TargetSort.PRICE
+                || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
         draft.defaults(ADDRESS);
@@ -132,10 +134,11 @@ public final class ConfigScreenValuesTest {
 
     private static void verifyBarrelTabs() {
         var expected = Map.of(
-                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "search_key_hints",
+                Tab.SIGNS, List.of("search_overlay", "search_command_handler", "classic_search", "target_sort", "search_key_hints",
                         "category_beam", "category_beam_sound", "aliases"),
                 Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
-                        "shop_notifications", "shop_undercut_alerts", "exchange_enabled", "wallet_enabled"),
+                        "shop_notifications", "shop_sold_out", "shop_low_stock", "shop_undercut_alerts",
+                        "exchange_enabled", "wallet_enabled", "wallet_refresh"),
                 Tab.DEALS, List.of("deal_hints", "deal_panel_style"));
         expected.forEach((tab, keys) -> {
             var actual = SETTINGS.stream().filter(setting -> setting.tab() == tab).map(Setting::key).toList();

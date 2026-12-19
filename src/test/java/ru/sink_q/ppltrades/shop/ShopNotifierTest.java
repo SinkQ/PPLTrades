@@ -10,6 +10,7 @@ public final class ShopNotifierTest {
         unsupportedEventsBlockCursorAdvancement();
         undercutsRemainAcknowledgableWhenEnabled();
         optionalUnderpaymentKeepsOldSalesCompatible();
+        lowStockOnlyOnCrossing();
         System.out.println("ShopNotifierTest: OK");
     }
 
@@ -48,9 +49,26 @@ public final class ShopNotifierTest {
         assertEquals(3L, ShopNotifier.acknowledgedThrough(events, true));
     }
 
+    private static void lowStockOnlyOnCrossing() {
+        var rows = ShopData.events(JsonParser.parseString("""
+                {"events":[
+                  {"id":1,"kind":"sale","item":"stone","quantity":3,"remaining":8},
+                  {"id":2,"kind":"sale","item":"stone","quantity":2,"remaining":6},
+                  {"id":3,"kind":"sale","item":"stone","quantity":6,"remaining":0},
+                  {"id":4,"kind":"sold_out","item":"stone"}
+                ]}
+                """).getAsJsonObject());
+        assertEquals(List.of(rows.getFirst()), ShopNotifier.lowStock(rows.subList(0, 1), 8));
+        assertEquals(List.of(rows.get(1)), ShopNotifier.lowStock(rows.subList(0, 2), 8));
+        assertEquals(List.of(), ShopNotifier.lowStock(rows.subList(0, 2), 0));
+        assertEquals(List.of(), ShopNotifier.lowStock(rows.subList(1, 2), 8));
+        assertEquals(List.of(), ShopNotifier.lowStock(rows, 8));
+        assertEquals(List.of(), ShopNotifier.lowStock(List.of(event(5, "sale")), 8));
+    }
+
     private static ShopData.Event event(long id, String kind) {
         return new ShopData.Event(id, 0, null, kind, "", "", 0, 0, 0, "stone", "", 1,
-                null, false, null, null, null, null, null, null);
+                null, false, null, null, null, null, null, null, null);
     }
 
     private static void assertEquals(Object expected, Object actual) {

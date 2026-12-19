@@ -36,7 +36,7 @@ import static ru.sink_q.ppltrades.sign.SignSearchSession.Style.EMPTY;
 
 final class SignSearchRenderer {
     private static final int SEARCH_EDGE = 0xFF91F4DB;
-    private static final int BEST_EDGE = 0xFFFFCF64;
+    static final int BEST_EDGE = 0xFFFFCF64;
     private static final int EMPTY_EDGE = 0x4C8D9A9F;
     private static final int EDGE_SHADOW = 0xD8121920;
     private static final int CLASSIC_BACKGROUND = 0xD51B1E26;

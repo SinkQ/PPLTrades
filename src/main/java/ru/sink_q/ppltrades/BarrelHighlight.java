@@ -218,6 +218,11 @@ public final class BarrelHighlight {
         return selectedIn(level, System.currentTimeMillis()) || hasShops();
     }
 
+    /** A single target selected from a listing or My barrels, including unloaded chunks. */
+    public static BlockPos selectedBarrel(ClientLevel level) {
+        return selectedIn(level, System.currentTimeMillis()) ? selection.barrel() : null;
+    }
+
     private static boolean selectedIn(ClientLevel level, long now) {
         Selection current = selection;
         return current != null && current.level() == level && now <= current.untilMs();

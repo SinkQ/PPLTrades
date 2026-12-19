@@ -15,6 +15,7 @@ public final class ShopStatsTest {
         comparesSalesBeforeAndAfterUndercut();
         tooRecentUndercutIsNotCompared();
         parsesShulkerContents();
+        parsesBarrelOwner();
         System.out.println("ShopStatsTest: OK");
     }
 
@@ -40,6 +41,18 @@ public final class ShopStatsTest {
         assertEquals("1.7k", ShopText.compactCount(1728));
         assertEquals("2k", ShopText.compactCount(2000));
         assertEquals("12k", ShopText.compactCount(12_345));
+    }
+
+    private static void parsesBarrelOwner() {
+        String json = """
+                {"barrels":[
+                  {"item":"stone","dimension":"minecraft:overworld","x":1,"y":64,"z":2,"owner":"Friend_01"},
+                  {"item":"dirt","dimension":"minecraft:overworld","x":3,"y":64,"z":4}
+                ]}
+                """;
+        var barrels = ShopData.overview(JsonParser.parseString(json).getAsJsonObject()).barrels();
+        assertEquals("Friend_01", barrels.get(0).owner());
+        assertNull(barrels.get(1).owner());
     }
 
     private static void assertEquals(Object expected, Object actual) {
@@ -124,6 +137,14 @@ public final class ShopStatsTest {
         root.add("events", repeated(JsonParser.parseString("{\"kind\":\"sale\",\"item\":\"stone\",\"id\":1}").getAsJsonObject(), 201));
         var overview = ShopData.overview(root);
         assertEquals(200, overview.barrels().size());
+        var shared = barrel.deepCopy();
+        shared.addProperty("owner", "Friend_01");
+        root.getAsJsonArray("barrels").add(shared);
+        root.add("history", JsonParser.parseString("[{\"barrel\":200},{\"barrel\":201}]"));
+        var combined = ShopData.overview(root);
+        assertEquals(201, combined.barrels().size());
+        assertEquals(-1, combined.history().getFirst().barrel());
+        assertEquals(200, combined.history().getLast().barrel());
         assertEquals(5000, overview.history().size());
         assertEquals(200, ShopData.events(root).size());
         var parsed = overview.barrels().getFirst();

@@ -39,6 +39,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import config
+from .api_keys import ApiKeyCreateIn, ApiKeyRevokeIn, ApiKeyStore, ApiScope, SCOPES as API_KEY_SCOPES
 from .avatars import BROWSER_TTL_SECONDS, NEGATIVE_TTL_SECONDS, AvatarOverloaded, AvatarService, normalize_avatar_uuid
 from .auth import (
     FINANCIAL_SCOPE, FINANCIAL_TOKEN_TTL_SECONDS, STANDARD_SCOPE, ChallengeStore, Identity,
@@ -320,6 +321,12 @@ class ShopAckIn(BaseModel):
     upTo: int = Field(ge=0, le=2**63 - 1)
 
 
+class ShopFriendIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(pattern=r"^[A-Za-z0-9_]{3,16}$")
+
+
 class ShopBarrelIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -528,6 +535,14 @@ class SiteSessionGuard:
             await self.app(scope, receive, send)
             return
         path = scope["path"]
+        # Match the new private routes relative to ASGI root_path, as the router
+        # does, including when a reverse proxy mounts the app under a prefix.
+        root = scope.get("root_path", "")
+        route_path = path[len(root):] if root and (path == root or path.startswith(root + "/")) else path
+        site_api_keys = route_path == "/v1/site-api-keys" or route_path.startswith("/v1/site-api-keys/")
+        player_api = route_path == "/v1/api" or route_path.startswith("/v1/api/")
+        if site_api_keys or player_api:
+            path = route_path
         financial_auth = path.startswith("/v1/auth/financial/")
         login = path == "/v1/site-login" or path.startswith("/v1/site-login/")
         site_wallet = path == "/v1/site-wallet" or path.startswith("/v1/site-wallet/")
@@ -543,7 +558,7 @@ class SiteSessionGuard:
         shop = path == "/v1/shop" or path.startswith("/v1/shop/")
         if (not login and not comment and not portfolio and not admin_portfolio and not vault
                 and not admin_api and not shop and not players and not exchange and not financial_auth
-                and not site_wallet and not paper):
+                and not site_wallet and not site_api_keys and not player_api and not paper):
             await self.app(scope, receive, send)
             return
         if exchange:
@@ -571,8 +586,8 @@ class SiteSessionGuard:
 
         raw_headers = scope.get("headers") or []
         headers = dict(raw_headers)
-        if site_wallet:
-            if not self.office_wallet:
+        if site_wallet or site_api_keys:
+            if site_wallet and not self.office_wallet:
                 await JSONResponse({"error": "office wallet unavailable"}, status_code=404)(
                     scope, receive, no_store,
                 )
@@ -608,26 +623,40 @@ class SiteSessionGuard:
             except Exception:
                 if response_started:
                     raise
-                log.exception("site wallet request failed")
-                await JSONResponse({"error": "office wallet temporarily unavailable"}, status_code=500)(
+                if site_api_keys:
+                    log.exception("site API key request failed")
+                    error = "API keys temporarily unavailable"
+                else:
+                    log.exception("site wallet request failed")
+                    error = "office wallet temporarily unavailable"
+                await JSONResponse({"error": error}, status_code=500)(
                     scope, receive, no_store,
                 )
             return
         if financial_auth:
             await self.app(scope, receive, no_store)
             return
-        if shop:
-            # Shop API callers authenticate with bearer tokens, not browser cookies;
+        if shop or player_api:
+            # These API callers authenticate with bearer tokens, not browser cookies;
             # apply only the cache policy, never the cookie-site CSRF checks below.
             try:
+                if player_api and scope["method"] == "POST":
+                    receive = await self._strict_json(scope, receive, no_store)
+                    if receive is None:
+                        return
                 await self.app(scope, receive, no_store)
             except Exception:
                 # ServerErrorMiddleware is outside user middleware, so an unhandled
                 # exception there would otherwise produce a cacheable generic 500.
                 if response_started:
                     raise
-                log.exception("shop request failed")
-                await JSONResponse({"error": "shop temporarily unavailable"}, status_code=500)(
+                if player_api:
+                    log.exception("player API request failed")
+                    error = "player API temporarily unavailable"
+                else:
+                    log.exception("shop request failed")
+                    error = "shop temporarily unavailable"
+                await JSONResponse({"error": error}, status_code=500)(
                     scope, receive, no_store,
                 )
             return
@@ -1015,6 +1044,7 @@ def create_app(
     settings = settings or Settings.from_env()
     db = Database(settings.db_path, settings.trading_worlds)
     site_logins = SiteLoginStore(db, settings.secret)
+    api_keys = ApiKeyStore(db)
     portfolio_store = PortfolioStore(db)
     shop_store = ShopStore(db, event_retention_days=settings.shop_event_retention_days,
                            max_events_per_owner=settings.shop_max_events_per_owner)
@@ -1199,6 +1229,74 @@ def create_app(
     def site_cookies(request: Request) -> tuple[str | None, str | None]:
         pair_name, session_name, _ = site_cookie_options(request)
         return request.cookies.get(pair_name), request.cookies.get(session_name)
+
+    def site_bound_account(
+        request: Request, action: Callable[[sqlite3.Connection, dict[str, str]], dict],
+    ) -> dict:
+        _, session = site_cookies(request)
+        if not session:
+            raise HTTPException(401, "login required")
+
+        def run(conn: sqlite3.Connection, account: dict[str, str]) -> dict:
+            uuid = account["uuid"]
+            if not UUID_RE.fullmatch(uuid) or request.headers.getlist("x-exchange-account") != [uuid]:
+                raise HTTPException(409, "account changed")
+            return action(conn, account)
+
+        result = site_logins.with_session(session, run)
+        if result is None:
+            raise HTTPException(401, "login required")
+        return result
+
+    # --- API key management (browser session only) ----------------------------
+
+    def manage_api_keys(
+        request: Request, action: Callable[[sqlite3.Connection, dict[str, str]], dict],
+    ) -> dict:
+        rate_limit("site-api-keys-ip", client_ip(request), 120, 60)
+
+        def run(conn: sqlite3.Connection, account: dict[str, str]) -> dict:
+            rate_limit("site-api-keys-account", account["uuid"], 30, 60)
+            return action(conn, account)
+
+        return site_bound_account(request, run)
+
+    @app.get("/v1/site-api-keys")
+    def site_api_key_list(request: Request) -> dict:
+        return manage_api_keys(request, lambda conn, account: {
+            "keys": api_keys.list(conn, account["uuid"]),
+            "scopes": [s for s in API_KEY_SCOPES if office_wallet or not s.startswith("wallet:")],
+        })
+
+    @app.post("/v1/site-api-keys")
+    def site_api_key_create(request: Request, body: ApiKeyCreateIn) -> dict:
+        def run(conn: sqlite3.Connection, account: dict[str, str]) -> dict:
+            rate_limit("site-api-keys-create", account["uuid"], 5, 60)
+            if not office_wallet and any(scope.startswith("wallet:") for scope in body.scopes):
+                raise HTTPException(404, "office wallet unavailable")
+            return api_keys.create(conn, account, body)
+
+        return manage_api_keys(request, run)
+
+    @app.post("/v1/site-api-keys/revoke")
+    def site_api_key_revoke(request: Request, body: ApiKeyRevokeIn) -> dict:
+        return manage_api_keys(request, lambda conn, account: api_keys.revoke(conn, account["uuid"], body.id))
+
+    def player_api_key(
+        request: Request, scope: ApiScope, action: Callable[[sqlite3.Connection, str, str], Any],
+    ) -> Any:
+        rate_limit("player-api-ip", client_ip(request), 120, 60)
+        authorizations = request.headers.getlist("authorization")
+        if "cookie" in request.headers or len(authorizations) != 1 or not authorizations[0].startswith("Bearer "):
+            raise HTTPException(401, "API key required")
+        accounts = request.headers.getlist("x-exchange-account")
+
+        def run(conn: sqlite3.Connection, uuid: str, nickname: str) -> Any:
+            if accounts and accounts != [uuid]:
+                raise HTTPException(409, "account changed")
+            return action(conn, uuid, nickname)
+
+        return api_keys.with_key(authorizations[0][len("Bearer "):], scope, run)
 
     def clear_site_cookie(request: Request, response: Response, *, session: bool = False) -> None:
         pair_name, session_name, secure = site_cookie_options(request)
@@ -1418,6 +1516,9 @@ def create_app(
             raise HTTPException(401, "session not verified")
         if db.is_banned(uuid):
             raise HTTPException(403, "banned")
+        if not financial and USERNAME_RE.fullmatch(name):
+            # Only a fresh Mojang proof may change the nickname-to-account mapping.
+            await asyncio.to_thread(shop_store.record_friend_profile, uuid, name)
         ttl = FINANCIAL_TOKEN_TTL_SECONDS if financial else settings.token_ttl_seconds
         scope = FINANCIAL_SCOPE if financial else STANDARD_SCOPE
         exp = int(time.time()) + ttl
@@ -1625,7 +1726,26 @@ def create_app(
 
     @app.get("/v1/shop")
     def shop_overview(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
-        return shop_store.overview(ident.uuid)
+        return shop_store.overview(ident.uuid, include_friends=True)
+
+    @app.get("/v1/shop/friends")
+    def shop_friends(ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.friends(ident.uuid)
+
+    @app.post("/v1/shop/friends/add")
+    def shop_friend_add(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.add_friend(ident.uuid, ident.name, body.name)
+
+    @app.post("/v1/shop/friends/remove")
+    def shop_friend_remove(body: ShopFriendIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_store.remove_friend(ident.uuid, body.name)
+
+    def shop_events_for(uuid: str, after: int, limit: int, unread: bool) -> dict:
+        result: dict[str, Any] = {
+            "events": shop_store.events(uuid, after=after, limit=limit, unread_only=unread)}
+        # Optional (mod 1.0.7+): "tracked" barrels and "unread" events let the mod stop polling idle accounts.
+        result.update(shop_store.state(uuid))
+        return result
 
     @app.get("/v1/shop/events")
     def shop_events(
@@ -1634,11 +1754,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
         unread: bool = False,
     ) -> dict:
-        result: dict[str, Any] = {
-            "events": shop_store.events(ident.uuid, after=after, limit=limit, unread_only=unread)}
-        # Optional (mod 1.0.7+): "tracked" barrels and "unread" events let the mod stop polling idle accounts.
-        result.update(shop_store.state(ident.uuid))
-        return result
+        return shop_events_for(ident.uuid, after, limit, unread)
 
     @app.post("/v1/shop/events/ack")
     def shop_ack(body: ShopAckIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
@@ -1646,8 +1762,41 @@ def create_app(
 
     @app.post("/v1/shop/barrels/remove")
     def shop_remove(body: ShopBarrelIn, ident: Annotated[Identity, Depends(shop_limit)]) -> dict:
+        return shop_remove_for(ident.uuid, body)
+
+    def shop_remove_for(uuid: str, body: ShopBarrelIn) -> dict:
         place = (body.world, body.dimension, body.x, body.y, body.z)
-        return {"removed": shop_store.remove(ident.uuid, place)}
+        return {"removed": shop_store.remove(uuid, place)}
+
+    def player_shop_account(request: Request, scope: ApiScope) -> str:
+        def account(_conn: sqlite3.Connection, uuid: str, _nickname: str) -> str:
+            rate_limit("shop", uuid, config.SHOP_PER_MINUTE_PER_ACCOUNT, 60)
+            return uuid
+
+        # ShopStore owns its own transactions. As with mod requests, an already
+        # authorized shop request may complete while credentials are revoked.
+        return player_api_key(request, scope, account)
+
+    @app.get("/v1/api/shop")
+    def api_shop_overview(request: Request) -> dict:
+        return shop_store.overview(player_shop_account(request, "shop:read"), include_friends=False)
+
+    @app.get("/v1/api/shop/events")
+    def api_shop_events(
+        request: Request,
+        after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        unread: bool = False,
+    ) -> dict:
+        return shop_events_for(player_shop_account(request, "events:read"), after, limit, unread)
+
+    @app.post("/v1/api/shop/events/ack")
+    def api_shop_ack(request: Request, body: ShopAckIn) -> dict:
+        return {"acked": shop_store.ack(player_shop_account(request, "events:ack"), body.upTo)}
+
+    @app.post("/v1/api/shop/barrels/remove")
+    def api_shop_remove(request: Request, body: ShopBarrelIn) -> dict:
+        return shop_remove_for(player_shop_account(request, "barrels:remove"), body)
 
     @app.get("/v1/site-shop")
     def site_shop(request: Request) -> dict:
@@ -2026,23 +2175,15 @@ def create_app(
         request: Request, action: Callable[[Any, dict[str, str]], dict], *, write_limit: str | None = None,
     ) -> dict:
         rate_limit("office-ip", client_ip(request), 120, 60)
-        _, session = site_cookies(request)
-        if not session:
-            raise HTTPException(401, "login required")
 
         def run(conn, account: dict[str, str]) -> dict:
             uuid = account["uuid"]
-            if not UUID_RE.fullmatch(uuid) or request.headers.getlist("x-exchange-account") != [uuid]:
-                raise HTTPException(409, "account changed")
             rate_limit("office-player", uuid, 30, 60)
             if write_limit:
                 rate_limit(write_limit, uuid, 10, 60)
             return action(conn, account)
 
-        result = site_logins.with_session(session, run)
-        if result is None:
-            raise HTTPException(401, "login required")
-        return result
+        return site_bound_account(request, run)
 
     @app.get("/v1/site-wallet")
     def site_wallet_balance(request: Request) -> dict:
@@ -2060,6 +2201,42 @@ def create_app(
         return site_office_account(
             request, lambda conn, account: exchange.office_deposit_notice(
                 conn, account["uuid"], account["nickname"], body,
+            ),
+            write_limit="office-deposit-notice",
+        )
+
+    def api_wallet_account(
+        request: Request, scope: ApiScope, action: Callable[[sqlite3.Connection, str, str], dict],
+        *, write_limit: str | None = None,
+    ) -> dict:
+        if not office_wallet:
+            raise HTTPException(404, "office wallet unavailable")
+        rate_limit("office-ip", client_ip(request), 120, 60)
+
+        def run(conn: sqlite3.Connection, uuid: str, nickname: str) -> dict:
+            rate_limit("office-player", uuid, 30, 60)
+            if write_limit:
+                rate_limit(write_limit, uuid, 10, 60)
+            return action(conn, uuid, nickname)
+
+        return player_api_key(request, scope, run)
+
+    @app.get("/v1/api/wallet")
+    def api_wallet_balance(request: Request) -> dict:
+        return api_wallet_account(request, "wallet:read", lambda conn, uuid, _: office_balance_for(conn, uuid))
+
+    @app.post("/v1/api/wallet/withdrawals")
+    def api_wallet_withdrawal(request: Request, body: ex.OfficeWithdrawalIn) -> dict:
+        return api_wallet_account(
+            request, "wallet:withdraw", lambda conn, uuid, _: exchange.office_withdraw(conn, uuid, body),
+            write_limit="office-withdraw",
+        )
+
+    @app.post("/v1/api/wallet/deposit-notices")
+    def api_wallet_deposit_notice(request: Request, body: ex.OfficeWithdrawalIn) -> dict:
+        return api_wallet_account(
+            request, "wallet:deposit", lambda conn, uuid, nickname: exchange.office_deposit_notice(
+                conn, uuid, nickname, body,
             ),
             write_limit="office-deposit-notice",
         )
@@ -2796,17 +2973,34 @@ def create_app(
         return {"ok": True, "removed": db.delete_comment_report(report_id)}
 
     if paper_store is not None:
+        def paper_symbol_mark(symbol: str) -> int:
+            market = db._tx(lambda conn: exchange.market(conn, symbol, 20))
+            mark = market["ticker"]["last"]
+            if type(mark) is not int:
+                raise HTTPException(409, "Symbol has no last trade price")
+            return mark
+
         @app.get("/v1/site-paper", include_in_schema=False)
-        def paper_state(request: Request, response: Response) -> dict:
+        def paper_state(
+            request: Request, response: Response,
+            symbol: Annotated[str | None, Query(pattern=ex.SYMBOL_PATTERN)] = None,
+        ) -> dict:
             rate_limit("paper", client_ip(request), 240, 60)
-            token, state = paper_store.snapshot(request.cookies.get("ppltrades_paper"))
+            mark = paper_symbol_mark(symbol) if symbol is not None else None
+            token, state = paper_store.snapshot(request.cookies.get("ppltrades_paper"), symbol=symbol, mark=mark)
             response.set_cookie("ppltrades_paper", token, httponly=True, samesite="strict", path="/v1/site-paper")
             return state
 
         @app.post("/v1/site-paper", include_in_schema=False)
-        def paper_action(request: Request, body: PaperAction) -> dict:
+        def paper_action(
+            request: Request, body: PaperAction,
+            symbol: Annotated[str | None, Query(pattern=ex.SYMBOL_PATTERN)] = None,
+        ) -> dict:
             rate_limit("paper", client_ip(request), 240, 60)
-            return paper_store.snapshot(request.cookies.get("ppltrades_paper"), body)[1]
+            mark = paper_symbol_mark(symbol) if symbol is not None else None
+            return paper_store.snapshot(
+                request.cookies.get("ppltrades_paper"), body, symbol=symbol, mark=mark,
+            )[1]
 
     if local_site:
         app.mount("/", StaticFiles(directory=LOCAL_SITE_DIRECTORY, html=True), name="local-site")

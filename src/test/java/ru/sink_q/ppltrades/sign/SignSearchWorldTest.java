@@ -81,7 +81,8 @@ public final class SignSearchWorldTest {
         itemSearchUsesMatchingOffer();
         redstoneBlockOffer();
         stockAndRanking();
-        mixedProductsDoNotRank();
+        mixedSearchNavigation();
+        navigation();
         scannerBudget();
         scanDeadline();
         scanningWhileMoving();
@@ -714,6 +715,14 @@ public final class SignSearchWorldTest {
         lotCounts(fixture, 2, 0);
         equal(SignSearchSession.Style.STANDARD, fixture.marker(first).style(), "unchecked stock stays visible");
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "compare payment per item, not per lot");
+        equal(second.north(), fixture.session.activeTarget(), "lowest unit price is the default target");
+        fixture.session.setTargetSort(PpltradesConfig.TargetSort.DISTANCE);
+        fixture.tick(PriceUnit.STACK);
+        equal(first.north(), fixture.session.activeTarget(), "distance chooses nearer barrel");
+        fixture.session.setTargetSort(PpltradesConfig.TargetSort.VALUE);
+        fixture.tick(PriceUnit.STACK);
+        equal(second.north(), fixture.session.activeTarget(), "large discount offsets travel cost");
+        fixture.session.setTargetSort(PpltradesConfig.TargetSort.PRICE);
         fixture.tick(PriceUnit.PIECE);
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "priceUnit does not affect the winner");
 
@@ -722,12 +731,15 @@ public final class SignSearchWorldTest {
         fixture.session.chunkChanged(fixture.world, CENTER, false);
         fixture.tick(PriceUnit.AUTO);
         equal(SignSearchSession.Style.EMPTY, fixture.marker(second).style(), "payment and decor do not count as stock");
+        equal(1, fixture.session.targetCount(), "empty barrels are skipped by navigation");
+        equal(first.north(), fixture.session.activeTarget(), "navigation points to the remaining lot");
         lotCounts(fixture, 1, 1);
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(first).style(), "confirmed missing stock leaves the ranking");
         fixture.observations.put(second.north(), BarrelContents.read(new SimpleContainer(new ItemStack(Items.STONE, 32))));
         fixture.session.chunkChanged(fixture.world, CENTER, false);
         fixture.tick(PriceUnit.AUTO);
         equal(SignSearchSession.Style.INSUFFICIENT, fixture.marker(second).style(), "partial stock has its own marker");
+        equal(1, fixture.session.targetCount(), "a partial lot is not a navigation target");
         expect(fixture.label(second).priced(), "partial stock keeps the advertised price");
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(first).style(), "a partial lot cannot win");
         equal(1, fixture.session.itemSummary(fixture.world).insufficient(), "separate count of short lots");
@@ -736,6 +748,11 @@ public final class SignSearchWorldTest {
         fixture.session.chunkChanged(fixture.world, CENTER, false);
         fixture.tick(PriceUnit.AUTO);
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(second).style(), "stock observed again restores the result");
+        equal(2, fixture.session.targetCount(), "restocked barrel returns to navigation");
+        fixture.session.setTargetSort(PpltradesConfig.TargetSort.STOCK);
+        fixture.tick(PriceUnit.AUTO);
+        equal(second.north(), fixture.session.activeTarget(), "known stock precedes unknown stock");
+        fixture.session.setTargetSort(PpltradesConfig.TargetSort.PRICE);
         equal(0, fixture.session.itemSummary(fixture.world).insufficient(), "the stock warning clears after restocking");
         lotCounts(fixture, 2, 0);
 
@@ -768,7 +785,7 @@ public final class SignSearchWorldTest {
         equal(empty, summary.empty(), "lots observed without the product");
     }
 
-    private static void mixedProductsDoNotRank() {
+    private static void mixedSearchNavigation() {
         var fixture = new Fixture();
         var stone = new BlockPos(0, 60, 5);
         var cobblestone = stone.east();
@@ -779,10 +796,74 @@ public final class SignSearchWorldTest {
         fixture.session.start(fixture.world, SignSearchSession.text("stone"));
         fixture.tick(PriceUnit.AUTO);
         equal(SignSearchSession.Style.STANDARD, fixture.marker(stone).style(), "mixed search keeps the stone result");
-        equal(SignSearchSession.Style.STANDARD, fixture.marker(cobblestone).style(), "cobblestone cannot win against stone");
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(cobblestone).style(), "gold identifies the navigation destination");
         fixture.sign(cobblestone, Direction.SOUTH, List.of("Stone", "1 ст - 1 алм"), BLANK);
         fixture.cycle();
         equal(SignSearchSession.Style.CHEAPEST, fixture.marker(cobblestone).style(), "same-product text search still ranks");
+    }
+
+    private static void navigation() {
+        var fixture = new Fixture();
+        var nearSign = new BlockPos(0, 60, 8);
+        var eastSign = new BlockPos(11, 60, 0);
+        fixture.supports.put(nearSign.north(), barrelState);
+        fixture.supports.put(eastSign.north(), barrelState);
+        fixture.sign(nearSign, Direction.SOUTH, List.of("Stone", "1 ст - 2 алм"), BLANK);
+        fixture.sign(eastSign, Direction.SOUTH, List.of("Stone", "1 ст - 3 алм"), BLANK);
+        fixture.session.start(fixture.world, SignSearchSession.text("stone"));
+        fixture.cycle();
+
+        Vec3 player = new Vec3(0.5, 60.5, 0.5);
+        var first = fixture.session.navigation(fixture.world, player, 0);
+        equal(nearSign.north(), first.barrel(), "initial goal is the nearest discovered barrel");
+        equal("↑", first.direction(), "direction points forward when facing south");
+        equal(7.0, first.distance(), "distance to the barrel center");
+        equal(List.of(0, 0, 7), List.of(first.deltaX(), first.deltaY(), first.deltaZ()),
+                "coordinate differences include vertical offset");
+        equal("→", SignSearchSession.direction(new BlockPos(-2, 60, 0), player, 0),
+                "Minecraft yaw zero points +Z and its right side is -X");
+        equal("→", SignSearchSession.direction(new BlockPos(0, 60, -7), player, 90),
+                "Minecraft yaw 90 points -X and its right side is -Z");
+        equal("↑", SignSearchSession.direction(new BlockPos(-7, 60, 7), player, 45),
+                "diagonal forward direction has no sideways component");
+
+        expect(fixture.session.nextTarget(), "the separate next-target binding can select another found barrel");
+        var east = fixture.session.navigation(fixture.world, player, 0);
+        equal(eastSign.north(), east.barrel(), "cycle selects the next unique barrel");
+        equal(SignSearchSession.Style.CHEAPEST, fixture.marker(eastSign).style(), "gold follows the selected barrel");
+        equal(SignSearchSession.Style.STANDARD, fixture.marker(nearSign).style(), "previous barrel loses gold");
+        equal(2, fixture.session.targetNumber(), "HUD counter identifies the active destination");
+        fixture.tickAt(eastSign, PriceUnit.AUTO, PriceCurrency.DIAMONDS);
+        equal(2, fixture.session.targetNumber(), "walking to a barrel preserves the cycle order");
+        expect(fixture.session.nextTarget(), "cycle wraps to first target");
+        equal(nearSign.north(), fixture.session.activeTarget(), "wrapping keeps original order");
+        expect(fixture.session.cycleTarget(true), "Shift cycles backwards");
+        equal(eastSign.north(), fixture.session.activeTarget(), "previous wraps to last barrel");
+        equal("←", east.direction(), "positive X is left when facing +Z");
+        equal(11, east.deltaX(), "target X difference");
+
+        fixture.session.clearTarget();
+        equal(null, fixture.session.navigation(fixture.world, player, 0), "clear target leaves no navigation card");
+        equal(SignSearchSession.Style.STANDARD, fixture.marker(eastSign).style(), "clear also removes gold");
+        expect(fixture.session.active(fixture.world), "clearing a target does not stop the search");
+        fixture.cycle();
+        equal(null, fixture.session.navigation(fixture.world, player, 0), "cleared target does not immediately return");
+        expect(fixture.session.nextTarget(), "the nearest target can be selected again after clearing");
+        equal(nearSign.north(), fixture.session.navigation(fixture.world, player, 0).barrel(),
+                "clearing the target restarts the cycle at the nearest barrel");
+        expect(fixture.session.nextTarget(), "the target cycle can advance after clearing");
+
+        var target = fixture.session.navigation(fixture.world, Vec3.atCenterOf(eastSign.north()), 0);
+        expect(target.arrived(), "arrival remains visible as a target status");
+        equal(0.0, target.distance(), "arrival distance");
+        Object otherWorld = new Object();
+        fixture.session.changeWorld(otherWorld);
+        var elsewhere = fixture.session.navigation(otherWorld, player, 0);
+        expect(elsewhere != null && !elsewhere.sameWorld(), "target remains visible when entering another world");
+        equal(eastSign.north(), elsewhere.barrel(), "wrong-world status still names the target coordinates");
+        equal(null, elsewhere.direction(), "directions are not shown in a different world");
+        fixture.session.clear();
+        equal(null, fixture.session.navigation(otherWorld, player, 0), "clearing search also clears the destination");
     }
 
     private static void scannerBudget() {

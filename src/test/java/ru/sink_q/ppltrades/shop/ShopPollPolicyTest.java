@@ -199,7 +199,7 @@ public final class ShopPollPolicyTest {
 
     private static ShopData.Event event(long id) {
         return new ShopData.Event(id, 0, null, "sale", "", "", 0, 0, 0, "stone", "", 1,
-                null, false, null, null, null, null, null, null);
+                null, false, null, null, null, null, null, null, null);
     }
 
     private static void assertTrue(boolean value) {

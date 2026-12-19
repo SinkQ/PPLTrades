@@ -126,7 +126,7 @@ class Demo:
         p = self.position
         locked = self.pending["margin"] if self.pending else 0
         equity = self.balance + locked + (max(0, p.margin + p.pnl(self.mark)) if p else 0)
-        return {"mark": self.mark, "balance": self.balance, "equity": equity, **self.market_snapshot(),
+        return {"mark": self.mark, "ticks": self.ticks, "balance": self.balance, "equity": equity, **self.market_snapshot(),
                 "orders": [dict(self.pending)] if self.pending else [], "events": [dict(e) for e in self.events],
                 "position": None if not p else {
                     "side": p.side, "quantity": p.quantity, "leverage": p.leverage, "entry": p.entry,
@@ -241,19 +241,49 @@ class PaperStore:
     def __init__(self) -> None:
         self.lock = Lock()
         self.sessions: OrderedDict[str, Demo] = OrderedDict()
+        self.symbol_sessions: OrderedDict[tuple[str, str], Demo] = OrderedDict()
 
-    def snapshot(self, token: str | None, body: Action | None = None) -> tuple[str, dict]:
+    def snapshot(
+        self, token: str | None, body: Action | None = None, *,
+        symbol: str | None = None, mark: int | None = None,
+    ) -> tuple[str, dict]:
         with self.lock:
+            if symbol is not None and (
+                type(mark) is not int or not 1 <= mark <= MAX_PRICE
+            ):
+                raise HTTPException(409, "Symbol has no supported last trade price")
             if token not in self.sessions:
                 if body is not None:
                     raise HTTPException(409, "Open the simulator before trading")
                 token = token_urlsafe(24)
                 self.sessions[token] = Demo()
                 if len(self.sessions) > 128:
-                    self.sessions.popitem(last=False)
+                    expired, _ = self.sessions.popitem(last=False)
+                    for key in [key for key in self.symbol_sessions if key[0] == expired]:
+                        del self.symbol_sessions[key]
             assert token is not None
             self.sessions.move_to_end(token)
-            demo = self.sessions[token]
-            if body:
-                demo.apply(body)
+            if symbol is None:
+                demo = self.sessions[token]
+                if body:
+                    demo.apply(body)
+            else:
+                if body is not None and body.action == "tick":
+                    raise HTTPException(422, "Client ticks are not allowed for symbol paper")
+                key = (token, symbol)
+                demo = self.symbol_sessions.get(key)
+                if demo is None:
+                    demo = self.symbol_sessions[key] = Demo(balance=64_000)
+                else:
+                    self.symbol_sessions.move_to_end(key)
+                if body is not None and body.action == "reset":
+                    demo.apply(body)
+                    demo.balance = 64_000
+                    if demo.mark != mark:
+                        demo.tick(mark)
+                else:
+                    if demo.mark != mark:
+                        demo.tick(mark)
+                    if body:
+                        demo.apply(body)
             return token, demo.snapshot()

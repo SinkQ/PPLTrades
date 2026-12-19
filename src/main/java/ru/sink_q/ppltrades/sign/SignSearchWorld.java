@@ -42,6 +42,8 @@ public final class SignSearchWorld {
     private static KeyMapping throughBlocksKey;
     private static KeyMapping highlightsKey;
     private static KeyMapping clearKey;
+    private static KeyMapping targetClearKey;
+    private static KeyMapping nextTargetKey;
     private static boolean mainPlusDown;
 
     private SignSearchWorld() {}
@@ -65,10 +67,43 @@ public final class SignSearchWorld {
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_ADD, Ppltrades.KEY_CATEGORY));
         clearKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_clear",
                 InputConstants.Type.KEYBOARD, InputConstants.KEY_RETURN, Ppltrades.KEY_CATEGORY));
+        nextTargetKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_next_target",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_BACKSLASH, Ppltrades.KEY_CATEGORY));
+        targetClearKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.ppltrades.sign_search_target_clear",
+                InputConstants.Type.KEYBOARD, InputConstants.KEY_BACKSPACE, Ppltrades.KEY_CATEGORY));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             while (clearKey.consumeClick()) {
-                if (mc.player != null && mc.gui.screen() == null && mc.gui.overlay() == null && SESSION.active(mc.level)) {
+                if (mc.player != null && mc.gui.screen() == null && mc.gui.overlay() == null
+                        && (SESSION.active(mc.level) || SESSION.hasNavigationTarget())) {
                     clear();
+                }
+            }
+            while (targetClearKey.consumeClick()) {
+                if (mc.player != null && mc.gui.screen() == null && mc.gui.overlay() == null
+                        && mc.level != null) {
+                    if (BarrelHighlight.selectedBarrel(mc.level) != null) {
+                        BarrelHighlight.clear();
+                    } else if (SESSION.hasNavigationTarget()) {
+                        SESSION.clearTarget();
+                    }
+                }
+            }
+            while (nextTargetKey.consumeClick()) {
+                if (mc.player != null && mc.gui.screen() == null && mc.gui.overlay() == null) {
+                    if (!SESSION.active(mc.level)) {
+                        mc.player.sendOverlayMessage(Component.translatable("ppltrades.sign_search.hud.start_first"));
+                    } else if (SESSION.targetCount() == 0) {
+                        mc.player.sendOverlayMessage(Component.translatable("ppltrades.sign_search.hud.no_targets"));
+                    } else {
+                        boolean single = SESSION.targetCount() == 1 && SESSION.hasNavigationTarget()
+                                && BarrelHighlight.selectedBarrel(mc.level) == null;
+                        SESSION.cycleTarget(InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+                                || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT));
+                        BarrelHighlight.clear();
+                        mc.player.sendOverlayMessage(single
+                                ? Component.translatable("ppltrades.sign_search.hud.only_target")
+                                : SignSearchHud.targetLabel(SESSION.targetNumber(), SESSION.targetCount()));
+                    }
                 }
             }
             boolean changeMode = togglePressed(modeKey) && SESSION.active(mc.level);
@@ -105,6 +140,7 @@ public final class SignSearchWorld {
     public static boolean startMask(Minecraft mc, String mask, ItemStack item, OfferFilter filter) {
         boolean started = SESSION.start(mc.level, SignSearchSession.mask(mask), item, filter);
         if (started) {
+            BarrelHighlight.clear();
             updateCategoryBeam(mc, PpltradesConfig.get());
         }
         return started;
@@ -114,6 +150,7 @@ public final class SignSearchWorld {
         boolean started = mc.level != null
                 && SESSION.startBook(mc.level, new SignBookOffers(mc.level.registryAccess(), variant), item, filter);
         if (started) {
+            BarrelHighlight.clear();
             updateCategoryBeam(mc, PpltradesConfig.get());
         }
         return started;
@@ -123,6 +160,7 @@ public final class SignSearchWorld {
         if (!SESSION.start(mc.level, SignSearchSession.text(text))) {
             return false;
         }
+        BarrelHighlight.clear();
         var config = PpltradesConfig.get();
         if (supportsCategoryBeam(mc)) {
             var names = SignNames.searchIndex(mc.level.registryAccess(), config.signSearchAliases);
@@ -153,15 +191,22 @@ public final class SignSearchWorld {
         var graphics = new GuiGraphicsExtractor(client, state.guiRenderState, 0, 0);
         var config = PpltradesConfig.get();
         SignSearchRenderer.draw(client, graphics, state, projection, config);
-        if (SESSION.showing(client.level)) {
+        var selected = BarrelHighlight.selectedBarrel(client.level);
+        var navigation = client.player == null ? null : selected == null
+                ? SESSION.navigation(client.level, client.player.position(), client.player.getYRot())
+                : SignSearchSession.navigateTo(selected, client.player.position(), client.player.getYRot());
+        if (SESSION.showing(client.level) || navigation != null) {
             graphics.nextStratum();
             SignSearchHud.draw(graphics, client.font, SESSION.itemSummary(client.level), modeKey, throughBlocksKey,
-                    highlightsKey, clearKey, config);
+                    highlightsKey, clearKey, targetClearKey, nextTargetKey, navigation,
+                    SESSION.active(client.level), selected == null ? SESSION.targetNumber() : 0,
+                    SESSION.targetCount(), config);
         }
     }
 
     private static boolean shouldDraw(Minecraft client, GameRenderState state) {
-        return client.level != null && (SESSION.showing(client.level) || BarrelHighlight.hasSelection(client.level))
+        return client.level != null && (SESSION.showing(client.level) || SESSION.hasNavigationTarget()
+                || BarrelHighlight.hasSelection(client.level))
                 && !state.guiRenderState.isHudHidden
                 && client.gui.screen() == null && client.gui.overlay() == null;
     }
@@ -186,6 +231,7 @@ public final class SignSearchWorld {
         char decimal = DecimalFormatSymbols.getInstance(Locale.forLanguageTag(
                 mc.getLanguageManager().getSelected().replace('_', '-'))).getDecimalSeparator();
         boolean filtered = mc.isTextFilteringEnabled();
+        SESSION.setTargetSort(config.signSearchSort);
         SESSION.tick(level, mc.gameRenderer.mainCamera().blockPosition(),
                 pos -> loadedChunk(level, pos, filtered), (side, contents) -> SignSearchOffer.inspect(side, contents,
                         (name, offer) -> SignProduct.search(name, offer, names, contents, registries)),

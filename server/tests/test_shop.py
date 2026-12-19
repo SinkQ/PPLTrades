@@ -94,6 +94,7 @@ def test_buyer_purchase_creates_sale_with_exact_revenue(client: TestClient) -> N
     send(client, BUYER, "Buyer", barrel(10, payment=0), barrel(7, payment=27, phase="close"))
     [sale] = events(client)
     assert (sale["kind"], sale["quantity"], sale["revenue"], sale["estimated"]) == ("sale", 3, 27.0, False)
+    assert sale["remaining"] == 7
     assert sale["delivered"] is False
     data = shop(client)
     assert data["barrels"][0]["count"] == 7
@@ -175,6 +176,20 @@ def test_underpayment_migration_preserves_existing_sales(client: TestClient) -> 
     assert [old] == previous
 
 
+def test_remaining_is_per_sale_and_unknown_for_legacy_events(client: TestClient) -> None:
+    send(client, SELLER, "Seller_1", barrel(20))
+    send(client, BUYER, "Buyer", barrel(14))
+    db = client.app.state.db
+    with db._lock:
+        db._conn.execute("ALTER TABLE shop_events DROP COLUMN remaining")
+    ShopStore(db)
+    send(client, BUYER, "Buyer", barrel(8))
+    send(client, BUYER, "Buyer", barrel(5))
+    latest, earlier, legacy = events(client)
+    assert latest["remaining"] == 5 and earlier["remaining"] == 8
+    assert "remaining" not in legacy
+
+
 def test_revenue_is_estimated_from_sign_without_payment(client: TestClient) -> None:
     send(client, SELLER, "Seller_1", barrel(10))
     send(client, BUYER, "Buyer", barrel(8))
@@ -187,6 +202,7 @@ def test_sold_out_raises_alert_and_keeps_product(client: TestClient) -> None:
     send(client, BUYER, "Buyer", barrel(4, payment=0), barrel(None, payment=36, phase="close"))
     kinds = [(e["kind"], e["quantity"], e["revenue"]) for e in events(client, unread=True)]
     assert kinds == [("sale", 4, 36.0), ("sold_out", 0, None)]
+    assert events(client, unread=True)[0]["remaining"] == 0
     b = shop(client)["barrels"][0]
     assert (b["item"], b["count"], b["soldOut"]) == ("netherite_ingot", 0, True)
     # Seeing it empty again is not a second alert.

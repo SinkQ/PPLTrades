@@ -7,6 +7,16 @@ def c(item: str, count: int, variant: str = "", max_stack: int = 64) -> dict:
     return {"item": item, "variant": variant, "count": count, "maxStack": max_stack}
 
 
+def test_set_price_is_not_a_component_price() -> None:
+    heads = c("player_head", 40, "named")
+    parts = [dict(p, inShulker=True) for p in (c("red_wool", 44), heads, c("coal_block", 37))]
+    for sign in [["Набор шахмат", "из голов", "1 набор - 48 АБ", "Seller"],
+                 ["Головы", "", "1 комплект - 48 АБ", "Seller"]]:
+        result = resolve_offer(parts, [sign], heads)
+        assert result[1:5] == ("unresolved", 0, 64, None)
+    assert resolve_offer([heads], [["Голова игрока", "", "1 шт - 48 АБ", "Seller"]], heads)[4] == 432
+
+
 def test_real_products_win_over_wind_charges_and_display_panes() -> None:
     charges = c("wind_charge", 11)
     book = c("enchanted_book", 1, "wind_burst=1", 1)

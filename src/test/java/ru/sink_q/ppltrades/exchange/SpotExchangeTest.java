@@ -24,6 +24,14 @@ public final class SpotExchangeTest {
         check(!WalletNotifier.changed(List.of(), rows.getLast()), "old payouts are silent");
         check(!WalletNotifier.changed(rows, rows.getFirst()), "do not repeat unchanged status");
         var reserved = new SpotExchangeData.Withdrawal(2, 8, "reserved");
+        equal(300_000L, WalletNotifier.pollDelay(List.of()));
+        equal(300_000L, WalletNotifier.pollDelay(List.of(rows.getLast())));
+        equal(30_000L, WalletNotifier.pollDelay(List.of(reserved)));
+        equal(30_000L, WalletNotifier.pollDelay(rows));
+        var office = new WalletNotifier.OfficeCheck(origin, 1000L, true);
+        check(office.fresh(origin, 900_999L), "reuse background config for 15 minutes");
+        check(!office.fresh(origin, 901_000L), "expire background config");
+        check(!office.fresh("https://other.example", 1001L), "never reuse another origin's flag");
         check(WalletNotifier.changed(List.of(reserved), rows.getFirst()), "ready after reservation");
         check(WalletNotifier.changed(rows, new SpotExchangeData.Withdrawal(2, 8, "completed")), "pickup");
         check(WalletNotifier.changed(List.of(reserved), new SpotExchangeData.Withdrawal(2, 8, "cancelled")), "refund");

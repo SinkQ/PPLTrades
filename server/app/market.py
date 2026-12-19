@@ -144,6 +144,8 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
     rows = list(rows)
     glitch = _glitch_rows(rows)
     prev_of: dict[Barrel, MarketRow] = {}
+    # Last different observer of the same uninterrupted pre-sale state.
+    witnessed_at: dict[Barrel, int] = {}
     sales: list[Sale] = []
     for i, cur in enumerate(rows):
         if i in glitch:
@@ -151,6 +153,13 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
         b = barrel(cur)
         prev = prev_of.get(b)
         prev_of[b] = cur
+        if (prev is not None and prev.key == cur.key and prev.signs == cur.signs
+                and prev.generation == cur.generation and prev.price == cur.price
+                and prev.count == cur.count and prev.payment == cur.payment):
+            if prev.uuid != cur.uuid:
+                witnessed_at[b] = prev.ts
+            continue
+        witness = witnessed_at.pop(b, None)
         if prev is None or not is_goods(prev) or is_hidden_market_item(cur.item, cur.variant):
             continue
         if is_sold_out(cur):
@@ -165,8 +174,12 @@ def estimate_sales(rows: Iterable[MarketRow]) -> list[Sale]:
         if sold > 0:
             delta = (cur.payment - prev.payment
                      if cur.payment is not None and prev.payment is not None else None)
+            independent = prev.uuid != cur.uuid or (
+                witness is not None and 0 <= cur.ts - witness <= DAY
+                and prev.generation == cur.generation and prev.signs == cur.signs
+            )
             sales.append(Sale(cur.ts, seller_of(prev.signs), prev.key, sold, sold * prev.price,
-                              delta, prev.uuid != cur.uuid, b))  # type: ignore[operator]
+                              delta, independent, b))  # type: ignore[operator]
     return sales
 
 

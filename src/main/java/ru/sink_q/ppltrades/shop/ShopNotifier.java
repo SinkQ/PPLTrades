@@ -10,6 +10,7 @@ import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.price.PriceApi;
 
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 
@@ -27,6 +28,7 @@ public final class ShopNotifier {
     private static final SystemToast.SystemToastId SALE_TOAST = new SystemToast.SystemToastId(6000L);
     private static final SystemToast.SystemToastId UNDERPAYMENT_TOAST = new SystemToast.SystemToastId(10000L);
     private static final SystemToast.SystemToastId SOLD_OUT_TOAST = new SystemToast.SystemToastId(10000L);
+    private static final SystemToast.SystemToastId LOW_STOCK_TOAST = new SystemToast.SystemToastId(8000L);
     private static final SystemToast.SystemToastId UNDERCUT_TOAST = new SystemToast.SystemToastId(10000L);
 
     private static final ShopPollPolicy POLICY = new ShopPollPolicy(now());
@@ -114,6 +116,7 @@ public final class ShopNotifier {
             } else {
                 upTo = showLiveEvents(mc, events, undercutAlerts);
             }
+            showLowStock(mc, lowStock(events, PpltradesConfig.get().shopLowStock));
             firstPoll = false;
             POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
 
@@ -132,6 +135,42 @@ public final class ShopNotifier {
                 && mc.getConnection() == connection && account.equals(mc.getUser().getProfileId());
     }
 
+    // Events arrive oldest first. Report a downward crossing once, using the last count
+    // in the batch; a complete buyout supersedes a low-stock warning.
+    static List<ShopData.Event> lowStock(List<ShopData.Event> events, int threshold) {
+        if (threshold <= 0) return List.of();
+        record Place(String world, String dimension, int x, int y, int z) {}
+        var alerts = new LinkedHashMap<Place, ShopData.Event>();
+        for (var event : events) {
+            if (!event.isSale() && !event.isSoldOut()) continue;
+            var place = new Place(event.world(), event.dimension(), event.x(), event.y(), event.z());
+            var previous = alerts.remove(place);
+            Integer left = event.remaining();
+            if (event.isSoldOut() || left == null || left <= 0 || left > threshold || event.quantity() <= 0) continue;
+            if (event.quantity() > threshold - left || (previous != null && previous.item().equals(event.item())
+                    && previous.variant().equals(event.variant()) && previous.remaining() == left + event.quantity())) {
+                alerts.put(place, event);
+            }
+        }
+        return List.copyOf(alerts.values());
+    }
+
+    private static void showLowStock(Minecraft mc, List<ShopData.Event> alerts) {
+        if (alerts.isEmpty() || mc.player == null) return;
+        if (alerts.size() > 1) {
+            SystemToast.add(mc.gui.toastManager(), LOW_STOCK_TOAST,
+                    Component.translatable("ppltrades.shop.toast.low_stock_many", alerts.size()),
+                    Component.translatable("ppltrades.shop.toast.open", ShopScreen.keyName()));
+        }
+        for (var event : alerts.stream().limit(MAX_MISSED_LINES).toList()) {
+            var title = Component.translatable("ppltrades.shop.toast.low_stock",
+                    ShopText.itemName(event.item(), event.variant()), event.remaining());
+            var coords = ShopText.coords(event.x(), event.y(), event.z());
+            if (alerts.size() == 1) SystemToast.add(mc.gui.toastManager(), LOW_STOCK_TOAST, title, coords);
+            mc.player.sendSystemMessage(prefix().append(title.withStyle(ChatFormatting.GOLD)).append(" ").append(coords));
+        }
+    }
+
     private static boolean showLive(Minecraft mc, ShopData.Event e, boolean undercutAlerts) {
         if (mc.player == null) {
             return false;
@@ -146,6 +185,7 @@ public final class ShopNotifier {
                     Component.translatable("ppltrades.shop.toast.undercut.detail", ShopText.price(e.price()),
                             ShopText.price(e.myPrice())));
         } else if (e.isSoldOut()) {
+            if (!PpltradesConfig.get().shopSoldOutAlerts) return true;
             SystemToast.add(mc.gui.toastManager(), SOLD_OUT_TOAST,
                     Component.translatable("ppltrades.shop.toast.sold_out", item),
                     Component.translatable("ppltrades.shop.toast.restock", ShopText.coords(e.x(), e.y(), e.z())));
@@ -188,6 +228,7 @@ public final class ShopNotifier {
             return null;
         }
         List<ShopData.Event> visible = events.stream().filter(ShopNotifier::isKnownEvent)
+                .filter(e -> PpltradesConfig.get().shopSoldOutAlerts || !e.isSoldOut())
                 .filter(e -> undercutAlerts || !e.isUndercut()).toList();
         if (!visible.isEmpty()) {
             int sales = 0;

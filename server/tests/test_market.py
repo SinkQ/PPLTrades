@@ -238,6 +238,24 @@ def test_rank_requires_consistent_payment_and_catches_split_claims() -> None:
     assert top_earners(estimate_sales(split), 2, 10)[0]["revenue"] == 500
 
 
+def test_repeated_checks_preserve_independent_stock_witness_only_until_state_changes() -> None:
+    before = row(100, count=27, price=72)._replace(payment=0)
+    witness = before._replace(ts=50, uuid="b" * 32)
+    after = before._replace(ts=200, count=11, payment=1152)
+    checks = [before, before._replace(ts=150)]
+    sales = estimate_sales([witness, *checks, after])
+    assert top_earners(sales, 0, 300)[0]["revenue"] == 1152
+    for other in (witness._replace(count=26), witness._replace(payment=72),
+                  witness._replace(price=70), witness._replace(generation=1),
+                  witness._replace(x=2), witness._replace(signs="[]")):
+        assert not top_earners(estimate_sales([other, *checks, after]), 151, 300)
+    for end in (after._replace(ts=86500), after._replace(payment=0), after._replace(payment=None)):
+        assert not top_earners(estimate_sales([witness, *checks, end]), 151, 90000)
+    # Replenishing the barrel cannot reuse a witness from the previous sale.
+    again = estimate_sales([witness, before, after, before._replace(ts=300), after._replace(ts=400)])
+    assert not top_earners(again, 301, 500)
+
+
 def test_top_earners() -> None:
     def sale(ts: int, seller: str | None, key: str, revenue: float) -> Sale:
         return Sale(ts, seller, key, 1, revenue)

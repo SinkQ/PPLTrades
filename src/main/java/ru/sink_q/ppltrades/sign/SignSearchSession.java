@@ -7,6 +7,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceCurrency;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.PpltradesConfig.TargetSort;
 import ru.sink_q.ppltrades.TradeCategories;
 import ru.sink_q.ppltrades.price.ItemVariants;
 
@@ -34,6 +35,8 @@ final class SignSearchSession {
     static final int CATEGORY_BEAM_RANGE = 64;
     private static final int CATEGORY_ARRIVAL_RANGE = 10;
     private static final long CATEGORY_FADE_NANOS = 2_000_000_000L;
+    private static final double TARGET_ARRIVAL_DISTANCE = 3.0;
+    private static final String[] TARGET_ARROWS = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
     private static final int CHUNK_RADIUS = RANGE / 16;
     static final int CHUNKS_PER_TICK = 6;
     static final int ENTITIES_PER_TICK = 48;
@@ -48,6 +51,8 @@ final class SignSearchSession {
     record Marker(BlockPos pos, BlockPos barrel, SignSearchGeometry.Board board, SignSearchOffer.Label label,
                   Style style, String seller) {}
     record ItemSummary(ItemStack item, int found, int empty, int insufficient) {}
+    record Navigation(BlockPos barrel, boolean sameWorld, boolean arrived, double distance, String direction,
+                      int deltaX, int deltaY, int deltaZ) {}
     private record Published(Object world, List<Marker> markers, ItemSummary itemSummary) {}
     private record Entry(Candidate candidate, SignSearchOffer.Listing listing) {}
     private record Scan(ChunkPos pos, Object identity, Iterator<BlockPos> positions, Map<BlockPos, Entry> entries) {}
@@ -82,6 +87,15 @@ final class SignSearchSession {
     private TradeCategoryBeam categoryBeam;
     private boolean categoryBeamActive;
     private boolean categoryReached;
+    private BlockPos targetBarrel;
+    private List<BlockPos> targets = List.of();
+    private int targetIndex = -1;
+    private BlockPos searchOrigin;
+    private TargetSort targetSort = TargetSort.PRICE;
+    private boolean manualTarget;
+    private record Rank(double price, int stock, double distance) {}
+    private Map<BlockPos, Rank> ranks = Map.of();
+    private boolean targetCleared;
     private volatile BeamFades beamFades = NO_BEAMS;
     private volatile Published published = new Published(null, List.of(), null);
 
@@ -174,6 +188,8 @@ final class SignSearchSession {
         } else {
             changeWorld(world);
         }
+        targetBarrel = null;
+        targetCleared = false;
         if (world == null || search == null) {
             return false;
         }
@@ -188,9 +204,15 @@ final class SignSearchSession {
     void clear() {
         fadeOutCategoryBeam();
         resetSearch();
+        clearTarget();
     }
 
     private void resetSearch() {
+        ranks = Map.of();
+        manualTarget = false;
+        targets = List.of();
+        targetIndex = -1;
+        searchOrigin = null;
         world = null;
         search = null;
         center = null;
@@ -207,6 +229,7 @@ final class SignSearchSession {
     }
 
     void changeWorld(Object next) {
+        if (next == null) clearTarget();
         if (world != next) {
             resetSearch();
         }
@@ -221,6 +244,81 @@ final class SignSearchSession {
 
     boolean showing(Object current) {
         return current != null && published.world() == current;
+    }
+
+    boolean hasNavigationTarget() {
+        return targetBarrel != null;
+    }
+
+    void clearTarget() {
+        manualTarget = false;
+        targetBarrel = null;
+        targetIndex = -1;
+        targetCleared = true;
+        refreshTargetMarker();
+    }
+
+    int targetCount() { return targets.size(); }
+    void setTargetSort(TargetSort sort) {
+        if (targetSort == sort) return;
+        targetSort = sort;
+        ranks = Map.of();
+        manualTarget = false;
+        dirty = true;
+    }
+    int targetNumber() { return targetIndex + 1; }
+    BlockPos activeTarget() { return targetIndex < 0 ? null : targetBarrel; }
+
+    boolean nextTarget() {
+        return cycleTarget(false);
+    }
+
+    boolean cycleTarget(boolean backwards) {
+        if (targets.isEmpty()) {
+            return false;
+        }
+        int current = backwards && targetIndex < 0 ? 0 : targetIndex;
+        targetIndex = Math.floorMod(current + (backwards ? -1 : 1), targets.size());
+        targetBarrel = targets.get(targetIndex);
+        manualTarget = true;
+        targetCleared = false;
+        refreshTargetMarker();
+        return true;
+    }
+
+    Navigation navigation(Object current, Vec3 player, float yaw) {
+        if (targetBarrel == null) {
+            return null;
+        }
+        if (world == null || current != world) {
+            return new Navigation(targetBarrel, false, false, Double.NaN, null, 0, 0, 0);
+        }
+        return navigateTo(targetBarrel, player, yaw);
+    }
+
+    static Navigation navigateTo(BlockPos targetBarrel, Vec3 player, float yaw) {
+        if (player == null) {
+            return null;
+        }
+        BlockPos playerBlock = BlockPos.containing(player.x, player.y, player.z);
+        Vec3 offset = Vec3.atCenterOf(targetBarrel).subtract(player);
+        double distance = offset.length();
+        return new Navigation(targetBarrel, true, distance <= TARGET_ARRIVAL_DISTANCE, distance,
+                direction(targetBarrel, player, yaw), targetBarrel.getX() - playerBlock.getX(),
+                targetBarrel.getY() - playerBlock.getY(), targetBarrel.getZ() - playerBlock.getZ());
+    }
+
+    static String direction(BlockPos target, Vec3 player, float yaw) {
+        double targetX = target.getX() + 0.5 - player.x;
+        double targetZ = target.getZ() + 0.5 - player.z;
+        if (Math.hypot(targetX, targetZ) < 0.01) {
+            return "•";
+        }
+        double radians = Math.toRadians(yaw);
+        double forward = targetX * -Math.sin(radians) + targetZ * Math.cos(radians);
+        double right = -targetX * Math.cos(radians) - targetZ * Math.sin(radians);
+        int sector = (int) Math.floor((Math.toDegrees(Math.atan2(right, forward)) + 22.5) / 45.0);
+        return TARGET_ARROWS[Math.floorMod(sector, TARGET_ARROWS.length)];
     }
 
     List<Marker> snapshot(Object current) {
@@ -432,7 +530,15 @@ final class SignSearchSession {
             return;
         }
         List<Marker> markers = new ArrayList<>();
-        BlockPos cheapest = cheapest();
+        if (searchOrigin == null) searchOrigin = cameraBlock;
+        Map<BlockPos, Rank> available = new HashMap<>();
+        Comparator<Rank> order = switch (targetSort) {
+            case PRICE -> Comparator.comparingDouble(Rank::price);
+            case DISTANCE -> Comparator.comparingDouble(Rank::distance);
+            case STOCK -> Comparator.comparingInt(Rank::stock).reversed();
+            case VALUE -> Comparator.comparingDouble(r -> r.price() * (1 + r.distance() / 400));
+        };
+        var ranking = order.thenComparingDouble(Rank::distance);
         ItemSummary summary = published.itemSummary();
         int found = 0;
         int empty = 0;
@@ -457,53 +563,51 @@ final class SignSearchSession {
                 }
                 Style style = listing.observedEmpty() ? Style.EMPTY
                         : listing.observedInsufficient() ? Style.INSUFFICIENT
-                        : pos.equals(cheapest) ? Style.CHEAPEST : Style.STANDARD;
+                        : Style.STANDARD;
                 var candidate = entry.candidate();
+                if (listing.hadEnoughStock() && pos.distSqr(cameraBlock) <= RANGE * RANGE) {
+                    Integer stock = targetSort == TargetSort.STOCK
+                            ? candidate.contents().observedCount(listing.productKey()) : null;
+                    double price = listing.offer() == null ? Double.POSITIVE_INFINITY : listing.offer().diamondsPerPiece();
+                    var rank = new Rank(price, stock == null ? -1 : stock, Math.sqrt(candidate.barrel().distSqr(searchOrigin)));
+                    available.merge(candidate.barrel(), rank, (a, b) -> ranking.compare(a, b) <= 0 ? a : b);
+                }
                 markers.add(new Marker(pos, candidate.barrel(), SignSearchGeometry.board(candidate.board(), pos, candidate.barrel()),
                         SignSearchOffer.label(listing.offer(), priceUnit, priceCurrency, separator), style, listing.seller()));
             }
         }
+        updateTargets(available, ranking);
+        markTarget(markers);
         published = new Published(world, List.copyOf(markers),
                 summary == null ? null : new ItemSummary(summary.item(), found, empty, insufficient));
         dirty = false;
     }
 
-    private BlockPos cheapest() {
-        BlockPos best = null;
-        double bestPrice = Double.POSITIVE_INFINITY;
-        double bestDistance = Double.POSITIVE_INFINITY;
-        String product = null;
-        for (var entries : areas.values()) {
-            for (var entry : entries.entrySet()) {
-                var listing = entry.getValue().listing();
-                if (listing == null) {
-                    continue;
-                }
-                BlockPos pos = entry.getKey();
-                double distance = pos.distSqr(cameraBlock);
-                if (distance > RANGE * RANGE) {
-                    continue;
-                }
-                String key = listing.productKey();
-                if (key != null) {
-                    if (product != null && !product.equals(key)) {
-                        return null;
-                    }
-                    product = key;
-                }
-                if (!listing.hadEnoughStock() || listing.offer() == null) {
-                    continue;
-                }
-                double price = listing.offer().diamondsPerPiece();
-                if (price < bestPrice || price == bestPrice && (distance < bestDistance
-                        || distance == bestDistance && POSITION_ORDER.compare(pos, best) < 0)) {
-                    best = pos;
-                    bestPrice = price;
-                    bestDistance = distance;
-                }
-            }
-        }
-        return best;
+    private void updateTargets(Map<BlockPos, Rank> available, Comparator<Rank> ranking) {
+        if (available.equals(ranks) && available.size() == targets.size()) return;
+        ranks = available;
+        targets = available.keySet().stream().sorted(Comparator
+                .comparing((BlockPos pos) -> available.get(pos), ranking).thenComparing(POSITION_ORDER)).toList();
+        if (targetCleared) return;
+        int retained = manualTarget ? targets.indexOf(targetBarrel) : -1;
+        if (retained < 0) manualTarget = false;
+        targetIndex = retained >= 0 ? retained : targets.isEmpty() ? -1 : 0;
+        targetBarrel = targetIndex < 0 ? null : targets.get(targetIndex);
+    }
+
+    private void refreshTargetMarker() {
+        if (published.markers().isEmpty()) return;
+        var markers = new ArrayList<>(published.markers());
+        markTarget(markers);
+        published = new Published(world, List.copyOf(markers), published.itemSummary());
+    }
+
+    private void markTarget(List<Marker> markers) {
+        markers.replaceAll(m -> {
+            if (m.style() == Style.EMPTY || m.style() == Style.INSUFFICIENT) return m;
+            Style style = m.barrel().equals(activeTarget()) ? Style.CHEAPEST : Style.STANDARD;
+            return m.style() == style ? m : new Marker(m.pos(), m.barrel(), m.board(), m.label(), style, m.seller());
+        });
     }
 
     private boolean near(ChunkPos pos) {

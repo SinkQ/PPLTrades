@@ -22,6 +22,18 @@ public final class WalletNotifier {
     private static String owner, source;
     private static int generation;
     private static long next;
+    private static OfficeCheck office;
+
+    // Only the background poll may reuse this public flag, never a balance or authorization.
+    record OfficeCheck(String origin, long checkedAt, boolean enabled) {
+        boolean fresh(String currentOrigin, long now) {
+            return origin.equals(currentOrigin) && now - checkedAt < 15 * 60_000L;
+        }
+    }
+
+    static long pollDelay(List<Withdrawal> rows) {
+        return rows.stream().anyMatch(Withdrawal::active) ? 30_000L : PpltradesConfig.get().walletRefreshMinutes * 60_000L;
+    }
 
     private WalletNotifier() {}
 
@@ -30,6 +42,7 @@ public final class WalletNotifier {
     public static void reset() {
         generation++;
         next = now() + 8_000;
+        office = null;
         previous = List.of();
         owner = source = null;
     }
@@ -81,7 +94,7 @@ public final class WalletNotifier {
             for (WalletMovement movement : movements) cursor = Math.max(cursor, movement.id());
             if (seen == null || cursor > seen) lastJournal.put(key, cursor);
         }
-        next = now() + (rows.stream().anyMatch(Withdrawal::active) ? 30_000 : 120_000);
+        next = now() + pollDelay(rows);
     }
 
     private static String player(Minecraft mc) {
@@ -93,23 +106,34 @@ public final class WalletNotifier {
                 || now() < next
                 || mc.gui.screen() instanceof ExchangeWalletScreen) return;
         String origin = PriceApi.spotPilotOrigin();
-        next = now() + 120_000;
+        long time = now();
+        next = time + pollDelay(previous);
         if (origin.isBlank()) return;
         String uuid = player(mc);
         int token = ++generation;
+        if (office != null && office.fresh(origin, time)) {
+            if (office.enabled()) pollWallet(mc, origin, uuid, token);
+            return;
+        }
         PriceApi.exchangeRequest(origin, "/v1/config", null, null, (status, config) -> {
             if (generation != token || !PpltradesConfig.get().shopNotifications
                     || !PpltradesConfig.get().walletEnabled || mc.player == null
-                    || !uuid.equals(player(mc)) || status != 200) return;
-            if (!SpotExchangeData.officeEnabled(config)) {
-                next = Long.MAX_VALUE;
+                    || !uuid.equals(player(mc)) || !origin.equals(PriceApi.spotPilotOrigin())
+                    || status != 200 || config == null) return;
+            office = new OfficeCheck(origin, now(), SpotExchangeData.officeEnabled(config));
+            if (office.enabled()) pollWallet(mc, origin, uuid, token);
+        });
+    }
+
+    private static void pollWallet(Minecraft mc, String origin, String uuid, int token) {
+        PriceApi.exchangeRequest(origin, "/v1/exchange/wallet", null, uuid, (code, account) -> {
+            if (generation != token) return;
+            if (code != 200 || SpotExchangeData.wallet(account, uuid) == null) {
+                office = null;
                 return;
             }
-            PriceApi.exchangeRequest(origin, "/v1/exchange/wallet", null, uuid, (code, account) -> {
-                if (generation == token && code == 200 && SpotExchangeData.wallet(account, uuid) != null)
-                    observe(mc, origin, uuid, SpotExchangeData.withdrawals(account),
-                            SpotExchangeData.walletHistory(account), SpotExchangeData.historyCursor(account));
-            });
+            observe(mc, origin, uuid, SpotExchangeData.withdrawals(account),
+                    SpotExchangeData.walletHistory(account), SpotExchangeData.historyCursor(account));
         });
     }
 }

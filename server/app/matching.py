@@ -517,6 +517,7 @@ _BUNDLE_TITLE = re.compile(
 _COMPOSITE_PRODUCT_TITLE = re.compile(
     r"(?=.*\bалм(?:аз[а-я]*)?\b)(?=.*\bсет(?:ы|ов)?\b)"
     r"|\bнастольн(?:ая\s+игра|ые\s+игры|ой\s+игры)\b"
+    r"|\b(?:шахмат(?:ы|ный\s+набор|ная\s+доска)|набор\s+шахмат)\b"
     r"|\bголов(?:а|ы|ок|ки)?\s+моб(?:а|ов)\b"
     r"|^(?:конь|лошадь)(?:\s+(?:конь|лошадь))?(?=$|\s+\d)"
 )
@@ -635,7 +636,9 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
 
     # A kit/game is not a vanilla item, even if a component has a catalog name.
     # Check before catalog fallback or sold-out detection can attribute its price/stock.
-    if any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings):
+    if (any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings)
+            or any(re.search(r"\b(?:\d+|за)\s+(?:набор|комплект)\b", normalize(" ".join(sign)))
+                   for sign in signs)):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     curated, _ = _titled_products(titles)
     phrases = _named_by_phrase(signs)

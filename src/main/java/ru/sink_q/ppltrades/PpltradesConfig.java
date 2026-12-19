@@ -109,6 +109,7 @@ public final class PpltradesConfig {
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
     public SearchCommandHandler searchCommandHandler = SearchCommandHandler.AUTO;
     public boolean signSearchClassicMode = false;
+    public TargetSort signSearchSort = TargetSort.PRICE;
     public boolean signSearchKeyHints = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;
@@ -129,6 +130,10 @@ public final class PpltradesConfig {
     // --- мои бочки -------------------------------------------------------------------------------
     /** Уведомления о покупках и закончившемся товаре в своих бочках (и сводка пропущенного при входе). */
     public boolean shopNotifications = true;
+    public boolean shopSoldOutAlerts = true;
+    public int shopLowStock = 8;
+    public int priceRefreshMinutes = 10;
+    public int walletRefreshMinutes = 5;
     /** Сообщать, когда кто-то выставил тот же товар дешевле. */
     public boolean shopUndercutAlerts = true;
 
@@ -147,6 +152,7 @@ public final class PpltradesConfig {
     public enum TooltipTrigger { SHIFT, ALT, CONTROL, ALWAYS }
 
     public enum PriceLayout { TABLE, COMPACT }
+    public enum TargetSort { PRICE, DISTANCE, STOCK, VALUE }
 
     public enum PriceUnit {
         AUTO, PIECE, STACK, SHULKER;
@@ -292,6 +298,7 @@ public final class PpltradesConfig {
                 throw new IOException();
             }
             normalizeEnumValue(root, "priceCurrency", PriceCurrency.values(), PriceCurrency.DIAMONDS);
+            normalizeEnumValue(root, "signSearchSort", TargetSort.values(), TargetSort.PRICE);
             normalizeEnumValue(root, "litematicaCurrency", PriceCurrency.values(), PriceCurrency.MIXED);
             normalizeEnumValue(root, "litematicaHighlightMode",
                     LitematicaHighlightMode.values(), LitematicaHighlightMode.WHITE);
@@ -299,6 +306,9 @@ public final class PpltradesConfig {
             normalizeEnumValue(root, "dealPanelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             normalizeFavoriteItems(root);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
+            loaded.shopLowStock = Math.clamp(loaded.shopLowStock, 0, 1728);
+            loaded.priceRefreshMinutes = Math.clamp(loaded.priceRefreshMinutes, 5, 60);
+            loaded.walletRefreshMinutes = Math.clamp(loaded.walletRefreshMinutes, 5, 60);
             // New-install defaults must not expand data sharing on upgrade.
             if (!root.has("scanSigns") || root.get("scanSigns").isJsonNull()) loaded.scanSigns = false;
             if (!root.has("uploadPublicMapPreviews") || root.get("uploadPublicMapPreviews").isJsonNull()) {
