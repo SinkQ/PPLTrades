@@ -341,6 +341,10 @@ public final class PriceApi {
         }
     }
 
+    static boolean signQueueFull() {
+        return LocalFiles.SCANS.atCapacity();
+    }
+
     // Used only on the network worker; refresh using elapsed time, not the client wall clock.
     private record DeliveryWindow(String base, String token, String value, long refreshAtNs) {}
     private static DeliveryWindow deliveryWindow;
@@ -433,7 +437,9 @@ public final class PriceApi {
                     backoff.onFailure(System.currentTimeMillis(), null);
                 }
                 if (scans) {
-                    nextSignAtMs = System.currentTimeMillis() + 60_000L;
+                    // 50 scans per 40 seconds stays below the default 5,000/hour quota.
+                    boolean backlog = sent && outbox.size() >= MAX_BATCH;
+                    nextSignAtMs = System.currentTimeMillis() + (backlog ? 40_000L : 60_000L);
                 }
             } catch (CollectionCancelled ignored) {
                 // Keep the prefix intact for a new, authorized dispatch.

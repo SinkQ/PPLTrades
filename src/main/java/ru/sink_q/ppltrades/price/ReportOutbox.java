@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades.price;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.PrivateJsonFiles;
 
 import java.io.IOException;
@@ -87,6 +88,10 @@ final class ReportOutbox {
 
     synchronized void beginRecovery() { recovering = true; }
     synchronized boolean recovering() { return recovering; }
+    synchronized boolean atCapacity() {
+        return recovering || pending.size() + settling.size() >= limits.count()
+                || diskBytes >= limits.diskBytes() || retainedBytes >= limits.retainedBytes();
+    }
     synchronized long drainOverflow() {
         long count = overflow;
         overflow = 0;
@@ -272,6 +277,10 @@ final class ReportOutbox {
 
     List<Entry> prefix(String server, String account, Predicate<String> allowedWorld, int limit) {
         var selected = new ArrayList<Map.Entry<Long, Payload>>();
+        // Existing spool files retain the original login address. All official entry
+        // points share the same backend; account and world checks still apply.
+        boolean official = PepeLand.isOfficialAddress(server);
+        var aliases = new HashMap<String, Boolean>();
         synchronized (this) {
             if (recovering || recoveryFailed || limit <= 0) return List.of();
             int bytes = 0;
@@ -279,7 +288,9 @@ final class ReportOutbox {
                 var row = it.next();
                 Payload p = row.getValue();
                 long id = row.getKey(); // TreeMap can replace a node's key when removing it
-                if ((!p.server().isEmpty() && !p.server().equals(server)) || (!p.account().isEmpty() && !p.account().equals(account))
+                if ((!p.server().isEmpty() && !p.server().equals(server)
+                        && !(official && aliases.computeIfAbsent(p.server(), PepeLand::isOfficialAddress)))
+                        || (!p.account().isEmpty() && !p.account().equals(account))
                         || !allowedWorld.test(p.world())) continue;
                 if (!selected.isEmpty() && bytes + p.bytes() > BORROW_BYTES) break;
                 selected.add(Map.entry(id, p));

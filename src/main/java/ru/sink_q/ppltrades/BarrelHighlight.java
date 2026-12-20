@@ -73,7 +73,13 @@ public final class BarrelHighlight {
                 RenderSetup.builder(PIPELINE).createRenderSetup());
     }
 
-    public record Tint(BlockPos barrel, int color, int edgeColor) {}
+    public record Tint(BlockPos barrel, int color, int edgeColor) {
+        static Tint selected(BlockPos barrel, int color, int edgeColor, boolean searching) {
+            return searching && color == STANDARD_COLOR
+                    ? new Tint(barrel, 0xA6FF409F, 0xFFFF8AC9)
+                    : new Tint(barrel, color, edgeColor);
+        }
+    }
 
     private static Selection selection;
     private static volatile ShopSet activeShops = new ShopSet(List.of(), 0);
@@ -257,13 +263,13 @@ public final class BarrelHighlight {
         }
     }
 
-    public static Map<BlockPos, Tint> visible(ClientLevel level, Vec3 camera, PpltradesConfig config) {
+    public static Map<BlockPos, Tint> visible(ClientLevel level, Vec3 camera, PpltradesConfig config, boolean searching) {
         Map<BlockPos, Tint> tints = new LinkedHashMap<>();
         long now = System.currentTimeMillis();
         if (selectedIn(level, now) && isLoadedBarrel(level, selection.barrel())
                 && (selection.owner() == null || hasOwnedSign(level, selection.barrel(), selection.owner()))) {
             BlockPos barrel = selection.barrel();
-            tints.put(barrel, new Tint(barrel, selection.color(), selection.edgeColor()));
+            tints.put(barrel, Tint.selected(barrel, selection.color(), selection.edgeColor(), searching));
         }
 
         ShopSet shops = activeShops;

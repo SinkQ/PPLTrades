@@ -70,7 +70,7 @@ public final class SignScanner {
             dimension = level.dimension().identifier().toString();
         }
         long now = System.currentTimeMillis();
-        if (now < nextAdmissionAt) {
+        if (now < nextAdmissionAt || PriceApi.signQueueFull()) {
             // The durable queue can still drain while local scanning is paused.
             PriceApi.flushSignScans(PepeLand.currentAddress());
             return;
@@ -85,7 +85,8 @@ public final class SignScanner {
             long[] chunk = chunks.poll();
             collectBarrels(chunk[0], chunk[1]);
         }
-        while (!barrels.isEmpty() && now >= nextAdmissionAt && System.nanoTime() < deadline) {
+        while (!barrels.isEmpty() && now >= nextAdmissionAt && System.nanoTime() < deadline
+                && !PriceApi.signQueueFull()) {
             BlockPos barrel = barrels.poll();
             queued.remove(barrel);
             inspect(barrel, now);

@@ -174,6 +174,10 @@ public final class SignSearchWorld {
         SESSION.clear();
     }
 
+    static boolean active(ClientLevel level) {
+        return SESSION.active(level);
+    }
+
     static List<SignSearchSession.Marker> snapshot(ClientLevel level) {
         return SESSION.snapshot(level);
     }

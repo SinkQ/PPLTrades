@@ -7,6 +7,12 @@ import org.joml.Matrix4f;
 
 public final class BarrelHudHighlightTest {
     public static void main(String[] args) {
+        var pos = net.minecraft.core.BlockPos.ZERO;
+        int normal = BarrelHighlight.STANDARD_COLOR;
+        var selected = BarrelHighlight.Tint.selected(pos, normal, 0, true);
+        expect(selected.color() == 0xA6FF409F && selected.edgeColor() == 0xFFFF8AC9, "pink during search");
+        expect(BarrelHighlight.Tint.selected(pos, normal, 0, false).color() == normal, "normal outside search");
+        expect(BarrelHighlight.Tint.selected(pos, 0x709B63F0, 0, true).color() == 0x709B63F0, "own barrel unchanged");
         var projection = new Matrix4f().perspective((float) Math.toRadians(70), 4f / 3, 0.05f, 256, true);
         var frame = new BarrelHudHighlight.Frame(Vec3.ZERO, projection, 320, 240);
         var barrel = new AABB(-0.5, -0.5, -5, 0.5, 0.5, -4);
