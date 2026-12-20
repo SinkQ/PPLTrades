@@ -679,6 +679,13 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
     missing = detect_sold_out(candidates, signs, item)
     if missing:
         return missing, SOLD_OUT_VARIANT, 0, max_stack, None, SOLD_OUT
+    # A spare sign is often the last item in a barrel. Its stack size must not
+    # be used to price the advertised goods, even when it is the only candidate.
+    if item.endswith("_sign") and not any(
+        re.search(r"\b(?:табличк(?:а|и|у|ами|ам|ах|ой)|табличек|signs?)\b", title)
+        for title in titles
+    ):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     if not labels and (any(_BUNDLE_TITLE.search(heading) for heading in headings) or
                        (len(pool) > 1 and any(_MIXED_LOT_TITLE.fullmatch(heading) for heading in headings))):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT

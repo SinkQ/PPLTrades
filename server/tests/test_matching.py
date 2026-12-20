@@ -7,6 +7,24 @@ def c(item: str, count: int, variant: str = "", max_stack: int = 64) -> dict:
     return {"item": item, "variant": variant, "count": count, "maxStack": max_stack}
 
 
+@pytest.mark.parametrize("lines", [
+    ["колотый сланец", "5 стаков - 1 алм", "туф 2стака 1 алм", "fitan100"],
+    ["Записка с пре-", "дупреждением", "1 записка - 3 АБ", "Gribo_ed"],
+    ["Кости", "1 ст - 1 алм", "", "Signs"],
+])
+def test_spare_sign_is_not_the_product(lines) -> None:
+    for variant in ("", "named"):
+        spare = c("cherry_sign", 1, variant, 16)
+        assert resolve_offer([spare], [lines], spare)[1:5] == ("unresolved", 0, 16, None)
+
+
+@pytest.mark.parametrize("title", ["Дубовые таблички", "Oak signs", "16 табличек"])
+def test_explicit_sign_sale(title) -> None:
+    signs = c("oak_sign", 48, max_stack=16)
+    result = resolve_offer([signs], [[title, "", "3 стака - 1 алм", "Seller"]], signs)
+    assert result[:5] == ("oak_sign", "", 48, 16, 1 / 48)
+
+
 def test_set_price_is_not_a_component_price() -> None:
     heads = c("player_head", 40, "named")
     parts = [dict(p, inShulker=True) for p in (c("red_wool", 44), heads, c("coal_block", 37))]
