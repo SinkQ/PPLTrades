@@ -152,6 +152,7 @@
 
 - [Команды сборки и проверок для клиента и сервера](AGENTS.md)
 - [Карта кода и точки входа](docs/architecture.md)
+- [API сервиса: ключи, отправка наблюдений и синхронизация рынка](docs/api.md)
 - [Протокол доставки наблюдений](docs/observation-delivery.md)
 - [Сборки в GitHub Actions](https://github.com/SinkQ/PPLTrades/actions/workflows/build-jar.yml)
 
