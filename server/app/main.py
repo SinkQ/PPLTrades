@@ -1536,13 +1536,21 @@ def create_app(
     async def financial_verify(body: VerifyIn, request: Request) -> dict:
         return await verify_mojang(body, request, financial_challenges, financial=True)
 
-    @app.get("/v2/observation-window")
-    def observation_window(request: Request, ident: Annotated[Identity, Depends(require_identity)]) -> dict:
-        rate_limit("observation-window", ident.uuid, 60, 60)
-        return {"ackVersion": ACK_VERSION, "window": window_for(settings.secret, ident.uuid, int(time.time()))}
+    def account_observation_window(uuid: str) -> dict:
+        rate_limit("observation-window", uuid, 60, 60)
+        return {"ackVersion": ACK_VERSION, "window": window_for(settings.secret, uuid, int(time.time()))}
 
-    def delivery_outcomes(request: Request, rows: list) -> dict | None:
-        if not request.scope["route"].path.startswith("/v2/"):
+    @app.get("/v2/observation-window")
+    def observation_window(ident: Annotated[Identity, Depends(require_identity)]) -> dict:
+        return account_observation_window(ident.uuid)
+
+    @app.get("/v1/api/observation-window")
+    def api_observation_window(request: Request) -> dict:
+        return player_api_key(request, "observations:write",
+                              lambda _conn, uuid, _nickname: account_observation_window(uuid))
+
+    def delivery_outcomes(versioned: bool, rows: list) -> dict | None:
+        if not versioned:
             return None
         if any(row.observationId is None for row in rows):
             raise HTTPException(400, "versioned observation uploads require observationId")
@@ -1553,28 +1561,25 @@ def create_app(
             result.update(ackVersion=ACK_VERSION, outcomes=list(outcomes.values()))
         return result
 
-    @app.post("/v2/reports")
-    @app.post("/v1/reports")
-    def reports(
-        body: ReportsIn,
-        request: Request,
-        ident: Annotated[Identity, Depends(require_identity)],
+    def ingest_reports(
+        body: ReportsIn, request: Request, uuid: str, nickname: str, *,
+        versioned: bool, changed_keys: set[tuple[str, str]], connection: sqlite3.Connection | None = None,
     ) -> dict:
         if settings.allowed_server_substring not in body.server.lower():
             raise HTTPException(400, "server not allowed")
         ip = client_ip(request)
         n = len(body.reports)
         if not limiter.hit_all(
-            [("reports-acc", ident.uuid, settings.reports_per_hour_per_account, 3600),
+            [("reports-acc", uuid, settings.reports_per_hour_per_account, 3600),
              ("reports-ip", ip, settings.reports_per_hour_per_ip, 3600)],
             cost=n,
         ):
             raise HTTPException(429, "rate limit exceeded")
-        outcomes = delivery_outcomes(request, body.reports)
+        outcomes = delivery_outcomes(versioned, body.reports)
         now_ms = int(time.time() * 1000)
         now = now_ms // 1000
         # Seller statistics count unique buyers by this keyed hash; it is never returned by the API.
-        buyer_hash = hmac.new(settings.secret.encode(), b"shop-buyer\0" + ident.uuid.encode(),
+        buyer_hash = hmac.new(settings.secret.encode(), b"shop-buyer\0" + uuid.encode(),
                               hashlib.sha256).hexdigest()[:32]
         rows: list[dict[str, Any]] = []
         ignored = 0
@@ -1599,7 +1604,7 @@ def create_app(
             if map_set is not None and map_set[0] == "shulker":
                 item, variant, count, max_stack, price, error = resolve_shulker_map_set(r.signs, map_set[2])
             rows.append({
-                "ts": now, "uuid": ident.uuid, "name": ident.name,
+                "ts": now, "uuid": uuid, "name": nickname,
                 "server": body.server, "world": r.world, "dimension": r.dimension,
                 "x": r.x, "y": r.y, "z": r.z,
                 "item": item, "variant": variant, "count": count, "max_stack": max_stack,
@@ -1620,21 +1625,44 @@ def create_app(
                 "shulker_blind": shulker_blind(
                     body.modVersion, [c["item"] for c in candidates] + [s.item for s in r.slots or []], item),
             })
-        changed_keys: set[tuple[str, str]] = set()
         accepted, duplicates, unparsed = shop_store.ingest(
             rows, settings.duplicate_window_seconds, changed_keys=changed_keys, outcomes=outcomes,
-            secret=settings.secret if outcomes is not None else None,
+            secret=settings.secret if outcomes is not None else None, connection=connection,
         ) if rows else (0, 0, 0)
+        return with_outcomes({"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed,
+                              "ignored": ignored}, outcomes)
+
+    @app.post("/v2/reports")
+    @app.post("/v1/reports")
+    def reports(
+        body: ReportsIn,
+        request: Request,
+        ident: Annotated[Identity, Depends(require_identity)],
+    ) -> dict:
+        changed_keys: set[tuple[str, str]] = set()
+        result = ingest_reports(body, request, ident.uuid, ident.name,
+                                versioned=request.scope["route"].path == "/v2/reports", changed_keys=changed_keys)
         public_cache.invalidate_listings(changed_keys)
-        result: dict[str, Any] = {"accepted": accepted, "duplicates": duplicates, "unparsed": unparsed,
-                                  "ignored": ignored}
         # Optional (mod 1.0.7+): the reporter's own seller state, so the mod polls /v1/shop/events only
         # when it has barrels or unread events. Older mods ignore the extra field.
         try:
             result["shop"] = shop_store.state(ident.uuid)
         except sqlite3.Error:
             log.warning("shop state lookup failed", exc_info=True)
-        return with_outcomes(result, outcomes)
+        return result
+
+    @app.post("/v1/api/observations")
+    def api_observations(body: ReportsIn, request: Request) -> dict:
+        changed_keys: set[tuple[str, str]] = set()
+
+        def run(conn: sqlite3.Connection, uuid: str, nickname: str) -> dict:
+            return ingest_reports(body, request, uuid, nickname, versioned=True,
+                                  changed_keys=changed_keys, connection=conn)
+
+        # Authenticate and ingest in one write transaction; invalidate only after commit.
+        result = player_api_key(request, "observations:write", run)
+        public_cache.invalidate_listings(changed_keys)
+        return result
 
     @app.post("/v2/sign-scans")
     @app.post("/v1/sign-scans")
@@ -1654,7 +1682,7 @@ def create_app(
             cost=n,
         ):
             raise HTTPException(429, "rate limit exceeded")
-        outcomes = delivery_outcomes(request, body.scans)
+        outcomes = delivery_outcomes(request.scope["route"].path == "/v2/sign-scans", body.scans)
         if settings.trading_worlds and body.world not in settings.trading_worlds:
             if outcomes is not None:
                 for scan in body.scans:
@@ -2587,6 +2615,16 @@ def create_app(
         ):
             raise invalid()
         return float(after[0]), after[1], after[2], after[3], after[4], after[5]
+
+    @app.get("/v1/market/changes")
+    def market_changes(
+        request: Request, response: Response,
+        after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+        limit: Annotated[int, Query(ge=1, le=250)] = 200,
+    ) -> dict:
+        rate_limit("public", client_ip(request), PUBLIC_PER_MINUTE_PER_IP, 60)
+        response.headers["Cache-Control"] = "no-store"
+        return db.market_changes(int(time.time()) - WINDOWS["week"], after, limit)
 
     @app.get("/v1/listings")
     def listings(

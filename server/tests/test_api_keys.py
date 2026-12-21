@@ -19,19 +19,23 @@ from tests.test_shop import BUYER, OTHER, SELLER, barrel, send, shop
 SITE = "/v1/site-api-keys"
 SHOP = "/v1/api/shop"
 WALLET = "/v1/api/wallet"
+OBSERVATIONS = "/v1/api/observations"
+WINDOW = "/v1/api/observation-window"
+OBS_SCOPE = "observations:write"
 ORIGIN = config.SITE_LOGIN_ORIGIN
-SCOPES = ["shop:read", "events:read", "events:ack", "barrels:remove",
-          "wallet:read", "wallet:withdraw", "wallet:deposit"]
+SHOP_SCOPES = ["shop:read", "events:read", "events:ack", "barrels:remove"]
+WALLET_SCOPES = ["wallet:read", "wallet:withdraw", "wallet:deposit"]
 BODY = {"name": "integration", "scopes": ["shop:read"], "days": 1}
 WITHDRAWAL = {"requestId": "a" * 32, "diamonds": 3}
 
 
 @pytest.fixture
 def application(tmp_path, monkeypatch):
-    def create(*, wallet=False):
+    def create(*, wallet=False, **settings):
         monkeypatch.setenv("PPLTRADES_OFFICE_WALLET", "1" if wallet else "0")
         return main.create_app(make_settings(
             tmp_path, secret=SECRET, exchange=ExchangeConfig(enabled=True, allowed_uuids=frozenset({"*"})),
+            **settings,
         ))
 
     return create
@@ -71,7 +75,7 @@ def test_key_lifecycle_uses_site_session_and_never_lists_secret(application, mon
         check(client.post(SITE, headers=site, data=BODY), 415)
         check(client.post(SITE, headers={**site, "Content-Type": "application/json"},
                           content='{"days":1,"days":2}'), 400)
-        assert check(client.get(SITE, headers=site)) == {"keys": [], "scopes": SCOPES[:4]}
+        assert check(client.get(SITE, headers=site)) == {"keys": [], "scopes": [*SHOP_SCOPES, OBS_SCOPE]}
 
         issued = create_key(client, site, name=" integration ")
         key, secret = issued["key"], issued["token"]
@@ -156,7 +160,7 @@ def test_shop_keys_exclude_linked_friends_and_cannot_mutate_their_data(applicati
     with TestClient(app, base_url=ORIGIN) as client:
         own = website(app, SELLER, "Seller_1")
         friend = website(app, OTHER, "Other")
-        auth = bearer(create_key(client, own, scopes=SCOPES[:4])["token"])
+        auth = bearer(create_key(client, own, scopes=SHOP_SCOPES)["token"])
         friend_auth = bearer(create_key(client, friend, scopes=["events:read"])["token"])
         restricted = bearer(create_key(client, own)["token"])
         check(client.get(SHOP + "/events", headers=restricted), 403)
@@ -186,9 +190,9 @@ def test_wallet_key_needs_confirmation_and_shares_financial_idempotency(applicat
     app = application(wallet=True)
     with TestClient(app, base_url=ORIGIN) as client:
         site = website(app)
-        assert check(client.get(SITE, headers=site))["scopes"] == SCOPES
+        assert check(client.get(SITE, headers=site))["scopes"] == [*SHOP_SCOPES, *WALLET_SCOPES, OBS_SCOPE]
         check(client.post(SITE, headers=site, json={**BODY, "scopes": ["wallet:withdraw"]}), 400)
-        issued = create_key(client, site, scopes=SCOPES[4:], confirmWithdrawal=True)
+        issued = create_key(client, site, scopes=WALLET_SCOPES, confirmWithdrawal=True)
         auth = bearer(issued["token"])
         readonly = bearer(create_key(client, site, scopes=["wallet:read"])["token"])
         check(client.post(WALLET + "/withdrawals", headers=readonly, json=WITHDRAWAL), 403)
@@ -251,3 +255,101 @@ def test_banned_key_owner_cannot_use_key(application):
         client.post("/v1/admin/bans", headers={"X-Admin-Token": "admin"}, json={"uuid": UUID}).raise_for_status()
         check(client.get(SHOP, headers=auth), 403)
         check(client.get(SITE, headers=site), 401)
+
+
+def report_batch(*rows):
+    return {"modVersion": "test", "server": "pepeland.net", "reports": list(rows)}
+
+
+def test_observation_keys_share_v3_receipts_without_returning_shop_state(application):
+    app = application()
+    with TestClient(app, base_url=ORIGIN) as client:
+        auth = bearer(create_key(client, website(app, SELLER, "Seller_1"), scopes=[OBS_SCOPE])["token"])
+        other = bearer(create_key(client, website(app, OTHER, "Other"), scopes=[OBS_SCOPE])["token"])
+        mc = token(SELLER, "Seller_1")
+        window = check(client.get(WINDOW, headers=auth))
+        assert set(window) == {"ackVersion", "window"} and window["ackVersion"] == 1
+        lease = window["window"]
+        row = dict(barrel(10, payment=2), observationId="v3-" + lease[:8] + "a" * 32 + lease[8:],
+                   captureClock="b" * 32, captureMs=0, ageMs=0, uuid=OTHER, name="Other")
+        payload = report_batch(row)
+        obs_id = row["observationId"]
+        denied = check(client.post(OBSERVATIONS, headers=other, json=payload))
+        assert denied["outcomes"] == [{"observationId": obs_id, "outcome": "retry",
+                                       "reason": "unrecognized_delivery_window"}]
+        assert check(client.post(OBSERVATIONS, headers=auth, json=payload)) == {
+            "ackVersion": 1, "accepted": 1, "duplicates": 0, "unparsed": 0, "ignored": 0,
+            "outcomes": [{"observationId": obs_id, "outcome": "processed"}],
+        }
+        mc_retry = client.post("/v2/reports", headers=mc, json=payload).json()
+        assert mc_retry["outcomes"] == [{"observationId": obs_id, "outcome": "duplicate"}]
+        assert mc_retry["shop"]["tracked"] == 1
+        assert check(client.post(OBSERVATIONS, headers=auth, json=report_batch(row, row)))["outcomes"] == [
+            {"observationId": obs_id, "outcome": "duplicate"},
+        ]
+        reporter = app.state.db._tx(lambda conn: tuple(conn.execute("SELECT uuid,name FROM reports").fetchone()))
+        assert reporter == (SELLER, "Seller_1")
+        check(client.get(SHOP, headers=auth), 403)
+
+
+def test_observation_auth_bans_and_batch_validation(application):
+    app = application(wallet=True)
+    with TestClient(app, base_url=ORIGIN) as client:
+        site = website(app)
+        old_scopes = SHOP_SCOPES + WALLET_SCOPES
+        old = create_key(client, site, scopes=old_scopes, confirmWithdrawal=True)
+        auth = bearer(create_key(client, site, scopes=[OBS_SCOPE])["token"])
+        row = dict(barrel(10), observationId="id")
+        payload = report_batch(row)
+        for headers, status in [(bearer(old["token"]), 403), (site, 401), (token(UUID), 401),
+                                (dict(auth, **{"X-Exchange-Account": OTHER}), 409)]:
+            check(client.get(WINDOW, headers=headers), status)
+            check(client.post(OBSERVATIONS, headers=headers, json=payload), status)
+        previous = next(key for key in check(client.get(SITE, headers=site))["keys"] if key["id"] == old["key"]["id"])
+        assert previous["scopes"] == old_scopes
+        for invalid in [report_batch(), report_batch(*([row] * 51)), report_batch(barrel(10)),
+                        report_batch(dict(row, x=30_000_001)), dict(payload, server="example.org")]:
+            check(client.post(OBSERVATIONS, headers=auth, json=invalid), 400)
+        check(client.post(OBSERVATIONS, headers=auth, data=payload), 415)
+        check(client.post(OBSERVATIONS, headers={**auth, "Content-Type": "application/json"},
+                          content=b" " * (config.MAX_BODY_BYTES + 1)), 413)
+        check(client.post(OBSERVATIONS, headers=auth, json=report_batch(*([row] * 50))))
+
+        client.post("/v1/admin/bans", headers={"X-Admin-Token": "admin"}, json={"uuid": UUID}).raise_for_status()
+        check(client.get(WINDOW, headers=auth), 403)
+        check(client.post(OBSERVATIONS, headers=auth, json=payload), 403)
+
+
+def test_observation_report_quota_is_shared_by_account_and_ip(application):
+    app = application(reports_per_hour_per_account=2, reports_per_hour_per_ip=3)
+    with TestClient(app, base_url=ORIGIN, client=("192.0.2.1", 50000)) as client:
+        site = website(app)
+        auth = bearer(create_key(client, site, scopes=[OBS_SCOPE])["token"])
+        rotated = bearer(create_key(client, site, scopes=[OBS_SCOPE])["token"])
+        other = bearer(create_key(client, website(app, OTHER, "Other"), scopes=[OBS_SCOPE])["token"])
+        row = dict(barrel(10), observationId="id")
+        check(client.post(OBSERVATIONS, headers=auth, json=report_batch(row, row)))
+        check(client.post(OBSERVATIONS, headers=rotated, json=report_batch(row)), 429)
+        assert client.post("/v2/reports", headers=token(UUID), json=report_batch(row)).status_code == 429
+        check(client.post(OBSERVATIONS, headers=other, json=report_batch(row)))
+        check(client.post(OBSERVATIONS, headers=other, json=report_batch(row)), 429)
+
+
+def test_observation_ingest_failure_rolls_back_receipt_and_key_usage(application):
+    app = application()
+    with TestClient(app, base_url=ORIGIN) as client:
+        site = website(app)
+        auth = bearer(create_key(client, site, scopes=[OBS_SCOPE])["token"])
+        db = app.state.db
+        with db._lock:
+            db._conn.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON reports BEGIN SELECT RAISE(ABORT,'test'); END")
+        payload = report_batch(dict(barrel(10), observationId="id"))
+        check(client.post(OBSERVATIONS, headers=auth, json=payload), 500)
+        assert check(client.get(SITE, headers=site))["keys"][0]["lastUsedAt"] is None
+        with db._lock:
+            for table in ("report_receipts", "public_offers", "reports"):
+                assert db._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+            db._conn.execute("DROP TRIGGER fail_insert")
+        assert check(client.post(OBSERVATIONS, headers=auth, json=payload))["outcomes"] == [
+            {"observationId": "id", "outcome": "processed"},
+        ]

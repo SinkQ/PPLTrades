@@ -358,8 +358,9 @@ class ShopStore:
 
     def ingest(self, rows: list[dict[str, Any]], duplicate_window: int, *,
                changed_keys: set[tuple[str, str]] | None = None, outcomes: dict | None = None,
-               secret: str | None = None) -> tuple[int, int, int]:
-        """Commit each receipt with both projections; rows in a batch see previous rows."""
+               secret: str | None = None,
+               connection: sqlite3.Connection | None = None) -> tuple[int, int, int]:
+        """Ingest receipts and projections together, optionally in the caller's write transaction."""
         def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
             accepted = duplicates = unparsed = 0
             for received in rows:
@@ -387,7 +388,7 @@ class ShopStore:
                 unparsed += u
             return accepted, duplicates, unparsed
 
-        return self.db._tx(run, immediate=True)
+        return run(connection) if connection is not None else self.db._tx(run, immediate=True)
 
     @staticmethod
     def _receive(conn: sqlite3.Connection, row: dict, outcomes: dict | None, secret: str | None) -> str:

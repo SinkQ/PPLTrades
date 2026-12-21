@@ -16,6 +16,7 @@ from .db import Database
 ApiScope = Literal[
     "shop:read", "events:read", "events:ack", "barrels:remove",
     "wallet:read", "wallet:withdraw", "wallet:deposit",
+    "observations:write",
 ]
 SCOPES = ApiScope.__args__
 MAX_ACTIVE_KEYS = 10

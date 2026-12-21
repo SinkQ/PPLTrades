@@ -332,6 +332,91 @@ class Database:
                         AND r.uuid=c.reporter_uuid AND r.observation_order<=c.observation_order
                         AND r.uuid NOT IN (SELECT uuid FROM bans))""")
             conn.execute("INSERT INTO observation_meta VALUES ('offers_migrated',1)")
+        Database._install_market_feed(conn)
+
+    @staticmethod
+    def _install_market_feed(conn: sqlite3.Connection) -> None:
+        # Queue positions in the source transaction, including moderation and reparsing.
+        # Only the public projection gets a cursor; never publish raw report IDs or private positions.
+        conn.execute("""CREATE TABLE IF NOT EXISTS market_dirty (
+            dimension TEXT, world TEXT, x INTEGER, y INTEGER, z INTEGER,
+            UNIQUE(dimension,world,x,y,z))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS market_feed (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, dimension TEXT, world TEXT,
+            x INTEGER, y INTEGER, z INTEGER, seen INTEGER, payload TEXT,
+            UNIQUE(dimension,world,x,y,z))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS market_seen ON market_feed(seen)")
+        for table in ("reports", "sign_scans", "bans"):
+            for event, ref in (("insert", "NEW"), ("delete", "OLD"), ("update", "NEW")):
+                if table == "bans":
+                    if event == "update":
+                        continue
+                    source = (f"SELECT dimension,world,x,y,z FROM reports WHERE uuid={ref}.uuid UNION "
+                              f"SELECT dimension,world,x,y,z FROM sign_scans WHERE uuid={ref}.uuid")
+                else:
+                    source = f"VALUES({ref}.dimension,{ref}.world,{ref}.x,{ref}.y,{ref}.z)"
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS feed_{table}_{event} AFTER {event} ON {table}
+                    BEGIN INSERT INTO market_dirty {source} ON CONFLICT DO NOTHING; END""")
+        if not conn.execute("SELECT 1 FROM observation_meta WHERE key='feed_seeded'").fetchone():
+            conn.execute("INSERT OR IGNORE INTO market_dirty SELECT dimension,world,x,y,z FROM reports "
+                         "WHERE ts>=?", (int(time.time()) - 7 * 86400,))
+            conn.execute("INSERT INTO observation_meta VALUES ('feed_seeded',1)")
+
+    def market_changes(self, since: int, after: int, limit: int) -> dict:
+        def run(conn: sqlite3.Connection) -> dict:
+            # Bound work per request, including the first sync of an existing database.
+            batch = 500
+            conn.execute("INSERT OR IGNORE INTO market_dirty SELECT dimension,world,x,y,z FROM market_feed "
+                         "WHERE seen<? LIMIT ?", (since, batch))
+            dirty = conn.execute("SELECT * FROM market_dirty ORDER BY rowid LIMIT ?", (batch,)).fetchall()
+            where, worlds = self._world_filter("r")
+            for position in dirty:
+                place = tuple(position)
+                row = conn.execute(
+                    "SELECT item,variant,price_per_item,count,signs_json,ts,generation,observation_order "
+                    "FROM reports r WHERE (dimension,world,x,y,z)=(?,?,?,?,?) AND ts>=? "
+                    f"AND uuid NOT IN (SELECT uuid FROM bans){where} "
+                    "ORDER BY ts DESC, observation_order DESC, id DESC LIMIT 1", (*place, since, *worlds)
+                ).fetchone()
+                payload = None
+                if (row and row["price_per_item"] is not None
+                        and not is_hidden_market_item(row["item"], row["variant"])
+                        and not has_rental_sign(json.loads(row["signs_json"]))
+                        and not conn.execute(
+                            "SELECT 1 FROM sign_scans WHERE (dimension,world,x,y,z)=(?,?,?,?,?) "
+                            "AND (ts,observation_order)>(?,?) AND generation<>? "
+                            "AND uuid NOT IN (SELECT uuid FROM bans)",
+                            (*place, row["ts"], row["observation_order"], row["generation"])).fetchone()):
+                    payload = json.dumps({
+                        "item": row["item"], "variant": row["variant"], "price": row["price_per_item"],
+                        "count": row["count"], "seller": seller_of(row["signs_json"]), "lastSeen": row["ts"],
+                    })
+                old = conn.execute("SELECT payload FROM market_feed WHERE (dimension,world,x,y,z)=(?,?,?,?,?)",
+                                   place).fetchone()
+                if payload != (old["payload"] if old else None):
+                    conn.execute("INSERT OR REPLACE INTO market_feed(dimension,world,x,y,z,seen,payload) "
+                                 "VALUES(?,?,?,?,?,?,?)", (*place, row["ts"] if payload else None, payload))
+                conn.execute("DELETE FROM market_dirty WHERE (dimension,world,x,y,z)=(?,?,?,?,?)", place)
+            # Never serve stale positions awaiting moderation or expiry. Stop rather
+            # than skipping them: an unchanged projection keeps its old sequence.
+            rows = conn.execute(
+                "SELECT f.*, EXISTS(SELECT 1 FROM market_dirty d WHERE "
+                "(d.dimension,d.world,d.x,d.y,d.z)=(f.dimension,f.world,f.x,f.y,f.z)) AS pending "
+                "FROM market_feed f WHERE seq>? ORDER BY seq LIMIT ?", (after, limit + 1)
+            ).fetchall()
+            changes = []
+            for r in rows[:limit]:
+                if r["pending"] or (r["seen"] is not None and r["seen"] < since):
+                    break
+                change = {k: r[k] for k in ("dimension", "world", "x", "y", "z")}
+                change["op"] = "upsert" if r["payload"] else "remove"
+                if r["payload"]:
+                    change.update(json.loads(r["payload"]))
+                changes.append(change)
+            return {"changes": changes, "nextCursor": rows[len(changes) - 1]["seq"] if changes else after,
+                    "hasMore": len(rows) > len(changes) or len(dirty) == batch}
+
+        return self._tx(run, immediate=True)
 
     def close(self) -> None:
         with self._lock:

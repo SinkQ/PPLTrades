@@ -1017,6 +1017,39 @@ def empty_report(x: int, sign: list[str] | None = None) -> dict:
             "signs": [sign or ["Редстоун", "2 ст - 1 алм", "", "MrGrand434"]]}
 
 
+def test_market_feed_sync(client: TestClient) -> None:
+    path = "/v1/market/changes"
+    assert client.get(path).json() == {"changes": [], "nextCursor": 0, "hasMore": False}
+    assert client.get(path + "?after=-1").status_code == 400
+    assert client.get(path + "?limit=251").status_code == 400
+    client.post("/v1/reports", headers=token(), json=body(report(10), report(11), empty_report(12))).raise_for_status()
+    first = client.get(path + "?limit=1")
+    assert first.headers["cache-control"] == "no-store"
+    page = first.json()
+    assert page["hasMore"]
+    row, = page["changes"]
+    assert row == {"op": "upsert", "dimension": "minecraft:overworld", "world": "", "x": 10,
+                   "y": 64, "z": -5, "item": "redstone", "variant": "", "price": 1 / 128,
+                   "seller": "MrGrand434", "count": 1280, "lastSeen": row["lastSeen"]}
+    page = client.get(path, params={"after": page["nextCursor"]}).json()
+    assert [r["x"] for r in page["changes"]] == [11] and not page["hasMore"]
+    cursor = page["nextCursor"]
+    assert client.get(path, params={"after": cursor}).json()["changes"] == []
+    client.post("/v1/reports", headers=token(), json=body(empty_report(10), dict(report(11), count=64))).raise_for_status()
+    delta = client.get(path, params={"after": cursor}).json()
+    assert [(r["x"], r["op"], r.get("count")) for r in delta["changes"]] == [
+        (10, "remove", None), (11, "upsert", 64)]
+    db = client.app.state.db
+    db.add_ban(UUID, "test", int(time.time()))
+    removed = client.get(path, params={"after": delta["nextCursor"]}).json()
+    assert [(r["x"], r["op"]) for r in removed["changes"]] == [(11, "remove")]
+    db.remove_ban(UUID)
+    restored = client.get(path, params={"after": removed["nextCursor"]}).json()
+    assert restored["changes"][0]["op"] == "upsert"
+    expired = db.market_changes(int(time.time()) + 60, restored["nextCursor"], 100)
+    assert expired["changes"][0]["op"] == "remove"
+
+
 def test_empty_barrel_hides_listing_and_restock_returns_it(client: TestClient) -> None:
     sign = ["Редстоун", "2 ст - 1 алм", "", "MrGrand434"]
 
