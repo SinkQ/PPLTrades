@@ -78,7 +78,7 @@ public final class ConfigScreenValuesTest {
         config.signSearchAliases = aliases;
         config.uploadMapPreviews = false;
         ConfigDraft draft = new ConfigDraft(config);
-        if (SETTINGS.size() != 51 || config.signSearchSort != PpltradesConfig.TargetSort.PRICE
+        if (SETTINGS.size() != 52 || config.shopMapCompetition || config.signSearchSort != PpltradesConfig.TargetSort.PRICE
                 || config.signSearchKeyHints || draft.dirty() || !draft.errors(0, 24).isEmpty()) {
             throw new AssertionError("Draft did not open with all settings and a clean baseline");
         }
@@ -138,7 +138,7 @@ public final class ConfigScreenValuesTest {
                         "category_beam", "category_beam_sound", "aliases"),
                 Tab.BARRELS, List.of("barrel_highlights", "through_blocks", "sign_hints", "panel_style",
                         "shop_notifications", "shop_sold_out", "shop_low_stock", "shop_undercut_alerts",
-                        "exchange_enabled", "wallet_enabled", "wallet_refresh"),
+                        "shop_map_competition", "exchange_enabled", "wallet_enabled", "wallet_refresh"),
                 Tab.DEALS, List.of("deal_hints", "deal_panel_style"));
         expected.forEach((tab, keys) -> {
             var actual = SETTINGS.stream().filter(setting -> setting.tab() == tab).map(Setting::key).toList();

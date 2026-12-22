@@ -99,6 +99,33 @@ public final class ShopData {
     public record Underpayment(double expected, double actual, double difference) {
     }
 
+    private static String id(String item) {
+        return item.startsWith("minecraft:") ? item.substring(10) : item;
+    }
+
+    private static boolean shulker(String item) {
+        return id(item).equals("shulker_box") || item.endsWith("_shulker_box");
+    }
+
+    private static boolean mapProduct(String item, String variant) {
+        return id(item).equals("filled_map") || "map_art".equals(variant);
+    }
+
+    static boolean isMapArt(Barrel b) {
+        if (mapProduct(b.item(), b.variant())) return true;
+        if (!shulker(b.item()) || b.slots() == null) return false;
+        boolean maps = false;
+        for (Slot slot : b.slots()) {
+            if (!shulker(slot.item())) continue;
+            if (slot.contents() == null || slot.contentsMore() > 0) return false;
+            for (Content content : slot.contents()) {
+                if (mapProduct(content.item(), content.variant())) maps = true;
+                else if (!id(content.item()).equals("diamond") && !id(content.item()).equals("diamond_block")) return false;
+            }
+        }
+        return maps;
+    }
+
     public record Event(long id, long ts, Long since, String kind, String world, String dimension,
                         int x, int y, int z, String item, String variant, int quantity, Double revenue,
                         boolean estimated, Double price, Double myPrice, Integer cx, Integer cy, Integer cz,
@@ -113,6 +140,20 @@ public final class ShopData {
 
         public boolean isUndercut() {
             return "undercut".equals(kind);
+        }
+
+        boolean needsContents() {
+            return isUndercut() && shulker(item) && !mapProduct(item, variant);
+        }
+
+        boolean visibleForCompetition(boolean includeMaps, Overview shop) {
+            if (includeMaps || !isUndercut()) return true;
+            if (mapProduct(item, variant)) return false;
+            // Events don't carry shulker contents. Never hide an unknown product by container ID alone.
+            return !needsContents() || shop == null || shop.barrels().stream().noneMatch(b ->
+                    b.owner() == null && world.equals(b.world()) && dimension.equals(b.dimension())
+                    && x == b.x() && y == b.y() && z == b.z() && shulker(b.item())
+                    && ts >= b.since() && isMapArt(b));
         }
     }
 

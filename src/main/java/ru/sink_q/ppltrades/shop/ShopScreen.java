@@ -149,13 +149,11 @@ public final class ShopScreen extends Screen {
                 summary = ShopStats.summarize(data, data.generatedAt(), ZoneId.systemDefault());
                 selected = data.barrels().isEmpty() ? 0 : Math.clamp(selected, 0, data.barrels().size() - 1);
                 status = Status.READY;
+                if (tab == Tab.HISTORY && !historyLoading) loadHistory();
             } else {
                 status = code == 401 ? Status.UNAUTHORIZED : Status.ERROR;
             }
         });
-        if (tab == Tab.HISTORY) {
-            loadHistory();
-        }
     }
 
     private void loadHistory() {
@@ -163,9 +161,14 @@ public final class ShopScreen extends Screen {
         PriceApi.shopRequest("/v1/shop/events?limit=200", null, (code, json) -> {
             historyLoading = false;
             if (code == 200 && json != null) {
-                history = ShopData.events(json);
+                boolean includeMaps = PpltradesConfig.get().shopMapCompetition;
+                history = ShopData.events(json).stream().filter(e -> e.visibleForCompetition(includeMaps, data)).toList();
             }
         });
+    }
+
+    private static boolean showCompetition(ShopData.Barrel b) {
+        return PpltradesConfig.get().shopMapCompetition || !ShopData.isMapArt(b);
     }
 
     private ShopData.Barrel current() {
@@ -497,7 +500,9 @@ public final class ShopScreen extends Screen {
         int mx = hoverable ? mouseX : Integer.MIN_VALUE;
         int my = hoverable ? mouseY : Integer.MIN_VALUE;
         long soldOut = data.barrels().stream().filter(ShopData.Barrel::soldOut).count();
-        long undercut = data.barrels().stream().filter(b -> b.competition().cheaper() > 0 && !b.soldOut()).count();
+        long undercut = data.barrels().stream().filter(ShopScreen::showCompetition)
+                .filter(b -> b.competition().cheaper() > 0 && !b.soldOut()).count();
+        boolean comparable = data.barrels().stream().anyMatch(b -> !b.soldOut() && showCompetition(b));
 
         int cols = width >= 360 ? 4 : 2;
         int gap = ShopLayout.GAP;
@@ -522,7 +527,8 @@ public final class ShopScreen extends Screen {
                         soldOut > 0 ? tr("card.barrels.sold_out", soldOut) : tr("card.barrels.ok"),
                         soldOut > 0 ? BAD : GOOD),
                 new Card(tr("card.competition"),
-                        undercut > 0 ? tr("card.competition.undercut", undercut) : tr("card.competition.best"),
+                        !comparable ? Component.literal("—") : undercut > 0
+                                ? tr("card.competition.undercut", undercut) : tr("card.competition.best"),
                         tr("card.streak", s.streakDays(), s.activeDays()), undercut > 0 ? BAD : MUTED),
         };
         int cardsHeight = ((cards.length + cols - 1) / cols) * (cardH + gap) - gap;
@@ -703,7 +709,7 @@ public final class ShopScreen extends Screen {
             if (rx > left + 22 + font.width(stock) + 4) {
                 g.text(font, revenue, rx, y + 12, ACCENT_TEXT, false);
             }
-            if (b.competition().cheaper() > 0 && !b.soldOut()) {
+            if (showCompetition(b) && b.competition().cheaper() > 0 && !b.soldOut()) {
                 g.fill(left + lw - 5, y + 3, left + lw - 3, y + 9, BAD);
             }
         }
@@ -830,6 +836,20 @@ public final class ShopScreen extends Screen {
         y += line + 6;
 
         // Конкуренция
+        if (showCompetition(b)) {
+            y = renderCompetition(g, b, index, now, x, y, w, line);
+        }
+
+        for (List<String> sign : b.signs()) {
+            String text = String.join(" ", sign.stream().filter(l -> !l.isBlank()).toList());
+            g.text(font, clip(Component.literal("✎ " + text), w), x, y, MUTED, false);
+            y += line;
+        }
+        return y + 4;
+    }
+
+    private int renderCompetition(GuiGraphicsExtractor g, ShopData.Barrel b, int index, long now,
+                                  int x, int y, int w, int line) {
         ShopData.Competition c = b.competition();
         y = sectionTitle(g, x, y, w, tr("detail.competition"));
         if (c.partial()) {
@@ -878,15 +898,7 @@ public final class ShopScreen extends Screen {
                 y += line;
             }
         }
-        y += 6;
-
-        // Таблички
-        for (List<String> sign : b.signs()) {
-            String text = String.join(" ", sign.stream().filter(l -> !l.isBlank()).toList());
-            g.text(font, clip(Component.literal("✎ " + text), w), x, y, MUTED, false);
-            y += line;
-        }
-        return y + 4;
+        return y + 6;
     }
 
     /** Подзаголовок раздела с разделительной линией, как в окне предмета. */

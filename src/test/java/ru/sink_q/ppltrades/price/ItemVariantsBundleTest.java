@@ -52,7 +52,7 @@ public final class ItemVariantsBundleTest {
         DataComponentMap stackableMaps = DataComponentMap.builder().set(DataComponents.MAX_STACK_SIZE, 64).build();
         Items.FILLED_MAP.builtInRegistryHolder().bindComponents(stackableMaps);
         Items.DIAMOND.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
-        Items.STONE.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+        Items.STONE.builtInRegistryHolder().bindComponents(stackableMaps);
         ItemStack coloredBundle = bundle(Items.DYED_BUNDLE.blue(), List.of(
                 new ItemStackTemplate(Items.FILLED_MAP), new ItemStackTemplate(Items.FILLED_MAP)));
         var bundleSet = ItemVariants.mapSet(coloredBundle);
@@ -70,6 +70,17 @@ public final class ItemVariantsBundleTest {
         coloredShulker.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(
                 map(11, 3), ItemStack.EMPTY, map(12, 2))));
         var shulkerSet = ItemVariants.mapSet(coloredShulker);
+        ItemStack ordinary = new ItemStack(Items.SHULKER_BOX);
+        ordinary.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(
+                java.util.Collections.nCopies(27, new ItemStack(Items.STONE, 64))));
+        if (ItemVariants.sellableStacks(ordinary).stream().mapToInt(ItemStack::getCount).sum() != 1728
+                || !ItemVariants.isMapArt(coloredShulker) || !ItemVariants.isMapArt(coloredBundle)
+                || !ItemVariants.isMapArt(map(11, 1)) || ItemVariants.isMapArt(ordinary)
+                || !ItemVariants.isMapArtKey("bundle@map_art") || !ItemVariants.isMapArtKey("filled_map")
+                || ItemVariants.isMapArtKey("shulker_box") || ItemVariants.isMapArtKey("map")
+                || ItemVariants.isMapArtKey(null)) {
+            throw new AssertionError("Only map art should be excluded from price comparisons");
+        }
         if (shulkerSet == null || !"shulker".equals(shulkerSet.kind()) || shulkerSet.count() != 5
                 || shulkerSet.maps().size() != 2) {
             throw new AssertionError("Colored shulkers must count map stack sizes: " + shulkerSet);

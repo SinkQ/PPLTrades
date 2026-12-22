@@ -136,6 +136,7 @@ public final class PpltradesConfig {
     public int walletRefreshMinutes = 5;
     /** Сообщать, когда кто-то выставил тот же товар дешевле. */
     public boolean shopUndercutAlerts = true;
+    public boolean shopMapCompetition = false;
 
     // --- биржа и кошелёк -------------------------------------------------------------------------
     /** Кнопка и клавиша биржи. */

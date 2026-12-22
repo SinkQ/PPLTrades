@@ -111,6 +111,7 @@ final class ConfigDraft {
             new Setting<>(Tab.BARRELS, "", "shop_low_stock", c -> c.shopLowStock, (c, v) -> c.shopLowStock = v,
                     List.of(0, 1, 4, 8, 16, 32, 64, 128, 256), n -> n == 0 ? text("off") : text("stock_count", n)),
             toggle(Tab.BARRELS, "", "shop_undercut_alerts", c -> c.shopUndercutAlerts, (c, v) -> c.shopUndercutAlerts = v),
+            toggle(Tab.BARRELS, "", "shop_map_competition", c -> c.shopMapCompetition, (c, v) -> c.shopMapCompetition = v),
             toggle(Tab.BARRELS, "exchange", "exchange_enabled", c -> c.exchangeEnabled, (c, v) -> c.exchangeEnabled = v),
             toggle(Tab.BARRELS, "exchange", "wallet_enabled", c -> c.walletEnabled, (c, v) -> c.walletEnabled = v),
             new Setting<>(Tab.BARRELS, "exchange", "wallet_refresh", c -> c.walletRefreshMinutes,

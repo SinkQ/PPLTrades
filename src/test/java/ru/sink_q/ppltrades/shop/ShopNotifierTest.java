@@ -7,11 +7,41 @@ import java.util.List;
 public final class ShopNotifierTest {
     public static void main(String[] args) {
         filtersDisabledUndercutsWithoutBlockingTheCursor();
+        mapCompetitionDoesNotHideSales();
         unsupportedEventsBlockCursorAdvancement();
         undercutsRemainAcknowledgableWhenEnabled();
         optionalUnderpaymentKeepsOldSalesCompatible();
         lowStockOnlyOnCrossing();
         System.out.println("ShopNotifierTest: OK");
+    }
+
+    private static void mapCompetitionDoesNotHideSales() {
+        List<ShopData.Event> events = ShopData.events(JsonParser.parseString("""
+                {"events":[
+                  {"id":1,"kind":"undercut","item":"filled_map"},
+                  {"id":2,"kind":"undercut","item":"bundle","variant":"map_art"},
+                  {"id":3,"kind":"undercut","item":"shulker_box","dimension":"overworld","x":1},
+                  {"id":4,"kind":"undercut","item":"minecraft:red_shulker_box","dimension":"overworld","x":2},
+                  {"id":5,"kind":"undercut","item":"blue_bundle"},
+                  {"id":6,"kind":"sale","item":"filled_map"},
+                  {"id":7,"kind":"sold_out","item":"bundle","variant":"map_art"},
+                  {"id":8,"kind":"undercut","item":"stone"}
+                ]}
+                """).getAsJsonObject());
+        var shop = ShopData.overview(JsonParser.parseString("""
+                {"barrels":[
+                  {"dimension":"overworld","x":1,"y":0,"z":0,"item":"shulker_box",
+                   "slots":[{"slot":0,"item":"red_shulker_box","count":1,"contents":[{"item":"filled_map","count":27}]}]},
+                  {"dimension":"overworld","x":2,"y":0,"z":0,"item":"red_shulker_box",
+                   "slots":[{"slot":0,"item":"red_shulker_box","count":1,"contents":[{"item":"stone","count":1728}]}]}
+                ]}
+                """).getAsJsonObject());
+        assertEquals(true, ShopData.isMapArt(shop.barrels().get(0)));
+        assertEquals(false, ShopData.isMapArt(shop.barrels().get(1)));
+        assertEquals(List.of(4L, 5L, 6L, 7L, 8L), events.stream().filter(e -> e.visibleForCompetition(false, shop))
+                .map(ShopData.Event::id).toList());
+        assertEquals(8L, events.stream().filter(e -> e.visibleForCompetition(true, shop)).count());
+        assertEquals(5L, ShopNotifier.acknowledgedThrough(events.subList(0, 5), true));
     }
 
     private static void filtersDisabledUndercutsWithoutBlockingTheCursor() {

@@ -21,6 +21,7 @@ import ru.sink_q.ppltrades.PepeLand;
 import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.mixin.AbstractSignEditScreenAccessor;
+import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.price.PriceApi;
 import ru.sink_q.ppltrades.price.PriceStats;
 
@@ -98,6 +99,7 @@ final class SignHintPanel extends AbstractWidget {
     private SignLint.Parts parts;
     private List<ItemNameIndex.Match> matches = List.of();
     private String key;
+    private boolean comparisonHidden;
     private boolean confident;
     private String shownKey;
     private long keyChangedAt;
@@ -195,6 +197,8 @@ final class SignHintPanel extends AbstractWidget {
             keyChangedAt = System.currentTimeMillis();
         }
         maxStack = key == null ? 64 : SignNames.maxStack(key);
+        comparisonHidden = !PpltradesConfig.get().shopMapCompetition
+                && (ItemVariants.isMapArtKey(key) || ItemVariants.isMapArtKey(barrelKey));
         lastStats = key == null ? null : PriceApi.getPrices(key);
         Integer slotSize = barrel != null && barrel.key().equals(key) ? barrel.slotSize() : null;
 
@@ -206,7 +210,7 @@ final class SignHintPanel extends AbstractWidget {
         history = List.of();
         loading = false;
         marketPartial = false;
-        if (key != null && confident) {
+        if (key != null && confident && !comparisonHidden) {
             if (lastStats != null && lastStats.get(PriceStats.Window.WEEK) != null) {
                 PriceStats.Trend week = lastStats.get(PriceStats.Window.WEEK);
                 if (week.current() != null) {
@@ -596,6 +600,7 @@ final class SignHintPanel extends AbstractWidget {
 
     /** Вторая строка шапки: цена, которую советуем вписать («1 ст - 3 алм»), или почему её пока нет. */
     private Component miniSub() {
+        if (comparisonHidden) return null;
         if (key == null) {
             return null;
         }
@@ -701,7 +706,7 @@ final class SignHintPanel extends AbstractWidget {
             Component status = Component.translatable("ppltrades.market.partial");
             rows.add(new Row(LINE, p -> text(p, ellipsize(status, inner), C_WARN)));
         }
-        if (key != null && confident) {
+        if (key != null && confident && !comparisonHidden) {
             if (m == Mode.FULL && history.size() >= 2) {
                 rows.add(new Row(CHART_H + 3, p -> drawChart(p, inner)));
             }
@@ -757,7 +762,7 @@ final class SignHintPanel extends AbstractWidget {
             }));
         }
         if (!issueRows.isEmpty()) {
-            if (key != null && confident) {
+            if (key != null && confident && !comparisonHidden) {
                 rows.add(new Row(PanelKit.DIVIDER_H, p -> PanelKit.divider(current, p[0], p[1], inner)));
             }
             rows.addAll(issueRows);

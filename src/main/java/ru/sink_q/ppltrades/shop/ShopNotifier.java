@@ -109,25 +109,34 @@ public final class ShopNotifier {
                 POLICY.onCheckResult(now(), 0, 0, tracked, unread);
                 return;
             }
-            boolean undercutAlerts = PpltradesConfig.get().shopUndercutAlerts;
-            Long upTo;
-            if (missed) {
-                upTo = showMissed(mc, events, undercutAlerts);
-            } else {
-                upTo = showLiveEvents(mc, events, undercutAlerts);
-            }
-            showLowStock(mc, lowStock(events, PpltradesConfig.get().shopLowStock));
-            firstPoll = false;
-            POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
-
-            if (upTo != null && isCurrent(mc, current, connection, account)) {
-                JsonObject ack = new JsonObject();
-                ack.addProperty("upTo", upTo);
-                // At-least-once: if an ack is lost, unread events are shown again on a later poll.
-                PriceApi.shopRequest("/v1/shop/events/ack", ack, (s, j) -> {
+            if (PpltradesConfig.get().shopUndercutAlerts && !PpltradesConfig.get().shopMapCompetition
+                    && events.stream().anyMatch(ShopData.Event::needsContents)) {
+                polling = true;
+                PriceApi.shopRequest("/v1/shop", null, (code, shop) -> {
+                    if (current != session) return;
+                    polling = false;
+                    if (!isCurrent(mc, current, connection, account)) return;
+                    finishPoll(mc, events, missed, tracked, unread,
+                            code == 200 && shop != null ? ShopData.overview(shop) : null);
                 });
+            } else {
+                finishPoll(mc, events, missed, tracked, unread, null);
             }
         });
+    }
+
+    private static void finishPoll(Minecraft mc, List<ShopData.Event> events, boolean missed,
+                                   Integer tracked, Integer unread, ShopData.Overview shop) {
+        boolean alerts = PpltradesConfig.get().shopUndercutAlerts;
+        Long upTo = missed ? showMissed(mc, events, alerts, shop) : showLiveEvents(mc, events, alerts, shop);
+        showLowStock(mc, lowStock(events, PpltradesConfig.get().shopLowStock));
+        firstPoll = false;
+        POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
+        if (upTo != null) {
+            JsonObject ack = new JsonObject();
+            ack.addProperty("upTo", upTo);
+            PriceApi.shopRequest("/v1/shop/events/ack", ack, (s, j) -> {});
+        }
     }
 
     private static boolean isCurrent(Minecraft mc, int current, Object connection, UUID account) {
@@ -209,11 +218,13 @@ public final class ShopNotifier {
                 ShopText.underpaymentTitle(event), ShopText.underpaymentDetail(event.underpayment()));
     }
 
-    private static Long showLiveEvents(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts) {
+    private static Long showLiveEvents(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts,
+                                       ShopData.Overview shop) {
         Long upTo = null;
         boolean prefixDisplayed = true;
         for (ShopData.Event event : events) {
-            boolean displayed = showLive(mc, event, undercutAlerts);
+            boolean displayed = showLive(mc, event, undercutAlerts
+                    && event.visibleForCompetition(PpltradesConfig.get().shopMapCompetition, shop));
             if (!displayed) {
                 prefixDisplayed = false;
             } else if (prefixDisplayed) {
@@ -223,11 +234,13 @@ public final class ShopNotifier {
         return upTo;
     }
 
-    private static Long showMissed(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts) {
+    private static Long showMissed(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts,
+                                   ShopData.Overview shop) {
         if (mc.player == null) {
             return null;
         }
         List<ShopData.Event> visible = events.stream().filter(ShopNotifier::isKnownEvent)
+                .filter(e -> e.visibleForCompetition(PpltradesConfig.get().shopMapCompetition, shop))
                 .filter(e -> PpltradesConfig.get().shopSoldOutAlerts || !e.isSoldOut())
                 .filter(e -> undercutAlerts || !e.isUndercut()).toList();
         if (!visible.isEmpty()) {

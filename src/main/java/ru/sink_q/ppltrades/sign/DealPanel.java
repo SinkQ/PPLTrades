@@ -20,7 +20,9 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import ru.sink_q.ppltrades.BarrelHighlight;
 import ru.sink_q.ppltrades.TimeText;
+import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.PpltradesConfig.PriceUnit;
+import ru.sink_q.ppltrades.price.ItemVariants;
 import ru.sink_q.ppltrades.PriceDisplay;
 import ru.sink_q.ppltrades.TradeScreenTheme;
 import ru.sink_q.ppltrades.price.PriceApi;
@@ -231,6 +233,13 @@ final class DealPanel extends AbstractWidget {
         // «нет в наличии», заполнитель для красоты), поэтому на него смотрим, только если название
         // не распознано, и при равных шансах предпочитаем то, что действительно лежит в бочке.
         String chosen = SignProduct.dealKey(parts.name(), offer, SignNames.index(), contents, SignNames::popularity);
+        if (!PpltradesConfig.get().shopMapCompetition && (ItemVariants.isMapArtKey(chosen)
+                || !contents.products().isEmpty() && contents.products().keySet().stream().allMatch(ItemVariants::isMapArtKey))) {
+            status = Status.WAITING;
+            key = null;
+            verdict = null;
+            return;
+        }
         if (chosen == null) {
             status = Status.NO_ITEM;
             key = null;

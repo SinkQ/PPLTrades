@@ -124,6 +124,7 @@ public final class ItemInfoScreen extends Screen {
     private final Screen parent;
     private final ItemStack stack;
     private final String key;
+    private final boolean mapArt;
     private final ItemCommentsPane comments;
     private final ViewState view;
     private final Map<Range, History> histories = new EnumMap<>(Range.class);
@@ -168,6 +169,7 @@ public final class ItemInfoScreen extends Screen {
         this.parent = parent;
         this.stack = stack.copyWithCount(1);
         key = ItemVariants.priceKey(stack);
+        mapArt = ItemVariants.isMapArt(stack);
         comments = new ItemCommentsPane(key);
         Map<PriceStats.Window, PriceStats.Trend> prices = priceStats();
         double ref = prices == null ? 1 : referenceMedian(prices);
@@ -982,6 +984,12 @@ public final class ItemInfoScreen extends Screen {
         int w = clip.width();
         int maxStack = stack.getMaxStackSize();
         List<SellText> lines = new ArrayList<>();
+        if (mapArt && !PpltradesConfig.get().shopMapCompetition) {
+            copyButton.visible = false;
+            filterButton.visible = false;
+            int height = wrapSellText(lines, text("sell.map_comparison_off"), 0, 5, w, MUTED);
+            return new SellPane(new Scroll(clip, height, 0), lines, -1, null, null);
+        }
         boolean filtered = !sellFilter.equals(SellFilterScreen.Filter.ALL);
         filterButton.selected = filtered;
         int fw = Math.min(w, buttonWidth(filterButton.getMessage()));

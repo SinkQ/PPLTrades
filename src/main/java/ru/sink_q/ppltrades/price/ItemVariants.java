@@ -40,6 +40,22 @@ public final class ItemVariants {
     private ItemVariants() {
     }
 
+    public static boolean isMapArtKey(String key) {
+        return "filled_map".equals(key) || "minecraft:filled_map".equals(key)
+                || key != null && key.endsWith("@map_art");
+    }
+
+    public static boolean isMapArt(ItemStack stack) {
+        if (stack.is(Items.FILLED_MAP) || TradeCategories.isMapBundle(stack)) return true;
+        if (!isShulkerBox(stack)) return false;
+        boolean maps = false;
+        for (ItemStack item : sellableStacks(stack)) {
+            if (item.is(Items.FILLED_MAP) || TradeCategories.isMapBundle(item)) maps = true;
+            else if (!item.is(Items.DIAMOND) && !item.is(Items.DIAMOND_BLOCK)) return false;
+        }
+        return maps;
+    }
+
     /** Вариант предмета или null, если для этого предмета варианты не различаются. */
     public static String variant(ItemStack stack) {
         if (TradeCategories.isMapBundle(stack)) {
