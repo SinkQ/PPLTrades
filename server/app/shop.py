@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     last_seen INTEGER NOT NULL,
     history_after INTEGER NOT NULL DEFAULT 0,
     payment_known INTEGER NOT NULL DEFAULT 0,
+    -- other products of the barrel at the same price (reports.co_items_json)
+    co_items_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
@@ -143,9 +145,23 @@ CREATE TABLE IF NOT EXISTS shop_observation_clock (
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(received_at);
+-- "/ppltrades friend add <nick>": a link exists only when both accounts named each other, so one player's
+-- second account (or a partner) sees the other's barrels in "My barrels". Names are stored lowercase.
+-- When the link first becomes mutual both rows are pinned to the other account's uuid (target_uuid):
+-- from then on a rename keeps the link, and whoever takes a released name later does not inherit it.
+CREATE TABLE IF NOT EXISTS shop_friends (
+    requester_uuid TEXT NOT NULL,
+    requester_name TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    target_uuid TEXT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (requester_uuid, target_name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_shop_friends_target ON shop_friends(target_name, requester_name);
 """
 
 MAX_BARRELS_PER_OWNER = 200
+MAX_FRIENDS = 10
 # Old queued observations do not rewind current state. A later fresh comparison may infer a net
 # change, but cannot recover unobserved purchases/restocks individually.
 MAX_OBSERVATION_AGE = 3600
@@ -254,6 +270,8 @@ class ShopStore:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN history_after INTEGER NOT NULL DEFAULT 0")
             if "payment_known" not in columns:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN payment_known INTEGER NOT NULL DEFAULT 0")
+            if "co_items_json" not in columns:
+                db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN co_items_json TEXT NOT NULL DEFAULT ''")
             clock_columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_observation_clock)")}
             for field, declaration in (("observation_order", "INTEGER NOT NULL DEFAULT 0"),
                                        ("reporter_uuid", "TEXT"), ("capture_ms", "INTEGER")):
@@ -479,6 +497,18 @@ class ShopStore:
             return 0
 
         events = 0
+        # Co-products ("Удача/Шёлк"): their count in this reading, while the sign is the same.
+        co_sales = []
+        if prev["co_items_json"] and json.loads(prev["signs_json"]) == signs:
+            held: dict[tuple[str, str], int] = {}
+            if r["item"] != EMPTY_ITEM:
+                for c in json.loads(r.get("candidates_json") or "[]"):
+                    pair = (c.get("item"), c.get("variant", ""))
+                    held[pair] = held.get(pair, 0) + int(c.get("count", 0))
+            for co in json.loads(prev["co_items_json"]):
+                sold_co = co["count"] - held.get((co["item"], co["variant"]), 0)
+                if sold_co > 0:
+                    co_sales.append((co, sold_co))
         same_product = (r["item"], r["variant"]) == (prev["item"], prev["variant"])
         sold_out_now = _sold_out(r["item"], r["variant"])
         was_stocked = not _sold_out(prev["item"], prev["variant"]) and prev["count"] > 0
@@ -489,8 +519,9 @@ class ShopStore:
             sold = prev["count"] - r["count"]
         if sold > 0:
             price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
-            previous_payment = prev["payment"] if prev["payment_known"] else None
-            revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment"))
+            previous_payment = prev["payment"] if prev["payment_known"] and not co_sales else None
+            # With co-product sales in the same reading the payment change is shared: estimate by price.
+            revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment") if not co_sales else None)
             # Close-time changes can be associated with a reporter, but remain observations,
             # not transaction proofs (e.g. another player may have the barrel open too).
             buyer = r.get("buyer") if r.get("phase") == "close" else None
@@ -506,6 +537,14 @@ class ShopStore:
                     keep_slots=prev["slots_json"] if r.get("slots_json") is None else None,
                     keep_item=(prev["item"], prev["variant"], prev["max_stack"], prev["price_per_item"])
                     if sold_out_now else None)
+        # A co-product can become the newly resolved primary item. Store that product boundary first
+        # so the sale is included in its new history instead of being hidden by history_after.
+        for co, sold_co in co_sales:
+            revenue, estimated = _revenue(sold_co, co.get("price"), None, None)
+            buyer = r.get("buyer") if r.get("phase") == "close" else None
+            self._event(conn, {**dict(prev), "item": co["item"], "variant": co["variant"]}, "sale", ts,
+                        prev["last_seen"], sold_co, revenue, estimated, buyer=buyer)
+            events += 1
         return events
 
     @staticmethod
@@ -547,16 +586,18 @@ class ShopStore:
             history_after = existing["history_after"]
         conn.execute(
             "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
-            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known, "
+            "co_items_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
             "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
             "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
             "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
             "slots_json=excluded.slots_json, created_at=excluded.created_at, last_seen=excluded.last_seen, "
-            "history_after=excluded.history_after, payment_known=excluded.payment_known",
+            "history_after=excluded.history_after, payment_known=excluded.payment_known, "
+            "co_items_json=excluded.co_items_json",
             (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
              payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after,
-             int(r.get("payment") is not None)),
+             int(r.get("payment") is not None), r.get("co_items_json") or ""),
         )
 
     @staticmethod
@@ -713,30 +754,34 @@ class ShopStore:
 
     # --- owner API ----------------------------------------------------------------
 
-    def overview(self, uuid: str, now: int | None = None) -> dict:
+    def overview(self, uuid: str, now: int | None = None, name: str | None = None) -> dict:
+        """The owner's barrels plus, when ``name`` is given, those of mutually linked accounts (friends)."""
         now = int(time.time()) if now is None else now
 
         def run(conn: sqlite3.Connection) -> dict:
+            owners = [uuid, *(self._linked(conn, uuid, name) if name else {})]
+            marks = ",".join("?" * len(owners))
             barrels = conn.execute(
-                "SELECT * FROM shop_barrels WHERE owner_uuid=? ORDER BY item, variant, world, dimension, x, y, z",
-                (uuid,),
+                f"SELECT * FROM shop_barrels WHERE owner_uuid IN ({marks}) "
+                "ORDER BY item, variant, world, dimension, x, y, z",
+                owners,
             ).fetchall()
             sales = conn.execute(
                 "SELECT id, item, variant, world, dimension, x, y, z, ts, quantity, revenue, estimated, buyer FROM shop_events "
-                "WHERE owner_uuid=? AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
-                (uuid, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
+                f"WHERE owner_uuid IN ({marks}) AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
+                (*owners, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
             ).fetchall()
             undercuts = conn.execute(
                 "SELECT u.* FROM shop_undercuts u JOIN shop_barrels b ON b.world=u.world AND "
                 "b.dimension=u.dimension AND b.x=u.x AND b.y=u.y AND b.z=u.z "
-                "WHERE b.owner_uuid=? AND u.last_seen>=?",
-                (uuid, now - COMPETITION_SECONDS),
+                f"WHERE b.owner_uuid IN ({marks}) AND u.last_seen>=?",
+                (*owners, now - COMPETITION_SECONDS),
             ).fetchall()
             unread = conn.execute(
                 "SELECT COUNT(*) FROM shop_events WHERE owner_uuid=? AND delivered=0", (uuid,),
             ).fetchone()[0]
             first_sale = conn.execute(
-                "SELECT MIN(ts) FROM shop_events WHERE owner_uuid=? AND kind='sale'", (uuid,),
+                f"SELECT MIN(ts) FROM shop_events WHERE owner_uuid IN ({marks}) AND kind='sale'", owners,
             ).fetchone()[0]
             return {"barrels": barrels, "sales": sales[::-1], "undercuts": undercuts, "unread": unread,
                     "firstSale": first_sale}
@@ -755,7 +800,9 @@ class ShopStore:
             barrel_index = index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1)
             if barrel_index >= 0:
                 b = data["barrels"][barrel_index]
-                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) != (b["item"], b["variant"]):
+                products = {(b["item"], b["variant"])} | {
+                    (c["item"], c["variant"]) for c in json.loads(b["co_items_json"] or "[]")}
+                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) not in products:
                     barrel_index = -1
             history.append({
                 "ts": s["ts"], "barrel": barrel_index,
@@ -796,6 +843,14 @@ class ShopStore:
                 "soldOut": b["count"] <= 0, "lastSeen": b["last_seen"], "since": b["created_at"],
                 "sales": window_stats([h for h in history if h["barrel"] == i]),
             }
+            if b["co_items_json"]:
+                # Other products of this barrel at the same price ("Удача/Шёлк").
+                entry["coItems"] = [{"item": c["item"], "variant": c["variant"], "key": c["key"],
+                                     "count": c["count"], "price": c["price"]}
+                                    for c in json.loads(b["co_items_json"])]
+            if b["owner_uuid"] != uuid:
+                # A linked account's barrel: shown and counted, but only its owner can remove it.
+                entry["owner"] = b["owner_name"]
             pair = (b["item"], b["variant"], b["world"], b["dimension"])
             if pair not in listings_cache:
                 listings_cache[pair] = self._listings(*pair, now)
@@ -844,6 +899,84 @@ class ShopStore:
             since = [t for t in since if t is not None]
             result["undercutSince"] = min(since) if since else None
         return result
+
+    # --- linked accounts ("friends") -------------------------------------------------
+
+    @staticmethod
+    def _linked(conn: sqlite3.Connection, uuid: str, name: str) -> dict[str, str]:
+        """uuid -> current name of every account linked both ways with this one."""
+        me = name.lower()
+        # Keep the stored name current: a renamed player stays linked only under the new name.
+        conn.execute("UPDATE shop_friends SET requester_name=? WHERE requester_uuid=? AND requester_name<>?",
+                     (me, uuid, me))
+        # Pin requests that just became mutual by name. Already pinned rows never match by name again.
+        for mine_target, other in conn.execute(
+            "SELECT mine.target_name, theirs.requester_uuid FROM shop_friends mine "
+            "JOIN shop_friends theirs ON theirs.requester_name=mine.target_name AND theirs.target_name=? "
+            "AND (theirs.target_uuid IS NULL OR theirs.target_uuid=?) "
+            "WHERE mine.requester_uuid=? AND mine.target_uuid IS NULL AND theirs.requester_uuid<>?",
+            (me, uuid, uuid, uuid),
+        ).fetchall():
+            conn.execute("UPDATE shop_friends SET target_uuid=? WHERE requester_uuid=? AND target_name=?",
+                         (other, uuid, mine_target))
+            conn.execute("UPDATE shop_friends SET target_uuid=? WHERE requester_uuid=? AND target_name=?",
+                         (uuid, other, me))
+        rows = conn.execute(
+            "SELECT theirs.requester_uuid, theirs.requester_name FROM shop_friends mine "
+            "JOIN shop_friends theirs ON theirs.requester_uuid=mine.target_uuid AND theirs.target_uuid=? "
+            "WHERE mine.requester_uuid=?",
+            (uuid, uuid),
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def friends(self, uuid: str, name: str) -> dict:
+        """Linked accounts and this account's own unanswered requests. Requests to it are never revealed."""
+        def run(conn: sqlite3.Connection) -> dict:
+            linked = self._linked(conn, uuid, name)
+            asked = conn.execute(
+                "SELECT target_name, target_uuid FROM shop_friends WHERE requester_uuid=? "
+                "ORDER BY created_at, target_name", (uuid,),
+            ).fetchall()
+            return {"friends": [linked[r[1]] for r in asked if r[1] in linked],
+                    "pending": [r[0] for r in asked if r[1] not in linked]}
+
+        return self.db._tx(run, immediate=True)
+
+    def add_friend(self, uuid: str, name: str, target: str, now: int | None = None) -> dict:
+        """Returns {"status": "linked" | "pending" | "self" | "limit"} and the current lists."""
+        now = int(time.time()) if now is None else now
+        target = target.lower()
+        if target == name.lower():
+            return {"status": "self", **self.friends(uuid, name)}
+
+        def run(conn: sqlite3.Connection) -> str:
+            linked = self._linked(conn, uuid, name)
+            if target in linked.values():
+                return "linked"
+            exists = conn.execute("SELECT 1 FROM shop_friends WHERE requester_uuid=? AND target_name=?",
+                                  (uuid, target)).fetchone()
+            if not exists:
+                count = conn.execute("SELECT COUNT(*) FROM shop_friends WHERE requester_uuid=?",
+                                     (uuid,)).fetchone()[0]
+                if count >= MAX_FRIENDS:
+                    return "limit"
+                conn.execute("INSERT INTO shop_friends (requester_uuid, requester_name, target_name, created_at) "
+                             "VALUES (?, ?, ?, ?)", (uuid, name.lower(), target, now))
+            return "linked" if target in self._linked(conn, uuid, name).values() else "pending"
+
+        status = self.db._tx(run, immediate=True)
+        return {"status": status, **self.friends(uuid, name)}
+
+    def remove_friend(self, uuid: str, name: str, target: str) -> dict:
+        def run(conn: sqlite3.Connection) -> bool:
+            # by the name asked for, or by a linked account's current name
+            return conn.execute(
+                "DELETE FROM shop_friends WHERE requester_uuid=? AND (target_name=? OR target_uuid IN "
+                "(SELECT requester_uuid FROM shop_friends WHERE requester_name=? AND target_uuid=?))",
+                (uuid, target.lower(), target.lower(), uuid)).rowcount > 0
+
+        removed = self.db._tx(run, immediate=True)
+        return {"removed": removed, **self.friends(uuid, name)}
 
     def site_snapshot(self, conn: sqlite3.Connection, uuid: str) -> dict:
         """Only the signed-in owner's stock and sold-out events; independent of mod acknowledgements."""

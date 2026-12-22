@@ -22,7 +22,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from .parser import normalize, parse_price, shulker_size
+from .parser import normalize, parse_price, payment_count, shulker_size
 
 _WORD_RE = re.compile(r"[a-zа-я]{3,}")
 PREFIX = 1.0
@@ -69,6 +69,18 @@ SOLD_OUT_VARIANT = "sold_out"
 UNRESOLVED_VARIANT = "unresolved"
 UNRESOLVED_PRODUCT = "ambiguous product: the sign does not identify one item in the barrel"
 EMPTY_ITEM = "air"  # stored as the item of a completely empty barrel (with SOLD_OUT_VARIANT)
+# Song titles of records as the game prints them (jukebox_song.*), without the author.
+DISC_SONGS = {"lava_chicken": "Lava Chicken", "creator_music_box": "Creator Music Box"}
+
+
+def disc_song(item: str) -> str | None:
+    """"music_disc_pigstep" -> "pigstep"; None for anything that is not a music disc."""
+    if not item.startswith("music_disc_"):
+        return None
+    song = item.removeprefix("music_disc_")
+    return DISC_SONGS.get(song, song.replace("_", " "))
+
+
 _NAMES_PATH = os.path.join(os.path.dirname(__file__), "names_ru.json")
 
 
@@ -140,6 +152,9 @@ def candidate_names(item: str, variant: str) -> list[str]:
         potion = names["potions"].get(base, {}).get(item)
         if potion:
             out.append(potion)
+    if (song := disc_song(item)) and item in names["items"]:
+        # every record is just "Пластинка" in the game: the song tells them apart ("Пластинка Pigstep")
+        out.append(f'{names["items"][item]} {song}')
     if item in names["items"]:
         out.append(names["items"][item])
         if item.endswith("terracotta") and "glazed" not in item:
@@ -432,6 +447,12 @@ def _product_labels() -> dict[str, frozenset[str]]:
                 if deeper in _names()["items"]:
                     labels[title].add(deeper)
     item_ids = _names()["items"]
+    # "Пластинка Pigstep", "Pigstep / Пластинка": the song names one record; a bare "Пластинка" stays generic.
+    for item, name in item_ids.items():
+        song = _label(disc_song(item) or "")
+        if song:
+            labels.setdefault(f"{_label(name)} {song}", set()).add(item)
+            labels.setdefault(f"{song} {_label(name)}", set()).add(item)
     # Known shorthand may describe a family; it never proves which family member was sold.
     labels.update({
         "аметист": {"amethyst_shard", "amethyst_block", "budding_amethyst", "amethyst_cluster"},
@@ -573,6 +594,76 @@ def merge_dyed_families(candidates: list[dict], signs: list[list[str]]) -> list[
             continue
         result.append(c)
     return result
+
+
+_PRODUCT_SPLIT = re.compile(r"\s*(?:/|,|\+|&|(?<![а-яa-z])и(?![а-яa-z]))\s*")
+
+
+def _segment_pick(pool: list[dict], words: list[str]) -> dict | None:
+    """The one candidate this part of a title names, or None if it names none or several."""
+    if not words:
+        return None
+    scored = sorted(((score(c["item"], c.get("variant", ""), words), i) for i, c in enumerate(pool)), reverse=True)
+    best, index = scored[0]
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    return pool[index] if best >= MIN_SCORE and best - runner_up >= 0.1 else None
+
+
+def co_products(candidates: list[dict], signs: list[list[str]], item: str, variant: str) -> list[dict]:
+    """Other products sold at the same price in one barrel ("Удача/Шёлк", "Добыча 3 / Невесомость 4").
+
+    Each part of the title (split by "/", ",", "+", "и" or written on its own line) must name exactly one
+    candidate, at least two different candidates must be named, and one of them must be the resolved
+    product. Anything less certain returns [] so a barrel never lends its price to filler.
+    """
+    pool = [c for c in candidates if c["item"] not in CURRENCY_ITEMS and c.get("count", 0) > 0
+            and not c["item"].endswith(("bundle", "shulker_box"))]
+    if len(signs) != 1 or len(pool) < 2:
+        return []
+    split = [[_label(part) for part in _PRODUCT_SPLIT.split(normalize(line))] for line in (signs[0] + ["", ""])[:2]]
+    split = [[part for part in parts if _words(part)] for parts in split]
+    split = [parts for parts in split if parts]
+    lines = [" ".join(parts) for parts in split]
+    parts = [part for line in split for part in line]
+    if len(parts) < 2:
+        return []
+    if len(lines) == 2 and all(len(line) == 1 for line in split):
+        # "Золотая / морковь" is one name written on two lines, not two products.
+        joined = _words(" ".join(lines))
+        for c in pool:
+            for name in candidate_names(c["item"], c.get("variant", "")):
+                if (len(_words(name)) > 1 and name_score(name, joined) == PREFIX
+                        and all(name_score(name, _words(line)) < PREFIX for line in lines)):
+                    return []
+    picked: list[dict] = []
+    for part in parts:
+        choice = _segment_pick(pool, _words(part))
+        if choice is None:
+            return []
+        if choice not in picked:
+            picked.append(choice)
+    keys = [(c["item"], c.get("variant", "")) for c in picked]
+    if len(picked) < 2 or (item, variant) not in keys:
+        return []
+    return [c for c in picked if (c["item"], c.get("variant", "")) != (item, variant)]
+
+
+def co_offers(candidates: list[dict], signs: list[list[str]], item: str, variant: str,
+              price: float | None) -> list[dict]:
+    """Priced co-products of a resolved offer: [{"key", "item", "variant", "count", "maxStack", "price"}]."""
+    # "Удача - 5 алм / Шёлк - 3 алм" prices each product apart: only one shared price is fanned out.
+    if price is None or payment_count(signs) != 1:
+        return []
+    out = []
+    for c in co_products(candidates, signs, item, variant):
+        max_stack = c["maxStack"]
+        co_price, _ = parse_price(signs, max_stack, c.get("slotSize"), shulker_size(c["item"], max_stack))
+        if co_price is not None:
+            co_variant = c.get("variant", "")
+            out.append({"key": f"{c['item']}@{co_variant}" if co_variant else c["item"],
+                        "item": c["item"], "variant": co_variant, "count": c["count"],
+                        "maxStack": max_stack, "price": co_price})
+    return out
 
 
 def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict, *, empty: bool = False

@@ -93,6 +93,8 @@ final class SignHintPanel extends AbstractWidget {
     private String signature = "";
     private Map<PriceStats.Window, PriceStats.Trend> lastStats;
     private SignOfferParser.Offer offer;
+    /** Табличка сдаёт в аренду: цену продажи не предлагаем и не дописываем. */
+    private boolean rental;
     private SignLint.Parts parts;
     private List<ItemNameIndex.Match> matches = List.of();
     private String key;
@@ -161,6 +163,7 @@ final class SignHintPanel extends AbstractWidget {
         barrel = mc.level == null ? null : BarrelMemory.get(mc.level, barrelPos);
 
         offer = SignOfferParser.parse(lines);
+        rental = SignOfferParser.isRental(lines);
         parts = SignLint.parts(lines, offer, player);
 
         // товар: по названию; если названия ещё нет — по содержимому бочки
@@ -271,7 +274,7 @@ final class SignHintPanel extends AbstractWidget {
         boolean anyBlank = Arrays.stream(messages).anyMatch(String::isBlank);
         fillUseful = fillUseful(blank, barrel != null || key != null && confident,
                 parts.name().isEmpty() && key != null && messages[0].isBlank(),
-                offer == null && quote != null && (barrel == null || barrel.key().equals(key)),
+                offer == null && !rental && quote != null && (barrel == null || barrel.key().equals(key)),
                 parts.nickLine() < 0 && anyBlank);
     }
 
@@ -329,7 +332,7 @@ final class SignHintPanel extends AbstractWidget {
             messages = sign.ppltrades$getMessages();
         }
 
-        if (quote != null && (barrel == null || barrel.key().equals(key))) {
+        if (quote != null && !rental && (barrel == null || barrel.key().equals(key))) {
             String priceText = PriceAdvisor.signLine(quote, maxStack);
             if (offer != null) {
                 String line = messages[offer.line()];
