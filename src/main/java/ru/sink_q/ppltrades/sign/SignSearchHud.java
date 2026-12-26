@@ -25,10 +25,12 @@ final class SignSearchHud {
                      KeyMapping throughBlocks, KeyMapping highlights, KeyMapping clear, KeyMapping targetClear,
                      KeyMapping nextTarget, SignSearchSession.Navigation navigation, boolean searchActive,
                      int number, int total, PpltradesConfig config) {
-        if (navigation != null) {
+        boolean showNavigation = config.signSearchNavigationHud && navigation != null;
+        if (showNavigation) {
             drawNavigation(graphics, font, navigation, number, total);
         }
-        int y = summary == null ? MARGIN : drawSummary(graphics, font, summary, navigation != null) + 3;
+        if (!config.signSearchResultsHud) return;
+        int y = summary == null ? MARGIN : drawSummary(graphics, font, summary, showNavigation) + 3;
         int spacing = Math.round(font.lineHeight * HINT_SCALE) + 2;
         if (searchActive && (total > 1 || total == 1 && number == 0) && !nextTarget.isUnbound()) {
             drawHint(graphics, font, nextTarget, "\\", y, TradeScreenTheme.ACCENT_TEXT);

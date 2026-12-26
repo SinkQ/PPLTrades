@@ -54,8 +54,12 @@ public final class BarrelCollector {
     private static PendingMapPreview pendingMapPreview;
 
     record Pending(ChestMenu menu, BlockPos barrelPos, Level level) {
+        boolean stillOpen(AbstractContainerMenu current, Level currentLevel) {
+            return menu == current && level == currentLevel;
+        }
+
         boolean matches(AbstractContainerMenu current, Level currentLevel, int menuId) {
-            return menu == current && level == currentLevel && menu.containerId == menuId;
+            return stillOpen(current, currentLevel) && menu.containerId == menuId;
         }
     }
 
@@ -88,8 +92,13 @@ public final class BarrelCollector {
         if (!(screen instanceof ContainerScreen containerScreen)
                 || containerScreen.getMenu().getType() != MenuType.GENERIC_9x3
                 || mc.level == null) {
-            pending = null;
-            pendingMapPreview = null;
+            // ReplayMod may initialize an auxiliary screen before the full contents packet.
+            // The player's live menu, not screen initialization, determines whether it closed.
+            var current = mc.player == null ? null : mc.player.containerMenu;
+            if (pending != null && !pending.stillOpen(current, mc.level)) pending = null;
+            if (pendingMapPreview != null && (pendingMapPreview.menu() != current || pendingMapPreview.level() != mc.level)) {
+                pendingMapPreview = null;
+            }
             return;
         }
         ChestMenu menu = containerScreen.getMenu();
@@ -107,8 +116,7 @@ public final class BarrelCollector {
     public static void tick(Minecraft mc) {
         retryMapPreviews(mc);
         tickWatched(mc);
-        if (pending != null && (mc.player == null || mc.player.containerMenu != pending.menu()
-                || mc.level != pending.level())) {
+        if (pending != null && (mc.player == null || !pending.stillOpen(mc.player.containerMenu, mc.level))) {
             pending = null;
         }
     }

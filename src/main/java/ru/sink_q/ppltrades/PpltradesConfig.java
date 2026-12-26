@@ -110,6 +110,8 @@ public final class PpltradesConfig {
     public SearchCommandHandler searchCommandHandler = SearchCommandHandler.AUTO;
     public boolean signSearchClassicMode = false;
     public TargetSort signSearchSort = TargetSort.PRICE;
+    public boolean signSearchNavigationHud = true;
+    public boolean signSearchResultsHud = true;
     public boolean signSearchKeyHints = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;

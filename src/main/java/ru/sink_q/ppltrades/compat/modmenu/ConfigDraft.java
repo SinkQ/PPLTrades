@@ -96,6 +96,8 @@ final class ConfigDraft {
             toggle(Tab.SIGNS, "", "classic_search", c -> c.signSearchClassicMode, (c, v) -> c.signSearchClassicMode = v),
             choice(Tab.SIGNS, "", "target_sort", "target_sort", TargetSort.values(),
                     c -> c.signSearchSort, (c, v) -> c.signSearchSort = v),
+            toggle(Tab.SIGNS, "", "search_navigation_hud", c -> c.signSearchNavigationHud, (c, v) -> c.signSearchNavigationHud = v),
+            toggle(Tab.SIGNS, "", "search_results_hud", c -> c.signSearchResultsHud, (c, v) -> c.signSearchResultsHud = v),
             toggle(Tab.SIGNS, "", "search_key_hints", c -> c.signSearchKeyHints, (c, v) -> c.signSearchKeyHints = v),
             toggle(Tab.SIGNS, "", "category_beam", c -> c.signSearchCategoryBeam, (c, v) -> c.signSearchCategoryBeam = v),
             toggle(Tab.SIGNS, "", "category_beam_sound", c -> c.signSearchCategoryBeamSound,

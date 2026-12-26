@@ -97,6 +97,9 @@ public final class ObservationPipelineTest {
         ChestMenu other = ChestMenu.threeRows(12, inventory);
         incoming.initializeContents(0, java.util.Collections.nCopies(incoming.slots.size(), ItemStack.EMPTY), ItemStack.EMPTY);
         var waiting = new BarrelCollector.Pending(incoming, new BlockPos(28, 3, -43), null);
+        check(waiting.stillOpen(incoming, null) && !waiting.stillOpen(other, null)
+                        && !waiting.stillOpen(null, null),
+                "Auxiliary screen init must preserve only the original open menu, not a reused ID");
         check(incoming.getStateId() == 0 && waiting.matches(incoming, null, 12),
                 "The full initial packet must trigger capture even with state ID zero");
         check(!waiting.matches(incoming, null, 13) && !waiting.matches(other, null, 12)
