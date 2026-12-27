@@ -545,7 +545,8 @@ public final class PriceApi {
             String[] pinned = {null};
             JsonObject result = ListingPages.load(key, 3, maxLots, cursor -> {
                 String path = cursor == null ? basePath : basePath + "&cursor=" + query(cursor);
-                var response = send(pinned[0], base -> request(base, path).GET().build());
+                Function<String, HttpRequest> req = base -> request(base, path).GET().build();
+                var response = pinned[0] == null ? send(null, req, true) : send(pinned[0], req);
                 if (response.http().statusCode() != 200) {
                     return null;
                 }
@@ -1587,14 +1588,20 @@ public final class PriceApi {
     }
 
     private static HttpResponse<String> get(String path) throws Exception {
-        return send(null, base -> request(base, path).GET().build()).http();
+        return send(null, base -> request(base, path).GET().build(), true).http();
     }
 
     /** Запрос через ApiTransport (зеркала, прокси); при полной недоступности — подсказка игроку. */
     private static ApiTransport.Response send(String pinnedBase,
             java.util.function.Function<String, HttpRequest> request) throws java.io.IOException, InterruptedException {
+        return send(pinnedBase, request, false);
+    }
+
+    private static ApiTransport.Response send(String pinnedBase, Function<String, HttpRequest> request, boolean publicRead)
+            throws IOException, InterruptedException {
         try {
-            ApiTransport.Response response = ApiTransport.send(pinnedBase, request);
+            ApiTransport.Response response = publicRead && pinnedBase == null
+                    ? ApiTransport.sendPublicRead(request) : ApiTransport.send(pinnedBase, request);
             if (unreachableNotified) {
                 notifyRestored();
             }

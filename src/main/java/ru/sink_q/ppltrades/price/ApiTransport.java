@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -23,7 +24,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 /**
  * Сетевой слой для бэкенда цен, рассчитанный на нестабильный доступ к Cloudflare.
@@ -44,6 +48,12 @@ final class ApiTransport {
     // через VPN/прокси (особенно XHTTP/Reality) новый туннель иногда открывается 10+ секунд
     private static final Duration PROXY_CONNECT_TIMEOUT = Duration.ofSeconds(20);
     private static final long PROXY_REDETECT_MS = 60_000;
+    private static final long QUOTA_COOLDOWN_NS = TimeUnit.MINUTES.toNanos(5);
+    private static final int QUOTA_HEADING_SCAN_CHARS = 32 * 1024;
+    // Cloudflare's own 1xxx error heading (not an arbitrary occurrence of "1027" in a page).
+    private static final Pattern QUOTA_HEADING = Pattern.compile(
+            "(?i)<(?:h1|title)\\b[^<>]*>\\s*(?:<span\\b[^<>]*>\\s*)?error"
+                    + "(?:\\s*</span>\\s*|\\s+)(?:<span\\b[^<>]*>\\s*)?1027(?=\\s|<|:|\\|)");
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
     private static final URI MOJANG_JOIN = URI.create("https://sessionserver.mojang.com/session/minecraft/join");
 
@@ -59,6 +69,7 @@ final class ApiTransport {
     }
 
     private record PreferredRoute(List<String> bases, List<Route> routes, String base, Route route) {}
+    private record QuotaCooldown(List<String> bases, long retryAtNs) {}
 
     /** Последний ответивший адрес и маршрут вместе с порядком маршрутов, при котором он был выбран. */
     private record LastRoute(String base, Route route, List<Route> order) {}
@@ -68,6 +79,7 @@ final class ApiTransport {
     private static InetSocketAddress detectedProxy;
     private static volatile long proxyDetectedAt;
     private static volatile PreferredRoute preferredRoute;
+    private static final AtomicReference<QuotaCooldown> quotaCooldown = new AtomicReference<>();
     private static volatile LastRoute lastRoute = new LastRoute(null, null, List.of());
 
     private ApiTransport() {
@@ -127,6 +139,7 @@ final class ApiTransport {
 
     static void resetRoutes() {
         preferredRoute = null;
+        quotaCooldown.set(null);
         lastRoute = new LastRoute(null, null, List.of());
         proxyDetectedAt = 0;
     }
@@ -136,7 +149,23 @@ final class ApiTransport {
      * @throws IOException если ни один вариант не ответил
      */
     static Response send(String pinnedBase, Function<String, HttpRequest> request) throws IOException, InterruptedException {
-        Answer<String> answer = send(pinnedBase, request, limitedHandler(), false);
+        return send(pinnedBase, request, false, System::nanoTime, HttpClient::send);
+    }
+
+    /** Opt in only for independent public market reads, not auth handshakes or backend-bound state. */
+    static Response sendPublicRead(Function<String, HttpRequest> request) throws IOException, InterruptedException {
+        return send(null, request, true, System::nanoTime, HttpClient::send);
+    }
+
+    @FunctionalInterface
+    interface Exchange<T> {
+        HttpResponse<T> send(HttpClient client, HttpRequest request, HttpResponse.BodyHandler<T> handler)
+                throws IOException, InterruptedException;
+    }
+
+    static Response send(String pinnedBase, Function<String, HttpRequest> request, boolean publicRead,
+            LongSupplier clock, Exchange<String> exchange) throws IOException, InterruptedException {
+        Answer<String> answer = send(pinnedBase, request, limitedHandler(), false, publicRead, clock, exchange);
         return new Response(answer.base(), answer.http());
     }
 
@@ -147,11 +176,12 @@ final class ApiTransport {
      */
     static HttpResponse<byte[]> sendBytes(String pinnedBase, Function<String, HttpRequest> request, int maxBytes)
             throws IOException, InterruptedException {
-        return send(pinnedBase, request, bytesHandler(maxBytes), true).http();
+        return send(pinnedBase, request, bytesHandler(maxBytes), true, false, System::nanoTime, HttpClient::send).http();
     }
 
     private static <T> Answer<T> send(String pinnedBase, Function<String, HttpRequest> request,
-            HttpResponse.BodyHandler<T> handler, boolean quiet) throws IOException, InterruptedException {
+            HttpResponse.BodyHandler<T> handler, boolean quiet, boolean publicRead, LongSupplier clock,
+            Exchange<T> exchange) throws IOException, InterruptedException {
         List<Map.Entry<String, Route>> attempts = new ArrayList<>();
         List<String> bases = baseUrls();
         List<Route> routes = bases.isEmpty() ? List.of() : routes();
@@ -170,33 +200,70 @@ final class ApiTransport {
                 attempts.addFirst(preferredAttempt);
             }
         }
+        String primary = bases.isEmpty() ? "" : bases.getFirst();
+        List<String> builtins = PpltradesConfig.builtinMirrorsFor(primary);
+        boolean quotaEligible = publicRead && pinnedBase == null && !builtins.isEmpty();
+        String mirror = quotaEligible ? builtins.getFirst() : null;
+        QuotaCooldown cooldown = quotaEligible ? quotaCooldown.get() : null;
+        boolean cooling = cooldown != null && bases.equals(cooldown.bases()) && clock.getAsLong() - cooldown.retryAtNs() < 0;
+        if (cooling) {
+            // Same-origin proxy preference survives the stable sort. Primary is a last resort if mirrors fail.
+            attempts.sort(Comparator.comparingInt(a -> mirror.equals(a.getKey()) ? 0 : primary.equals(a.getKey()) ? 2 : 1));
+        } else if (cooldown != null && bases.equals(cooldown.bases())) {
+            preferBase(attempts, primary);
+            if (quotaCooldown.compareAndSet(cooldown, null)) cooldown = null;
+        }
         IOException last = null;
         Answer<T> gatewayError = null;
+        Answer<T> quotaError = null;
         List<String> errors = new ArrayList<>();
-        for (Map.Entry<String, Route> attempt : attempts) {
+        for (int i = 0; i < attempts.size();) {
+            var attempt = attempts.get(i++);
             String base = attempt.getKey();
             Route route = attempt.getValue();
             try {
                 HttpRequest built = request.apply(base);
+                if (quotaEligible && !isAnonymousRead(base, built)) {
+                    throw new IllegalArgumentException("Public quota failover requires an anonymous, same-origin GET or HEAD");
+                }
                 HttpResponse<T> response;
                 try {
-                    response = client(route).send(built, handler);
+                    response = exchange.send(client(route), built, handler);
                 } catch (java.net.http.HttpTimeoutException slow) {
                     if (route.proxy() == null) {
                         throw slow;
                     }
                     // медленный туннель через прокси: один повтор на новом соединении, прежде чем сдаться
-                    response = client(route).send(request.apply(base), handler);
+                    response = exchange.send(client(route), quotaEligible ? built : request.apply(base), handler);
                 }
                 if (response.statusCode() >= 300 && response.statusCode() < 400) {
                     throw new IOException("Перенаправление сервиса цен не разрешено");
+                }
+                if (!quiet && !builtins.isEmpty() && primary.equals(base) && sameOrigin(base, built.uri())
+                        && isCloudflareQuota(response)) {
+                    var error = new Answer<>(base, response);
+                    // This is a response, not an ambiguous network failure; never retry a private request on it.
+                    if (!quotaEligible) return error;
+                    quotaError = error;
+                    if (!cooling && quotaCooldown.compareAndSet(cooldown,
+                            new QuotaCooldown(bases, clock.getAsLong() + QUOTA_COOLDOWN_NS))) {
+                        Ppltrades.LOGGER.info("Cloudflare 1027 at {}; public reads prefer {} for 5 minutes", primary, mirror);
+                    }
+                    var remaining = attempts.subList(i, attempts.size());
+                    remaining.removeIf(next -> primary.equals(next.getKey()));
+                    preferBase(remaining, mirror);
+                    continue;
                 }
                 if (!quiet && pinnedBase == null && canRetryGateway(built, response)) {
                     if (gatewayError == null) gatewayError = new Answer<>(base, response);
                     continue;
                 }
-                if (quiet) {
+                if (quiet || quotaError != null || cooling && !primary.equals(base)) {
+                    // A quota-routed result must not influence the route used by auth or other operations.
                     return new Answer<>(base, response);
+                }
+                if (cooling && response.statusCode() >= 200 && response.statusCode() < 300) {
+                    quotaCooldown.compareAndSet(cooldown, null);
                 }
                 LastRoute previous = lastRoute;
                 if (!base.equals(previous.base()) || !route.equals(previous.route())) {
@@ -215,12 +282,46 @@ final class ApiTransport {
         if (quiet) {
             throw last != null ? last : new IOException("нет адресов сервера цен");
         }
+        if (quotaError != null) return quotaError;
         if (gatewayError != null) return gatewayError;
         // все варианты в лог: иначе видна только последняя ошибка (обычно "напрямую"), а причина
         // отказа прокси теряется
         Ppltrades.LOGGER.warn("Сервер цен недоступен ни одним способом:\n  {}", String.join("\n  ", errors));
         proxyDetectedAt = 0; // при следующей попытке заново определим системный прокси (VPN могли включить)
         throw last != null ? last : new IOException("нет адресов сервера цен");
+    }
+
+    private static void preferBase(List<Map.Entry<String, Route>> attempts, String base) {
+        attempts.sort(Comparator.comparing(a -> !base.equals(a.getKey())));
+    }
+
+    private static boolean sameOrigin(String base, URI uri) {
+        URI origin = URI.create(base);
+        return origin.getScheme().equalsIgnoreCase(uri.getScheme())
+                && origin.getHost().equalsIgnoreCase(uri.getHost())
+                && origin.getPort() == uri.getPort() && uri.getRawUserInfo() == null;
+    }
+
+    private static boolean isAnonymousRead(String base, HttpRequest request) {
+        return (request.method().equals("GET") || request.method().equals("HEAD")) && request.bodyPublisher().isEmpty()
+                && sameOrigin(base, request.uri())
+                && List.of("Authorization", "Proxy-Authorization", "Cookie", "Cookie2").stream()
+                        .noneMatch(header -> request.headers().firstValue(header).isPresent());
+    }
+
+    private static boolean isCloudflareQuota(HttpResponse<?> response) {
+        int status = response.statusCode();
+        var headers = response.headers();
+        if (status < 400 || status >= 600 || !(response.body() instanceof String body)
+                || headers.firstValue("CF-Ray").filter(ray -> !ray.isBlank()).isEmpty()
+                || headers.firstValue("Server").filter("cloudflare"::equalsIgnoreCase).isEmpty()
+                || headers.firstValue("CF-Mitigated").filter("challenge"::equalsIgnoreCase).isPresent()) return false;
+        return switch (headers.firstValue("Content-Type").orElse("").split(";", 2)[0].strip().toLowerCase(Locale.ROOT)) {
+            case "text/html" -> QUOTA_HEADING.matcher(body)
+                    .region(0, Math.min(body.length(), QUOTA_HEADING_SCAN_CHARS)).find();
+            case "text/plain" -> body.strip().equalsIgnoreCase("error code: 1027");
+            default -> false;
+        };
     }
 
     /**

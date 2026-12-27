@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -19,6 +20,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /** Проверка разбора адресов прокси (запуск: gradlew testApiTransport, входит в gradlew test). */
@@ -63,6 +66,7 @@ public final class ApiTransportTest {
         testOfficialLoginOrigins();
         testReorderedMirrors();
         testHttpGatewayFallback();
+        testCloudflareQuotaFailover();
         testSendBytesLimit();
         testSpotPilotPinning();
         FinancialAuthTest.run();
@@ -311,6 +315,175 @@ public final class ApiTransportTest {
             config.proxy = oldProxy;
             config.mirrorUrls = oldMirrors;
         }
+    }
+
+    private record EdgeReply(int status, String type, String body, boolean cloudflare) {}
+
+    private static void testCloudflareQuotaFailover() throws Exception {
+        var config = PpltradesConfig.get();
+        String oldApi = config.apiUrl;
+        String oldProxy = config.proxy;
+        List<String> oldMirrors = config.mirrorUrls;
+        String primary = PpltradesConfig.DEFAULT_API_URL;
+        String mirror = PpltradesConfig.BUILTIN_MIRROR_URLS.getFirst();
+        String custom = "https://configured.example.org";
+        var quota = new EdgeReply(429, "text/html; charset=UTF-8",
+                "<h1><span class=\"cf-error-type\">Error</span>\n"
+                        + "<span class=\"cf-error-code\">1027</span></h1>", true);
+        var ok = new EdgeReply(200, "application/json", "{}", false);
+        var unavailable = new EdgeReply(503, "application/json", "{}", false);
+        var primaryReply = new AtomicReference<>(quota);
+        var mirrorReply = new AtomicReference<>(ok);
+        var customReply = new AtomicReference<>(ok);
+        var clock = new AtomicLong();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            var reply = switch (exchange.getRequestURI().getPath()) {
+                case "/primary" -> primaryReply.get();
+                case "/builtin" -> mirrorReply.get();
+                default -> customReply.get();
+            };
+            byte[] body = reply.body().getBytes(StandardCharsets.UTF_8);
+            try (exchange) {
+                var headers = exchange.getResponseHeaders();
+                headers.set("Content-Type", reply.type());
+                if (reply.cloudflare()) {
+                    headers.set("Server", "cloudflare");
+                    headers.set("CF-Ray", "aabbccddeeff1027-FRA");
+                }
+                exchange.sendResponseHeaders(reply.status(), body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try (var fixture = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).build()) {
+            config.apiUrl = primary;
+            config.proxy = "none";
+            config.mirrorUrls = List.of(custom);
+            ApiTransport.resetRoutes();
+            String loopback = "http://127.0.0.1:" + server.getAddress().getPort();
+            List<String> hits = new ArrayList<>();
+            ApiTransport.Exchange<String> exchange = (client, req, handler) -> {
+                String origin = req.uri().getScheme() + "://" + req.uri().getRawAuthority();
+                hits.add(origin);
+                String path = origin.equals(primary) ? "/primary" : origin.equals(mirror) ? "/builtin" : "/custom";
+                return fixture.send(HttpRequest.newBuilder(URI.create(loopback + path)).build(), handler);
+            };
+            Function<String, HttpRequest> read = base -> HttpRequest.newBuilder(URI.create(base + "/v1/prices")).GET().build();
+
+            var response = ApiTransport.send(null, read, true, clock::get, exchange);
+            if (!mirror.equals(response.base())) throw new AssertionError("Quota did not reach the trusted built-in mirror");
+            expectHits(hits, primary, mirror);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, mirror);
+            if (!ApiTransport.siteLoginBases().equals(List.of(primary, mirror))) {
+                throw new AssertionError("Quota routing changed the preferred login origin");
+            }
+
+            primaryReply.set(new EdgeReply(403, quota.type(), quota.body(), true));
+            for (var operation : List.<Function<String, HttpRequest>>of(
+                    base -> HttpRequest.newBuilder(URI.create(base + "/v1/auth/challenge")).GET().build(),
+                    base -> HttpRequest.newBuilder(URI.create(base + "/v2/observation-window"))
+                            .header("Authorization", "Bearer fixture").GET().build(),
+                    base -> HttpRequest.newBuilder(URI.create(base + "/v2/reports"))
+                            .header("Authorization", "Bearer fixture").POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                    base -> HttpRequest.newBuilder(URI.create(base + "/v1/comments")).header("Cookie", "session=fixture").GET().build())) {
+                if (ApiTransport.send(null, operation, false, clock::get, exchange).http().statusCode() != 403
+                        || ApiTransport.send(primary, operation, false, clock::get, exchange).http().statusCode() != 403) {
+                    throw new AssertionError("A private/pinned operation should receive its original quota response");
+                }
+                expectHits(hits, primary, primary);
+            }
+            for (var invalid : List.<Function<String, HttpRequest>>of(
+                    base -> HttpRequest.newBuilder(URI.create(base)).header("Authorization", "Bearer fixture").build(),
+                    base -> HttpRequest.newBuilder(URI.create(base)).header("Cookie", "session=fixture").build(),
+                    base -> HttpRequest.newBuilder(URI.create(base)).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    base -> HttpRequest.newBuilder(URI.create("https://wrong.example/v1/prices")).build())) {
+                try {
+                    ApiTransport.send(null, invalid, true, clock::get, exchange);
+                    throw new AssertionError("Invalid public request sent");
+                } catch (IllegalArgumentException expected) {
+                    expectHits(hits);
+                }
+            }
+
+            // Existing configured mirrors still participate if the built-in mirror fails.
+            mirrorReply.set(unavailable);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, mirror, custom);
+            customReply.set(unavailable);
+            response = ApiTransport.send(null, read, true, clock::get, exchange);
+            if (!primary.equals(response.base()) || response.http().statusCode() != 403) {
+                throw new AssertionError("An all-mirror outage lost the primary's quota response");
+            }
+            expectHits(hits, mirror, custom, primary);
+
+            // A live quota response near the end of cooloff must not postpone recovery.
+            clock.set(TimeUnit.MINUTES.toNanos(5) - 1);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, mirror, custom, primary);
+            clock.incrementAndGet();
+            primaryReply.set(ok);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary);
+
+            mirrorReply.set(ok);
+            customReply.set(ok);
+            for (EdgeReply ordinary : List.of(
+                    new EdgeReply(429, "text/html", "<h1>Error 1015</h1><p>Try again after 1027 seconds.</p>", true),
+                    new EdgeReply(429, "text/plain", "error code: 1027", false),
+                    new EdgeReply(403, "application/json", "{\"detail\":\"Error 1027\"}", true))) {
+                primaryReply.set(ordinary);
+                if (ApiTransport.send(null, read, true, clock::get, exchange).http().statusCode() != ordinary.status()) {
+                    throw new AssertionError("An ordinary denial/rate limit should be returned to the caller");
+                }
+                expectHits(hits, primary);
+            }
+
+            primaryReply.set(new EdgeReply(503, "text/plain", "error code: 1027\n", true));
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary, mirror);
+            clock.addAndGet(TimeUnit.MINUTES.toNanos(5));
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary, mirror);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, mirror);
+            ApiTransport.resetRoutes();
+            primaryReply.set(ok);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary);
+
+            // Quota is origin-wide: don't repeat it over the second route to the primary.
+            config.proxy = "http://127.0.0.1:1";
+            primaryReply.set(quota);
+            ApiTransport.send(null, read, true, clock::get, exchange);
+            expectHits(hits, primary, mirror);
+            config.proxy = "none";
+
+            // Even the exact response cannot enable quota routing on a custom primary.
+            config.apiUrl = custom;
+            config.mirrorUrls = List.of();
+            customReply.set(quota);
+            if (ApiTransport.send(null, read, true, clock::get, exchange).http().statusCode() != 429) {
+                throw new AssertionError("Custom primary response changed");
+            }
+            expectHits(hits, custom);
+        } finally {
+            server.stop(0);
+            config.apiUrl = oldApi;
+            config.proxy = oldProxy;
+            config.mirrorUrls = oldMirrors;
+            ApiTransport.resetRoutes();
+        }
+    }
+
+    private static void expectHits(List<String> hits, String... expected) {
+        if (!hits.equals(List.of(expected))) {
+            throw new AssertionError("Expected requests to " + List.of(expected) + ", got " + hits);
+        }
+        hits.clear();
     }
 
     private static void testSendBytesLimit() throws Exception {
