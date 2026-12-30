@@ -21,6 +21,8 @@ import ru.sink_q.ppltrades.ItemPickerCatalog.Category;
 import ru.sink_q.ppltrades.ItemPickerCatalog.Entry;
 import ru.sink_q.ppltrades.ItemPickerGallery.Art;
 import ru.sink_q.ppltrades.ItemPickerGallery.Lot;
+import ru.sink_q.ppltrades.ItemPickerGallery.MapSet;
+import ru.sink_q.ppltrades.ItemPickerGallery.TypeFilter;
 import ru.sink_q.ppltrades.ItemPickerLayout.Gallery;
 import ru.sink_q.ppltrades.ItemPickerLayout.Grid;
 import ru.sink_q.ppltrades.ItemPickerLayout.Rect;
@@ -35,6 +37,7 @@ import ru.sink_q.ppltrades.sign.SignSearchWorld;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -56,6 +59,7 @@ public final class ItemPickerScreen extends Screen {
     private static final int ICON_SIZE = 11;
     private static final int ICON_STEP = 4;
     private static final int LABEL_INSET = 26;
+    private static final int SINGLE_ICON_LABEL_INSET = 20;
 
     private static String lastQuery = "";
     private static boolean lastPricedOnly;
@@ -66,8 +70,10 @@ public final class ItemPickerScreen extends Screen {
     private List<Entry> catalog;
     private List<Entry> shown = List.of();
     private List<ItemStack> recent = List.of();
+    private List<ItemStack> favorites = List.of();
     private Map<Category, List<ItemStack>> icons;
     private Set<String> priceKeys = Set.of();
+    private Set<String> favoriteItems = Set.of();
 
     private ItemPickerLayout layout;
     private TradeEditBox search;
@@ -84,10 +90,13 @@ public final class ItemPickerScreen extends Screen {
     private final ItemStack barrelIcon = new ItemStack(Items.BARREL);
     private final ItemStack settingsIcon = new ItemStack(Items.COMPARATOR);
     private final ItemStack mapIcon = new ItemStack(Items.FILLED_MAP);
+    private final ItemStack favoriteIcon = new ItemStack(Items.NETHER_STAR);
     private final GalleryTextures galleryTextures = new GalleryTextures();
     private final Map<String, Lot> galleryLots = new LinkedHashMap<>();
     private List<Art> galleryArts = List.of();
     private List<Art> galleryShown = List.of();
+    private TypeFilter galleryTypeFilter = TypeFilter.ALL;
+    private final List<PickerButton> galleryFilters = new ArrayList<>();
     private String galleryCursor;
     private int galleryPages;
     /** Хотя бы одна страница получена. */
@@ -127,6 +136,8 @@ public final class ItemPickerScreen extends Screen {
         }
         recent = HISTORY.items(registryContext());
         priceKeys = PriceApi.priceKeys();
+        favoriteItems = Set.copyOf(PpltradesConfig.get().favoriteItems);
+        favorites = favoriteStacks(PpltradesConfig.get().favoriteItems);
         refilter(false);
 
         Component closeLabel = Component.translatable("ppltrades.config.close");
@@ -171,6 +182,25 @@ public final class ItemPickerScreen extends Screen {
             refilter(true);
         });
         price.setTooltip(Tooltip.create(text("filter.tooltip")));
+        galleryFilters.clear();
+        Rect bar = layout.price();
+        int left = bar.x();
+        for (TypeFilter type : TypeFilter.values()) {
+            Component label = text("gallery.filter." + type.name().toLowerCase(java.util.Locale.ROOT));
+            int right = switch (type) {
+                case ALL -> bar.x() + bar.width() / 4;
+                case SINGLES -> bar.x() + bar.width() * 2 / 3;
+                case SETS -> bar.right() + 2;
+            };
+            var filter = addButton(new Rect(left, bar.y(), right - left - 2, bar.height()),
+                    label, Control.FILTER, null, () -> {
+                        galleryTypeFilter = type;
+                        refilter(true);
+                    });
+            if (font.width(label) > filter.getWidth() - 4) filter.setTooltip(Tooltip.create(label));
+            galleryFilters.add(filter);
+            left = right;
+        }
         updateModeControls();
 
         toggle = layout.compact()
@@ -211,7 +241,8 @@ public final class ItemPickerScreen extends Screen {
     /** В «Галерее» фильтр цен не нужен, а поиск идёт по названиям артов. */
     private void updateModeControls() {
         boolean gallery = gallery();
-        price.active = !gallery;
+        price.visible = !gallery && !categoryMenuOpen;
+        for (var filter : galleryFilters) filter.visible = gallery && !categoryMenuOpen;
         search.setHint(text(gallery ? "gallery.search" : "search").copy().withColor(MUTED));
         if (gallery && !galleryLoaded) {
             requestGallery(true);
@@ -226,7 +257,8 @@ public final class ItemPickerScreen extends Screen {
         categoryMenuOpen = open;
         search.visible = !open;
         clear.visible = !open;
-        price.visible = !open;
+        price.visible = !open && !gallery();
+        for (var filter : galleryFilters) filter.visible = !open && gallery();
         toggle.visible = !open;
         for (PickerButton button : categoryButtons) {
             button.visible = open;
@@ -253,7 +285,7 @@ public final class ItemPickerScreen extends Screen {
                     Set<Item> listed = creative.stream().map(ItemStack::getItem).collect(Collectors.toSet());
                     availableItems()
                             .filter(item -> item.isEnabled(features) && !listed.contains(item))
-                            .filter(item -> !"minecraft".equals(BuiltInRegistries.ITEM.getKey(item).getNamespace()))
+                            .filter(ItemPickerCatalog::includeSupplementalSearchItem)
                             .map(Item::getDefaultInstance).forEach(stacks::add);
                     return ItemPickerCatalog.entries(stacks);
                 }
@@ -345,7 +377,8 @@ public final class ItemPickerScreen extends Screen {
 
     private void refilter(boolean resetScroll) {
         if (gallery()) {
-            galleryShown = ItemPickerGallery.filter(galleryArts, lastQuery, text("gallery.untitled").getString());
+            galleryShown = ItemPickerGallery.filter(galleryArts, lastQuery,
+                    text("gallery.untitled").getString(), galleryTypeFilter);
             count = Component.translatable("ppltrades.picker.subtitle", galleryShown.size(), galleryArts.size());
         } else {
             shown = ItemPickerCatalog.filter(catalog, category, lastQuery, lastPricedOnly, priceKeys);
@@ -521,17 +554,44 @@ public final class ItemPickerScreen extends Screen {
         y += font.lineHeight + 1;
         g.text(font, fit(artPrice(art), textWidth), textX, y, ACCENT_TEXT, false);
         y += font.lineHeight + 1;
-        g.text(font, fit(Component.translatable("ppltrades.picker.gallery.lots", art.lots()), textWidth),
-                textX, y, MUTED, false);
+        Component detail = art.mapSet() == null
+                ? Component.translatable("ppltrades.picker.gallery.lots", art.lots()) : artSetSummary(art.mapSet());
+        g.text(font, fit(detail, textWidth), textX, y, art.mapSet() == null ? MUTED : ACCENT_TEXT, false);
+        if (art.mapSet() != null) {
+            Component badge = text("gallery.set.badge");
+            int badgeWidth = Math.min(size - 4, font.width(badge) + 8);
+            int badgeHeight = Math.min(size - 4, font.lineHeight + 4);
+            int badgeX = imageX + 2;
+            int badgeY = imageY + 2;
+            surface(g, badgeX, badgeY, badgeWidth, badgeHeight, 0xE61B2F2B, ACCENT);
+            String label = fit(badge, badgeWidth - 6);
+            g.text(font, label, badgeX + (badgeWidth - font.width(label)) / 2,
+                    badgeY + (badgeHeight - font.lineHeight) / 2, ACCENT_TEXT, false);
+        }
     }
 
     private Component artTitle(Art art) {
         return art.title() == null ? text("gallery.untitled") : Component.literal(art.title());
     }
 
-    private static Component artPrice(Art art) {
+    private Component artPrice(Art art) {
         Component price = PriceDisplay.withUnit(art.price(), PpltradesConfig.get().priceCurrency);
+        if (art.mapSet() != null) {
+            return text("gallery.set.price", price);
+        }
         return art.lots() > 1 ? Component.translatable("ppltrades.picker.gallery.from", price) : price;
+    }
+
+    private Component artSetSummary(MapSet mapSet) {
+        int n = mapSet.count();
+        String form = n % 100 >= 11 && n % 100 <= 14 ? "many"
+                : n % 10 == 1 ? "one" : n % 10 >= 2 && n % 10 <= 4 ? "few" : "many";
+        if (!minecraft.getLanguageManager().getSelected().equals("ru_ru")) form = n == 1 ? "one" : "many";
+        return text("gallery.set.summary." + form, mapSetKind(mapSet), n);
+    }
+
+    private Component mapSetKind(MapSet mapSet) {
+        return text("gallery.set.kind." + mapSet.kind());
     }
 
     private List<Component> artTooltip(Art art) {
@@ -540,6 +600,10 @@ public final class ItemPickerScreen extends Screen {
         lines.add(artTitle(art));
         lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.price", artPrice(art)).withColor(ACCENT_TEXT));
         lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.lots", art.lots()).withColor(MUTED));
+        if (art.mapSet() != null) {
+            lines.add(text("gallery.set.tooltip.kind", mapSetKind(art.mapSet())).copy().withColor(ACCENT_TEXT));
+            lines.add(text("gallery.set.tooltip.count", art.mapSet().count()).copy().withColor(MUTED));
+        }
         if (lot.seller() != null) {
             lines.add(Component.translatable("ppltrades.picker.gallery.tooltip.seller", lot.seller()).withColor(MUTED));
         }
@@ -613,7 +677,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private Results results(int offset) {
-        return layout.positionResults(recent.size(), shown.size(), font.lineHeight, headingHeight, offset);
+        return layout.positionResults(recent.size(), favorites.size(), shown.size(), font.lineHeight, headingHeight, offset);
     }
 
     @Override
@@ -657,7 +721,17 @@ public final class ItemPickerScreen extends Screen {
             g.text(font, text("recent.empty"), x, position.history().y(), MUTED, false);
         } else {
             drawGrid(g, position.history(), clip, recent::get,
-                    i -> hasPrice(ItemVariants.priceKey(recent.get(i))), mouseX, mouseY);
+                    i -> hasPrice(ItemVariants.priceKey(recent.get(i))),
+                    i -> isFavorite(recent.get(i)), mouseX, mouseY);
+        }
+
+        g.text(font, text("favorites"), x, position.favoritesTitleY(), TEXT, false);
+        if (favorites.isEmpty()) {
+            g.text(font, text("favorites.empty"), x, position.favorites().y(), MUTED, false);
+        } else {
+            drawGrid(g, position.favorites(), clip, favorites::get,
+                    i -> hasPrice(ItemVariants.priceKey(favorites.get(i))),
+                    i -> isFavorite(favorites.get(i)), mouseX, mouseY);
         }
 
         drawHeading(g, x, position.categoryTitleY());
@@ -665,7 +739,8 @@ public final class ItemPickerScreen extends Screen {
             g.text(font, text("empty"), x, position.items().y(), MUTED, false);
         } else {
             drawGrid(g, position.items(), clip, i -> shown.get(i).stack(),
-                    i -> shown.get(i).hasPrice(priceKeys), mouseX, mouseY);
+                    i -> shown.get(i).hasPrice(priceKeys),
+                    i -> isFavorite(shown.get(i).stack()), mouseX, mouseY);
         }
         g.disableScissor();
 
@@ -677,7 +752,10 @@ public final class ItemPickerScreen extends Screen {
         }
         ItemStack hovered = stackAt(position, mouseX, mouseY);
         if (!hovered.isEmpty()) {
-            g.setTooltipForNextFrame(font, hovered, mouseX, mouseY);
+            List<Component> tooltip = new ArrayList<>(Screen.getTooltipFromItem(minecraft, hovered));
+            tooltip.add(text(isFavorite(hovered) ? "favorite.remove_hint" : "favorite.add_hint")
+                    .copy().withColor(MUTED));
+            g.setComponentTooltipForNextFrame(font, tooltip, mouseX, mouseY);
         }
     }
 
@@ -692,7 +770,7 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private void drawGrid(GuiGraphicsExtractor g, Grid grid, Rect clip, IntFunction<ItemStack> stackAt,
-                          IntPredicate priced, int mouseX, int mouseY) {
+                          IntPredicate priced, IntPredicate favorite, int mouseX, int mouseY) {
         int hover = grid.hit(clip, mouseX, mouseY);
         for (int i = grid.firstVisible(clip); i < grid.endVisible(clip); i++) {
             Rect cell = grid.cell(i);
@@ -700,6 +778,68 @@ public final class ItemPickerScreen extends Screen {
             boolean hasPrice = priced.test(i);
             fill(g, cell, hasPrice || hovered ? highlightFill(hasPrice, hovered) : SURFACE);
             g.item(stackAt.apply(i), cell.x() + (cell.width() - 16) / 2, cell.y() + (cell.height() - 16) / 2);
+            if (favorite.test(i)) {
+                drawFavoriteMarker(g, cell);
+            }
+        }
+    }
+
+    private void drawFavoriteMarker(GuiGraphicsExtractor g, Rect cell) {
+        g.fill(cell.right() - 9, cell.y(), cell.right(), cell.y() + 9, 0xC0101012);
+        g.pose().pushMatrix();
+        g.pose().translate(cell.right() - 9, cell.y() + 1);
+        g.pose().scale(0.5f);
+        g.item(favoriteIcon, 0, 0);
+        g.pose().popMatrix();
+    }
+
+    private boolean isFavorite(ItemStack stack) {
+        return !stack.isEmpty() && favoriteItems.contains(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+    }
+
+    private static List<ItemStack> favoriteStacks(List<String> favoriteIds) {
+        List<ItemStack> stacks = new ArrayList<>();
+        for (String id : PpltradesConfig.limitedFavoriteItems(favoriteIds)) {
+            Identifier identifier = Identifier.tryParse(id);
+            Item item = identifier == null ? null : BuiltInRegistries.ITEM.getOptional(identifier).orElse(null);
+            if (item != null) {
+                ItemStack stack = item.getDefaultInstance();
+                if (ItemPickerCatalog.allowed(stack)) {
+                    stacks.add(stack);
+                }
+            }
+        }
+        return List.copyOf(stacks);
+    }
+
+    private void toggleFavorite(ItemStack stack) {
+        String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+        List<String> next = new ArrayList<>(PpltradesConfig.limitedFavoriteItems(PpltradesConfig.get().favoriteItems));
+        boolean added = !favoriteItems.contains(id);
+        if (added && next.size() >= PpltradesConfig.MAX_FAVORITE_ITEMS) {
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text("favorite.limit", PpltradesConfig.MAX_FAVORITE_ITEMS));
+            }
+            return;
+        }
+        next.removeIf(id::equals);
+        if (added) {
+            next.add(id);
+        }
+        try {
+            PpltradesConfig updated = PpltradesConfig.applyChanges(config -> config.favoriteItems = List.copyOf(next));
+            favoriteItems = Set.copyOf(updated.favoriteItems);
+            favorites = favoriteStacks(updated.favoriteItems);
+            refilter(true);
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text(added ? "favorite.added" : "favorite.removed",
+                        stack.getHoverName()));
+            }
+        } catch (IOException failure) {
+            Ppltrades.LOGGER.error("Не удалось сохранить избранное PPLTrades", failure);
+            if (minecraft.player != null) {
+                minecraft.player.sendOverlayMessage(text("favorite.save_failed"));
+            }
         }
     }
 
@@ -715,6 +855,10 @@ public final class ItemPickerScreen extends Screen {
         int historyIndex = position.history().hit(position.clip(), x, y);
         if (historyIndex >= 0) {
             return recent.get(historyIndex);
+        }
+        int favoriteIndex = position.favorites().hit(position.clip(), x, y);
+        if (favoriteIndex >= 0) {
+            return favorites.get(favoriteIndex);
         }
         int itemIndex = position.items().hit(position.clip(), x, y);
         return itemIndex >= 0 ? shown.get(itemIndex).stack() : ItemStack.EMPTY;
@@ -748,6 +892,10 @@ public final class ItemPickerScreen extends Screen {
             return false;
         }
         var context = registryContext();
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && minecraft.hasShiftDown()) {
+            toggleFavorite(stack);
+            return true;
+        }
         if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             HISTORY.record(stack, context);
             recent = HISTORY.items(context);
@@ -851,18 +999,23 @@ public final class ItemPickerScreen extends Screen {
     }
 
     private enum Control {
-        CLOSE, CLEAR, PRICE, TOGGLE, CATEGORY, BARRELS, EXCHANGE, WALLET, SETTINGS
+        CLOSE, CLEAR, PRICE, FILTER, TOGGLE, CATEGORY, BARRELS, EXCHANGE, WALLET, SETTINGS
     }
 
     private record CategoryLabel(List<FormattedCharSequence> lines, float scale) {
     }
 
     private CategoryLabel layoutCategoryLabel(Category target, Component label, Rect bounds) {
-        int available = Math.max(1, bounds.width() - LABEL_INSET - 3);
+        int available = Math.max(1, bounds.width() - categoryLabelInset(target) - 3);
         List<FormattedCharSequence> lines = font.split(label, available);
         if (lines.size() > 2 || !wordsFit(label, available)) {
             label = target.shortLabel();
             lines = font.split(label, available);
+        }
+        if (target == Category.GALLERY
+                && (lines.size() > 2 || !wordsFit(label, available)
+                || lines.size() * font.lineHeight > bounds.height() - 2)) {
+            return new CategoryLabel(List.of(Component.literal(fit(label, available)).getVisualOrderText()), 1f);
         }
         if (lines.size() > 2 || !wordsFit(label, available) || lines.size() * font.lineHeight > bounds.height() - 2) {
             float scale = Math.min(available / (float) Math.max(1, font.width(label)),
@@ -879,6 +1032,11 @@ public final class ItemPickerScreen extends Screen {
             }
         }
         return true;
+    }
+
+    private static int categoryLabelInset(Category target) {
+        return target == Category.GALLERY
+                ? SINGLE_ICON_LABEL_INSET : LABEL_INSET;
     }
 
     private final class PickerButton extends Button {
@@ -900,10 +1058,13 @@ public final class ItemPickerScreen extends Screen {
 
         @Override
         protected void extractContents(GuiGraphicsExtractor g, int mouseX, int mouseY, float tick) {
-            boolean selected = control == Control.PRICE ? lastPricedOnly : target != null && target == category;
+            boolean selected = control == Control.PRICE ? lastPricedOnly
+                    : control == Control.FILTER ? galleryFilters.get(galleryTypeFilter.ordinal()) == this
+                    : target != null && target == category;
             ButtonStyle style = switch (control) {
                 case CLOSE -> ButtonStyle.CLOSE;
                 case CLEAR -> ButtonStyle.RESET;
+                case FILTER -> ButtonStyle.TAB;
                 case CATEGORY, TOGGLE -> ButtonStyle.NAV;
                 case PRICE, BARRELS, EXCHANGE, WALLET, SETTINGS -> ButtonStyle.STANDARD;
             };
@@ -915,6 +1076,10 @@ public final class ItemPickerScreen extends Screen {
             int y = getY() + (getHeight() - font.lineHeight + 1) / 2;
             switch (control) {
                 case CLOSE, CLEAR -> closeIcon(g, getX(), getY(), getWidth(), getHeight(), color);
+                case FILTER -> {
+                    String label = fit(getMessage(), getWidth() - 4);
+                    g.text(font, label, getX() + (getWidth() - font.width(label)) / 2, y, color, false);
+                }
                 case PRICE -> {
                     toggle(g, getX() + 6, getY() + (getHeight() - 8) / 2, selected, active);
                     g.text(font, fit(getMessage(), getWidth() - 31), getX() + 27, y, color, false);
@@ -979,7 +1144,8 @@ public final class ItemPickerScreen extends Screen {
 
             float textHeight = categoryLabel.lines().size() * font.lineHeight * categoryLabel.scale();
             g.pose().pushMatrix();
-            g.pose().translate(getX() + LABEL_INSET, getY() + Math.round((getHeight() - textHeight) / 2));
+            g.pose().translate(getX() + categoryLabelInset(target),
+                    getY() + Math.round((getHeight() - textHeight) / 2));
             g.pose().scale(categoryLabel.scale());
             int y = 0;
             for (FormattedCharSequence line : categoryLabel.lines()) {

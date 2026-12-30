@@ -12,17 +12,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class SignSearchCommandsTest {
     public static void main(String[] args) throws Exception {
-        if (new PpltradesConfig().searchCommandHandler != SearchCommandHandler.PPLTRADES) {
-            throw new AssertionError("PPLTrades must own the command by default");
+        if (new PpltradesConfig().searchCommandHandler != SearchCommandHandler.AUTO) {
+            throw new AssertionError("AUTO must own the command by default");
         }
         for (var handler : SearchCommandHandler.values()) {
-            for (boolean installed : List.of(false, true)) {
-                for (boolean registered : List.of(false, true)) {
-                    if (registered && !installed) {
-                        continue;
-                    }
-                    for (String query : List.of("", "Камень [1+]", "слово другое")) {
-                        checkCommand(handler, installed, registered, query);
+            for (boolean tradingWorld : List.of(false, true)) {
+                for (boolean installed : List.of(false, true)) {
+                    for (boolean registered : List.of(false, true)) {
+                        if (registered && !installed) {
+                            continue;
+                        }
+                        for (String query : List.of("", "Камень [1+]", "слово другое")) {
+                            checkCommand(handler, tradingWorld, installed, registered, query);
+                        }
                     }
                 }
             }
@@ -57,8 +59,8 @@ public final class SignSearchCommandsTest {
         }
     }
 
-    private static void checkCommand(SearchCommandHandler handler, boolean installed, boolean registered,
-                                     String query) throws Exception {
+    private static void checkCommand(SearchCommandHandler handler, boolean tradingWorld, boolean installed,
+                                     boolean registered, String query) throws Exception {
         CommandDispatcher<Object> dispatcher = new CommandDispatcher<>();
         List<String> own = new ArrayList<>();
         List<String> pochatok = new ArrayList<>();
@@ -77,8 +79,9 @@ public final class SignSearchCommandsTest {
         java.util.function.Predicate<String> delegate = command -> installed && SignSearchCommands.executeRegistered(
                 dispatcher, source, command, delegated::incrementAndGet, error -> { throw new AssertionError(error); });
         String input = "signsearch" + (query.isEmpty() ? "  " : "   " + query + " ");
-        boolean consumed = SignSearchCommands.route(input, handler, delegate, own::add);
-        boolean expectedPochatok = handler == SearchCommandHandler.POCHATOK && registered;
+        boolean consumed = SignSearchCommands.route(input, handler, tradingWorld, delegate, own::add);
+        boolean expectedPochatok = registered && (handler == SearchCommandHandler.POCHATOK
+                || handler == SearchCommandHandler.AUTO && !tradingWorld);
         if (!consumed || !own.equals(expectedPochatok ? List.of() : List.of(query))
                 || !pochatok.equals(expectedPochatok ? List.of(query) : List.of())
                 || delegated.get() != (expectedPochatok ? 1 : 0)) {
@@ -86,8 +89,8 @@ public final class SignSearchCommandsTest {
                     + " / " + installed + " / " + registered);
         }
         String mask = "signsearchmask (?iu)камен";
-        if (SignSearchCommands.route(mask, handler, delegate, own::add)
-                || SignSearchCommands.route("signsearch-other", handler, delegate, own::add)) {
+        if (SignSearchCommands.route(mask, handler, tradingWorld, delegate, own::add)
+                || SignSearchCommands.route("signsearch-other", handler, tradingWorld, delegate, own::add)) {
             throw new AssertionError("Intercepted a different command");
         }
         if (registered && (dispatcher.execute(mask, source) != 1 || masks.get() != 1)) {

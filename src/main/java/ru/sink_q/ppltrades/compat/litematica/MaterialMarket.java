@@ -216,6 +216,9 @@ public final class MaterialMarket {
             }
             try {
                 JsonObject listing = listingElement.getAsJsonObject();
+                if (ListingJson.isRental(listing)) {
+                    continue;
+                }
                 int count = (int) Json.requireInteger(listing, "count", 1, MAX_REPORTED_COUNT);
                 Position position;
                 try {

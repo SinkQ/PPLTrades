@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import ru.sink_q.ppltrades.util.Json;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -14,7 +15,8 @@ import java.util.List;
  */
 public final class ShopData {
     // Same bounds as the shop API; configured price mirrors are not trusted inputs.
-    private static final int MAX_BARRELS = 200;
+    private static final int MAX_PER_OWNER = 200;
+    private static final int MAX_FRIENDS = 10;
     private static final int MAX_HISTORY = 5000;
     private static final int MAX_EVENTS = 200;
     private static final int MAX_SIGNS = 4;
@@ -86,16 +88,48 @@ public final class ShopData {
     public record Barrel(String world, String dimension, int x, int y, int z, String item, String variant,
                          int count, int maxStack, Integer payment, Double price, List<List<String>> signs,
                          List<Slot> slots, boolean soldOut, long lastSeen, long since, Sales sales,
-                         Competition competition) {
+                         Competition competition, String owner) {
+        /** owner — ник связанного аккаунта («/ppltrades friend»), чья это бочка; null — своя. */
     }
 
     /** Одна покупка за последние 30 дней; buyer — анонимный номер покупателя в этом ответе или null. */
     public record Sale(long ts, int barrel, int quantity, double revenue, boolean estimated, Integer buyer) {
     }
 
+    public record Underpayment(double expected, double actual, double difference) {
+    }
+
+    private static String id(String item) {
+        return item.startsWith("minecraft:") ? item.substring(10) : item;
+    }
+
+    private static boolean shulker(String item) {
+        return id(item).equals("shulker_box") || item.endsWith("_shulker_box");
+    }
+
+    private static boolean mapProduct(String item, String variant) {
+        return id(item).equals("filled_map") || "map_art".equals(variant);
+    }
+
+    static boolean isMapArt(Barrel b) {
+        if (mapProduct(b.item(), b.variant())) return true;
+        if (!shulker(b.item()) || b.slots() == null) return false;
+        boolean maps = false;
+        for (Slot slot : b.slots()) {
+            if (!shulker(slot.item())) continue;
+            if (slot.contents() == null || slot.contentsMore() > 0) return false;
+            for (Content content : slot.contents()) {
+                if (mapProduct(content.item(), content.variant())) maps = true;
+                else if (!id(content.item()).equals("diamond") && !id(content.item()).equals("diamond_block")) return false;
+            }
+        }
+        return maps;
+    }
+
     public record Event(long id, long ts, Long since, String kind, String world, String dimension,
                         int x, int y, int z, String item, String variant, int quantity, Double revenue,
-                        boolean estimated, Double price, Double myPrice, Integer cx, Integer cy, Integer cz) {
+                        boolean estimated, Double price, Double myPrice, Integer cx, Integer cy, Integer cz,
+                        Underpayment underpayment, Integer remaining) {
         public boolean isSale() {
             return "sale".equals(kind);
         }
@@ -107,6 +141,20 @@ public final class ShopData {
         public boolean isUndercut() {
             return "undercut".equals(kind);
         }
+
+        boolean needsContents() {
+            return isUndercut() && shulker(item) && !mapProduct(item, variant);
+        }
+
+        boolean visibleForCompetition(boolean includeMaps, Overview shop) {
+            if (includeMaps || !isUndercut()) return true;
+            if (mapProduct(item, variant)) return false;
+            // Events don't carry shulker contents. Never hide an unknown product by container ID alone.
+            return !needsContents() || shop == null || shop.barrels().stream().noneMatch(b ->
+                    b.owner() == null && world.equals(b.world()) && dimension.equals(b.dimension())
+                    && x == b.x() && y == b.y() && z == b.z() && shulker(b.item())
+                    && ts >= b.since() && isMapArt(b));
+        }
     }
 
     public record Overview(long generatedAt, List<Barrel> barrels, Sales totals, List<Sale> history,
@@ -116,13 +164,24 @@ public final class ShopData {
     public static Overview overview(JsonObject root) {
         List<Barrel> barrels = new ArrayList<>();
         JsonArray list = Json.array(root, "barrels");
-        if (list != null) {
-            for (int i = 0, end = Math.min(list.size(), MAX_BARRELS); i < end; i++) {
-                JsonElement element = list.get(i);
-                Barrel barrel = element.isJsonObject() ? barrel(element.getAsJsonObject()) : null;
-                if (barrel != null) {
-                    barrels.add(barrel);
-                }
+        int[] indices = new int[list == null ? 0 : Math.min(list.size(), MAX_PER_OWNER * (MAX_FRIENDS + 1))];
+        var counts = new HashMap<String, Integer>();
+        counts.put("", 0);
+        for (int i = 0; i < indices.length; i++) {
+            indices[i] = -1;
+            JsonElement element = list.get(i);
+            if (!element.isJsonObject()) continue;
+            JsonObject raw = element.getAsJsonObject();
+            String owner = raw.has("owner") ? Json.string(raw, "owner", 16) : "";
+            if (owner == null || (raw.has("owner") && !owner.matches("[A-Za-z0-9_]{3,16}"))) continue;
+            String key = owner.toLowerCase(java.util.Locale.ROOT);
+            if (!counts.containsKey(key) && counts.size() >= MAX_FRIENDS + 1) continue;
+            if (counts.getOrDefault(key, 0) >= MAX_PER_OWNER) continue;
+            Barrel barrel = barrel(raw);
+            if (barrel != null) {
+                counts.merge(key, 1, Integer::sum);
+                indices[i] = barrels.size();
+                barrels.add(barrel);
             }
         }
         List<Sale> history = new ArrayList<>();
@@ -132,7 +191,9 @@ public final class ShopData {
                 JsonElement element = sales.get(i);
                 if (element.isJsonObject()) {
                     JsonObject o = element.getAsJsonObject();
-                    history.add(new Sale((long) Json.numberOr(o, "ts", 0), (int) Json.numberOr(o, "barrel", -1),
+                    int source = (int) Json.numberOr(o, "barrel", -1);
+                    int index = source >= 0 && source < indices.length ? indices[source] : -1;
+                    history.add(new Sale((long) Json.numberOr(o, "ts", 0), index,
                             (int) Json.numberOr(o, "quantity", 0), Json.numberOr(o, "revenue", 0), Json.bool(o, "estimated"),
                             Json.optInt(o, "buyer")));
                 }
@@ -211,7 +272,8 @@ public final class ShopData {
                 (int) Json.numberOr(o, "z", 0), item, variant, (int) Json.numberOr(o, "count", 0),
                 (int) Json.numberOr(o, "maxStack", 64), payment, price, List.copyOf(signs), slots,
                 Json.bool(o, "soldOut"), (long) Json.numberOr(o, "lastSeen", 0), (long) Json.numberOr(o, "since", 0),
-                sales(Json.object(o, "sales")), competition(Json.object(o, "competition")));
+                sales(Json.object(o, "sales")), competition(Json.object(o, "competition")),
+                Json.string(o, "owner", 16));
     }
 
     /** Содержимое шалкера ячейки: null, если поля нет (неизвестно); некорректные записи пропускаются. */
@@ -266,15 +328,27 @@ public final class ShopData {
         }
         Long since = Json.optLong(o, "since");
         Double revenue = Json.number(o, "revenue");
+        boolean estimated = Json.bool(o, "estimated");
         JsonObject c = Json.object(o, "competitor");
         return new Event((long) Json.numberOr(o, "id", 0), (long) Json.numberOr(o, "ts", 0), since, kind,
                 world, dimension, (int) Json.numberOr(o, "x", 0),
                 (int) Json.numberOr(o, "y", 0), (int) Json.numberOr(o, "z", 0), item, variant,
-                (int) Json.numberOr(o, "quantity", 0), revenue, Json.bool(o, "estimated"),
+                (int) Json.numberOr(o, "quantity", 0), revenue, estimated,
                 Json.number(o, "price"), Json.number(o, "myPrice"),
                 Json.optInt(c, "x"),
                 Json.optInt(c, "y"),
-                Json.optInt(c, "z"));
+                Json.optInt(c, "z"),
+                "sale".equals(kind) && !estimated ? underpayment(Json.object(o, "underpayment")) : null,
+                Json.optInt(o, "remaining"));
+    }
+
+    private static Underpayment underpayment(JsonObject o) {
+        Double expected = Json.number(o, "expected");
+        Double actual = Json.number(o, "actual");
+        Double difference = Json.number(o, "difference");
+        return expected != null && actual != null && difference != null
+                && expected > actual && actual > 0 && difference > 0
+                ? new Underpayment(expected, actual, difference) : null;
     }
 
     private static Sales sales(JsonObject o) {

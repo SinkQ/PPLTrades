@@ -148,6 +148,29 @@ def normalize(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
+RENTAL = "rental offer: the sign rents the item for a time, it does not sell it"
+# "губки аренда / 1 час = 1 алм", "Прокат элитр 1 алм в час", "1 алм / сутки": a time-based fee is not a price
+# per item and must never mix with sale prices.
+_RENTAL_WORD_RE = re.compile(rf"{_PB}(?:аренд|прокат)[а-я]*")
+# No minutes: "Ночное зрение / 8 мин / 2 алм" is a potion's duration, not a rental period.
+_TIME = (rf"(?:{_NUM}\s*)?{_PB}(?:час(?:а|ов)?|ч|сутки|суток|сут|день|дня|дней|недел[а-я]*)"
+         rf"{_NB}\.?")
+_TIME_SEP = rf"\s*(?:-|/|{_PB}(?:за|в){_NB})?\s*"
+_RENTAL_PRICE_RE = re.compile(
+    rf"{_TIME}{_TIME_SEP}{_NUM}\s*{_CURRENCY_ANY}{_NB}|{_NUM}\s*{_CURRENCY_ANY}{_NB}{_TIME_SEP}{_TIME}"
+)
+
+
+def is_rental(text: str) -> bool:
+    """A rental sign (normalized text): a rental keyword or a price per unit of time."""
+    return bool(_RENTAL_WORD_RE.search(text) or _RENTAL_PRICE_RE.search(text))
+
+
+def has_rental_sign(signs: list[list[str]]) -> bool:
+    """Rental conditions can be on a different face than the numeric price."""
+    return any(is_rental(normalize(" ".join(sign))) for sign in signs)
+
+
 def shulker_size(item: str, max_stack: int) -> int:
     """Items in "1 шалкер" of this product: 27 stacks, but a shulker box sold as such is one box."""
     return 1 if item == "shulker_box" or item.endswith("_shulker_box") else 27 * max_stack
@@ -215,6 +238,8 @@ def _parse_sign(lines: list[str], max_stack: int, slot: int,
     text = normalize(" ".join(lines))
     if not text:
         return None, "empty sign"
+    if is_rental(text):
+        return None, RENTAL
     match = _find_offer(text)
     if match is not None:
         side = "A" if match.group("a") is not None else "B"
@@ -246,6 +271,8 @@ def parse_price(signs: list[list[str]], max_stack: int,
     """
     if type(max_stack) is not int or max_stack < 1:
         return None, "invalid max stack"
+    if len(signs) > 1 and has_rental_sign(signs):
+        return None, RENTAL
     slot = slot_size if slot_size and 1 <= slot_size <= max_stack else max_stack
     first_error: str | None = None
     for sign in signs:
@@ -327,6 +354,8 @@ def parse_actual_offer(
 
     for sign_index, sign in enumerate(signs):
         text = normalize(" ".join(sign))
+        if is_rental(text):
+            return None
         if not text:
             continue
         # Only trust terms the legacy parser accepts, preserving its price-only restriction.

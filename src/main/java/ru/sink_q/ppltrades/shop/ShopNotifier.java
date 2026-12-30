@@ -10,6 +10,7 @@ import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.price.PriceApi;
 
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 
@@ -25,7 +26,9 @@ public final class ShopNotifier {
     /** Сколько пропущенных событий показать в чате при входе; остальные — в «Мои бочки». */
     private static final int MAX_MISSED_LINES = 8;
     private static final SystemToast.SystemToastId SALE_TOAST = new SystemToast.SystemToastId(6000L);
+    private static final SystemToast.SystemToastId UNDERPAYMENT_TOAST = new SystemToast.SystemToastId(10000L);
     private static final SystemToast.SystemToastId SOLD_OUT_TOAST = new SystemToast.SystemToastId(10000L);
+    private static final SystemToast.SystemToastId LOW_STOCK_TOAST = new SystemToast.SystemToastId(8000L);
     private static final SystemToast.SystemToastId UNDERCUT_TOAST = new SystemToast.SystemToastId(10000L);
 
     private static final ShopPollPolicy POLICY = new ShopPollPolicy(now());
@@ -106,29 +109,75 @@ public final class ShopNotifier {
                 POLICY.onCheckResult(now(), 0, 0, tracked, unread);
                 return;
             }
-            boolean undercutAlerts = PpltradesConfig.get().shopUndercutAlerts;
-            Long upTo;
-            if (missed) {
-                upTo = showMissed(mc, events, undercutAlerts);
-            } else {
-                upTo = showLiveEvents(mc, events, undercutAlerts);
-            }
-            firstPoll = false;
-            POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
-
-            if (upTo != null && isCurrent(mc, current, connection, account)) {
-                JsonObject ack = new JsonObject();
-                ack.addProperty("upTo", upTo);
-                // At-least-once: if an ack is lost, unread events are shown again on a later poll.
-                PriceApi.shopRequest("/v1/shop/events/ack", ack, (s, j) -> {
+            if (PpltradesConfig.get().shopUndercutAlerts && !PpltradesConfig.get().shopMapCompetition
+                    && events.stream().anyMatch(ShopData.Event::needsContents)) {
+                polling = true;
+                PriceApi.shopRequest("/v1/shop", null, (code, shop) -> {
+                    if (current != session) return;
+                    polling = false;
+                    if (!isCurrent(mc, current, connection, account)) return;
+                    finishPoll(mc, events, missed, tracked, unread,
+                            code == 200 && shop != null ? ShopData.overview(shop) : null);
                 });
+            } else {
+                finishPoll(mc, events, missed, tracked, unread, null);
             }
         });
+    }
+
+    private static void finishPoll(Minecraft mc, List<ShopData.Event> events, boolean missed,
+                                   Integer tracked, Integer unread, ShopData.Overview shop) {
+        boolean alerts = PpltradesConfig.get().shopUndercutAlerts;
+        Long upTo = missed ? showMissed(mc, events, alerts, shop) : showLiveEvents(mc, events, alerts, shop);
+        showLowStock(mc, lowStock(events, PpltradesConfig.get().shopLowStock));
+        firstPoll = false;
+        POLICY.onCheckResult(now(), events.size(), ackedCount(events, upTo), tracked, unread);
+        if (upTo != null) {
+            JsonObject ack = new JsonObject();
+            ack.addProperty("upTo", upTo);
+            PriceApi.shopRequest("/v1/shop/events/ack", ack, (s, j) -> {});
+        }
     }
 
     private static boolean isCurrent(Minecraft mc, int current, Object connection, UUID account) {
         return current == session && PpltradesConfig.get().shopNotifications && mc.player != null
                 && mc.getConnection() == connection && account.equals(mc.getUser().getProfileId());
+    }
+
+    // Events arrive oldest first. Report a downward crossing once, using the last count
+    // in the batch; a complete buyout supersedes a low-stock warning.
+    static List<ShopData.Event> lowStock(List<ShopData.Event> events, int threshold) {
+        if (threshold <= 0) return List.of();
+        record Place(String world, String dimension, int x, int y, int z) {}
+        var alerts = new LinkedHashMap<Place, ShopData.Event>();
+        for (var event : events) {
+            if (!event.isSale() && !event.isSoldOut()) continue;
+            var place = new Place(event.world(), event.dimension(), event.x(), event.y(), event.z());
+            var previous = alerts.remove(place);
+            Integer left = event.remaining();
+            if (event.isSoldOut() || left == null || left <= 0 || left > threshold || event.quantity() <= 0) continue;
+            if (event.quantity() > threshold - left || (previous != null && previous.item().equals(event.item())
+                    && previous.variant().equals(event.variant()) && previous.remaining() == left + event.quantity())) {
+                alerts.put(place, event);
+            }
+        }
+        return List.copyOf(alerts.values());
+    }
+
+    private static void showLowStock(Minecraft mc, List<ShopData.Event> alerts) {
+        if (alerts.isEmpty() || mc.player == null) return;
+        if (alerts.size() > 1) {
+            SystemToast.add(mc.gui.toastManager(), LOW_STOCK_TOAST,
+                    Component.translatable("ppltrades.shop.toast.low_stock_many", alerts.size()),
+                    Component.translatable("ppltrades.shop.toast.open", ShopScreen.keyName()));
+        }
+        for (var event : alerts.stream().limit(MAX_MISSED_LINES).toList()) {
+            var title = Component.translatable("ppltrades.shop.toast.low_stock",
+                    ShopText.itemName(event.item(), event.variant()), event.remaining());
+            var coords = ShopText.coords(event.x(), event.y(), event.z());
+            if (alerts.size() == 1) SystemToast.add(mc.gui.toastManager(), LOW_STOCK_TOAST, title, coords);
+            mc.player.sendSystemMessage(prefix().append(title.withStyle(ChatFormatting.GOLD)).append(" ").append(coords));
+        }
     }
 
     private static boolean showLive(Minecraft mc, ShopData.Event e, boolean undercutAlerts) {
@@ -145,9 +194,12 @@ public final class ShopNotifier {
                     Component.translatable("ppltrades.shop.toast.undercut.detail", ShopText.price(e.price()),
                             ShopText.price(e.myPrice())));
         } else if (e.isSoldOut()) {
+            if (!PpltradesConfig.get().shopSoldOutAlerts) return true;
             SystemToast.add(mc.gui.toastManager(), SOLD_OUT_TOAST,
                     Component.translatable("ppltrades.shop.toast.sold_out", item),
                     Component.translatable("ppltrades.shop.toast.restock", ShopText.coords(e.x(), e.y(), e.z())));
+        } else if (e.underpayment() != null) {
+            showUnderpayment(mc, e);
         } else if (e.isSale()) {
             Component detail = e.revenue() != null
                     ? Component.translatable("ppltrades.shop.toast.earned", ShopText.money(e.revenue(), e.estimated()))
@@ -161,11 +213,18 @@ public final class ShopNotifier {
         return true;
     }
 
-    private static Long showLiveEvents(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts) {
+    private static void showUnderpayment(Minecraft mc, ShopData.Event event) {
+        SystemToast.add(mc.gui.toastManager(), UNDERPAYMENT_TOAST,
+                ShopText.underpaymentTitle(event), ShopText.underpaymentDetail(event.underpayment()));
+    }
+
+    private static Long showLiveEvents(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts,
+                                       ShopData.Overview shop) {
         Long upTo = null;
         boolean prefixDisplayed = true;
         for (ShopData.Event event : events) {
-            boolean displayed = showLive(mc, event, undercutAlerts);
+            boolean displayed = showLive(mc, event, undercutAlerts
+                    && event.visibleForCompetition(PpltradesConfig.get().shopMapCompetition, shop));
             if (!displayed) {
                 prefixDisplayed = false;
             } else if (prefixDisplayed) {
@@ -175,11 +234,14 @@ public final class ShopNotifier {
         return upTo;
     }
 
-    private static Long showMissed(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts) {
+    private static Long showMissed(Minecraft mc, List<ShopData.Event> events, boolean undercutAlerts,
+                                   ShopData.Overview shop) {
         if (mc.player == null) {
             return null;
         }
         List<ShopData.Event> visible = events.stream().filter(ShopNotifier::isKnownEvent)
+                .filter(e -> e.visibleForCompetition(PpltradesConfig.get().shopMapCompetition, shop))
+                .filter(e -> PpltradesConfig.get().shopSoldOutAlerts || !e.isSoldOut())
                 .filter(e -> undercutAlerts || !e.isUndercut()).toList();
         if (!visible.isEmpty()) {
             int sales = 0;
@@ -200,11 +262,24 @@ public final class ShopNotifier {
                     sales, quantity, ShopText.money(revenue, estimated).withStyle(ChatFormatting.AQUA))
                     .withStyle(ChatFormatting.GOLD)));
             int from = Math.max(0, visible.size() - MAX_MISSED_LINES);
+            int omitted = from;
+            // Reserve a chat line for the latest possible shortfall if it falls outside the cap.
+            for (int i = visible.size() - 1; i >= 0; i--) {
+                ShopData.Event event = visible.get(i);
+                if (event.underpayment() != null) {
+                    if (i < from) {
+                        mc.player.sendSystemMessage(Component.literal("  ").append(ShopText.event(event, true)));
+                        from++;
+                    }
+                    showUnderpayment(mc, event);
+                    break;
+                }
+            }
             for (ShopData.Event e : visible.subList(from, visible.size())) {
                 mc.player.sendSystemMessage(Component.literal("  ").append(ShopText.event(e, true)));
             }
-            if (from > 0) {
-                mc.player.sendSystemMessage(Component.translatable("ppltrades.shop.missed.more", from,
+            if (omitted > 0) {
+                mc.player.sendSystemMessage(Component.translatable("ppltrades.shop.missed.more", omitted,
                         ShopScreen.keyName()).withStyle(ChatFormatting.GRAY));
             }
             long undercuts = visible.stream().filter(ShopData.Event::isUndercut).count();

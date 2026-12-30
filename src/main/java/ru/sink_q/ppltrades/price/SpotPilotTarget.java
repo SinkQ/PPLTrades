@@ -68,6 +68,7 @@ final class SpotPilotTarget {
         }
         if (write) {
             return "/v1/exchange/wallet/withdrawals".equals(path)
+                    || "/v1/exchange/wallet/deposit-notices".equals(path)
                     || path.matches("/v1/exchange/offerings/[1-9][0-9]{0,15}/(preview|buy)")
                     || "/v1/exchange/preview".equals(path) || "/v1/exchange/orders".equals(path)
                     || path.matches("/v1/exchange/orders/[1-9][0-9]{0,15}/cancel");

@@ -263,6 +263,91 @@ def test_only_owner_can_release_a_claim_for_transfer(client: TestClient) -> None
     assert len(shop(client, OTHER, "Other")["barrels"]) == 1
 
 
+def test_conflicting_seller_fields_do_not_claim_foreign_barrel(client: TestClient) -> None:
+    report = observation(10, "conflict")
+    report["signs"].append(["Seller: Other"])
+    send(client, OTHER, "Other", report)
+    assert shop(client, OTHER, "Other")["barrels"] == []
+
+
+def test_new_seller_needs_an_independent_open_and_keeps_history_separate(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_clock(monkeypatch)
+    send(client, SELLER, "Seller_1", observation(10, "claim", payment=0),
+         observation(5, "unrelated-own", x=11))
+    send(client, BUYER, "Buyer", observation(10, "old-open", payment=0),
+         observation(7, "old-sale", payment=27, phase="close"))
+    old_history = events(client)
+    assert [event["kind"] for event in old_history] == ["sale"]
+    [old_barrel, unrelated] = shop(client)["barrels"]
+    assert (old_barrel["x"], old_barrel["count"], old_barrel["payment"]) == (10, 7, 27)
+
+    new_sign = ["Морковь", "1 стак - 6 алм", "", "Other"]
+
+    def replacement(count, key, **kwargs):
+        return observation(count, key, item="carrot", sign=new_sign, **kwargs)
+
+    # Even repeatedly opening a different product under one's own name cannot take over.
+    send(client, OTHER, "Other", replacement(16, "forged"), replacement(16, "forged-again"))
+    assert shop(client, OTHER, "Other")["barrels"] == []
+    assert shop(client)["barrels"] == [old_barrel, unrelated]
+
+    # A close from a different account is not proof of the new offer.
+    send(client, BUYER, "Buyer", replacement(14, "close-only", phase="close"))
+    send(client, OTHER, "Other", replacement(16, "still-not-confirmed"))
+    assert shop(client, OTHER, "Other")["barrels"] == []
+
+    # Even the previous UUID must not copy stock under a sign naming someone else.
+    send(client, SELLER, "Seller_1", replacement(20, "witness", payment=42))
+    assert shop(client)["barrels"] == [old_barrel, unrelated]
+    assert shop(client, OTHER, "Other")["barrels"] == []
+    fresh = replacement(16, "confirmed")
+    fresh.pop("slots")
+    send(client, OTHER, "Other", fresh)
+
+    assert shop(client)["barrels"] == [unrelated]
+    new_shop = shop(client, OTHER, "Other")
+    [new_barrel] = new_shop["barrels"]
+    assert (new_barrel["item"], new_barrel["count"], new_barrel["payment"], new_barrel["slots"]) == (
+        "carrot", 16, None, None,
+    )
+    assert events(client) == old_history
+    assert shop(client)["history"][0]["barrel"] == -1
+    assert new_shop["history"] == []
+    def new_events():
+        return client.get("/v1/shop/events", headers=token(OTHER, "Other")).json()["events"]
+
+    assert new_events() == []
+
+    send(client, BUYER, "Buyer", replacement(16, "new-open", payment=0),
+         replacement(14, "new-sale", payment=12, phase="close"))
+    assert events(client) == old_history
+    [sale] = new_events()
+    assert (sale["kind"], sale["quantity"], sale["revenue"]) == ("sale", 2, 12.0)
+
+
+def test_current_owner_refresh_invalidates_replacement_witness(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = set_clock(monkeypatch)
+    send(client, SELLER, "Seller_1", observation(10, "claim"))
+    new_stock = observation(16, "seen-by-buyer", item="carrot",
+                            sign=["Морковь", "1 стак - 6 алм", "", "Other"])
+    now[0] += 1
+    send(client, BUYER, "Buyer", new_stock)
+    now[0] += 1
+    send(client, SELLER, "Seller_1", observation(11, "confirmed-original"))
+    send(client, OTHER, "Other", dict(new_stock, observationId="attempt-after-refresh"))
+    assert shop(client, OTHER, "Other")["barrels"] == []
+    assert shop(client)["barrels"][0]["count"] == 11
+
+    send(client, BUYER, "Buyer", dict(new_stock, observationId="seen-again"))
+    send(client, OTHER, "Other", dict(new_stock, observationId="claim-after-new-witness"))
+    assert shop(client)["barrels"] == []
+    assert shop(client, OTHER, "Other")["barrels"][0]["count"] == 16
+
+
 def test_purge_expires_events_links_and_bounded_ingestion_metadata(client: TestClient) -> None:
     now = int(time.time())
     send(client, SELLER, "Seller_1", observation(10, "owner"))

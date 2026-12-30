@@ -33,14 +33,16 @@ def client(settings):
         yield browser
 
 
-def bearer(uuid=ACCOUNT, name="Steve"):
-    return {"Authorization": f"Bearer {issue_token(SECRET, uuid, name, int(time.time()) + 3600)}"}
+def bearer(uuid=ACCOUNT, name="Steve", *, scope="standard"):
+    return {"Authorization": f"Bearer {issue_token(
+        SECRET, uuid, name, int(time.time()) + 3600, scope=scope,
+    )}"}
 
 
 def login(browser, uuid=ACCOUNT, name="Steve"):
     start = browser.post("/v1/site-login/start", headers=SITE_HEADERS, json={"nickname": name})
     assert start.status_code == 200, start.text
-    approve = browser.post("/v1/site-login/approve", headers=bearer(uuid, name),
+    approve = browser.post("/v1/site-login/approve", headers=bearer(uuid, name, scope="financial"),
                            json={"code": start.json()["code"]})
     assert approve.status_code == 200, approve.text
     status = browser.post("/v1/site-login/status", headers=SITE_HEADERS, json={})

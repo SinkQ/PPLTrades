@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.network.chat.Component;
@@ -13,10 +14,17 @@ import java.util.Locale;
 /** This command is consumed by Fabric's client command dispatcher, not sent to the game server. */
 final class SiteLoginCommand {
     private static boolean lookingUp;
+    private static Runnable pendingFriendConfirmation;
 
     private SiteLoginCommand() {}
 
     static void register() {
+        // Let the command close chat before opening the sharing confirmation.
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            Runnable pending = pendingFriendConfirmation;
+            pendingFriendConfirmation = null;
+            if (pending != null && mc.gui.screen() == null) pending.run();
+        });
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             var login = ClientCommands.literal("login");
             login.then(ClientCommands.argument("code", StringArgumentType.word())
@@ -25,7 +33,14 @@ final class SiteLoginCommand {
                 ru.sink_q.ppltrades.shop.ShopScreen.requestOpen();
                 return 1;
             });
-            dispatcher.register(ClientCommands.literal("ppltrades").then(login).then(barrels));
+            var friend = ClientCommands.literal("friend")
+                    .executes(context -> friends("list", null))
+                    .then(ClientCommands.literal("list").executes(context -> friends("list", null)))
+                    .then(ClientCommands.literal("add").then(ClientCommands.argument("nick", StringArgumentType.word())
+                            .executes(context -> friends("add", StringArgumentType.getString(context, "nick")))))
+                    .then(ClientCommands.literal("remove").then(ClientCommands.argument("nick", StringArgumentType.word())
+                            .executes(context -> friends("remove", StringArgumentType.getString(context, "nick")))));
+            dispatcher.register(ClientCommands.literal("ppltrades").then(login).then(barrels).then(friend));
         });
     }
 
@@ -89,6 +104,99 @@ final class SiteLoginCommand {
         };
         PriceApi.inspectSiteLogin(code, showApproval);
         return 1;
+    }
+
+    private static final java.util.regex.Pattern NICK = java.util.regex.Pattern.compile("[A-Za-z0-9_]{3,16}");
+
+    /**
+     * «/ppltrades friend add Ник»: когда оба аккаунта добавили друг друга, «Мои бочки» каждого показывают и
+     * бочки другого (второй аккаунт, совладелец). Запрос без ответа другой стороне ничего не открывает.
+     */
+    private static int friends(String action, String target) {
+        Minecraft mc = Minecraft.getInstance();
+        var player = mc.player;
+        if (player == null) {
+            return 0;
+        }
+        if (target != null && !NICK.matcher(target).matches()) {
+            player.sendSystemMessage(friendLabel("invalid"));
+            return 0;
+        }
+        if ("add".equals(action)) {
+            if (target.equalsIgnoreCase(mc.getUser().getName())) {
+                player.sendSystemMessage(friendLabel("self"));
+                return 0;
+            }
+            var connection = mc.getConnection();
+            pendingFriendConfirmation = () -> {
+                if (mc.player != player || mc.getConnection() != connection) return;
+                mc.gui.setScreen(new ConfirmScreen(yes -> {
+                    mc.gui.setScreen(null);
+                    if (yes && mc.player == player && mc.getConnection() == connection) sendFriendRequest(action, target);
+                }, Component.translatable("ppltrades.friend.confirm", target), friendLabel("sharing"),
+                        friendLabel("add"), Component.translatable("gui.cancel")));
+            };
+        } else {
+            sendFriendRequest(action, target);
+        }
+        return 1;
+    }
+
+    private static void sendFriendRequest(String action, String target) {
+        Minecraft mc = Minecraft.getInstance();
+        var player = mc.player;
+        com.google.gson.JsonObject body = null;
+        if (target != null) {
+            body = new com.google.gson.JsonObject();
+            body.addProperty("name", target);
+        }
+        String path = target == null ? "/v1/shop/friends" : "/v1/shop/friends/" + action;
+        PriceApi.shopRequest(path, body, (status, json) -> {
+            if (mc.player != player) {
+                return;
+            }
+            if (status != 200 || json == null) {
+                player.sendSystemMessage(friendLabel(switch (status) {
+                    case 401 -> "auth";
+                    case 404 -> "unsupported";
+                    case 429 -> "retry_later";
+                    default -> "failed";
+                }));
+                return;
+            }
+            String result = ru.sink_q.ppltrades.util.Json.stringOrEmpty(json, "status");
+            if (action.equals("add")) {
+                player.sendSystemMessage(Component.translatable("ppltrades.friend." + switch (result) {
+                    case "linked" -> "linked";
+                    case "self" -> "self";
+                    case "limit" -> "limit";
+                    default -> "pending";
+                }, target, mc.getUser().getName()));
+            } else if (action.equals("remove")) {
+                player.sendSystemMessage(Component.translatable(
+                        ru.sink_q.ppltrades.util.Json.bool(json, "removed") ? "ppltrades.friend.removed"
+                                : "ppltrades.friend.not_found", target));
+            }
+            player.sendSystemMessage(Component.translatable("ppltrades.friend.list",
+                    names(json, "friends"), names(json, "pending")));
+        });
+    }
+
+    private static String names(com.google.gson.JsonObject json, String field) {
+        var array = ru.sink_q.ppltrades.util.Json.array(json, field);
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (array != null) {
+            for (var element : array) {
+                if (element.isJsonPrimitive() && NICK.matcher(element.getAsString()).matches()) {
+                    out.add(element.getAsString());
+                }
+            }
+        }
+        return out.isEmpty() ? "—" : String.join(", ", out);
+    }
+
+    private static Component friendLabel(String key) {
+        return Component.translatable("ppltrades.friend." + key);
     }
 
     private static Component failure(int status) {

@@ -128,6 +128,16 @@ public final class ShopText {
         return Component.literal(x + " " + y + " " + z);
     }
 
+    public static MutableComponent underpaymentTitle(ShopData.Event e) {
+        return Component.translatable("ppltrades.shop.underpayment.title", e.quantity(),
+                itemName(e.item(), e.variant()));
+    }
+
+    public static MutableComponent underpaymentDetail(ShopData.Underpayment amounts) {
+        return Component.translatable("ppltrades.shop.underpayment.detail", money(amounts.expected(), false),
+                money(amounts.actual(), false), money(amounts.difference(), false));
+    }
+
     /** «14:30», «вчера 14:30» как «30.11 14:30», или интервал, если точное время неизвестно. */
     public static MutableComponent when(long ts, Long since) {
         if (since != null && since > 0 && ts - since > EXACT_WINDOW_SECONDS) {
@@ -158,6 +168,9 @@ public final class ShopText {
                 line.append(Component.literal(" → ").withStyle(ChatFormatting.DARK_GRAY))
                         .append(coords(e.cx(), e.cy(), e.cz()).withStyle(ChatFormatting.GRAY));
             }
+        } else if (e.underpayment() != null) {
+            line.append(underpaymentTitle(e).withStyle(ChatFormatting.GOLD)).append(" — ")
+                    .append(underpaymentDetail(e.underpayment()));
         } else {
             line.append(Component.translatable("ppltrades.shop.event.sale",
                     Component.literal(Integer.toString(e.quantity())).withStyle(ChatFormatting.WHITE), item)

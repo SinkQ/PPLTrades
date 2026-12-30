@@ -43,7 +43,9 @@ def client(settings):
 def login(client, name="Steve", uuid=ACCOUNT):
     response = client.post("/v1/site-login/start", headers=SITE, json={"nickname": name})
     assert response.status_code == 200, response.text
-    auth = {"Authorization": "Bearer " + issue_token(SECRET, uuid, name, int(time.time()) + 600)}
+    auth = {"Authorization": "Bearer " + issue_token(
+        SECRET, uuid, name, int(time.time()) + 600, scope="financial",
+    )}
     assert client.post("/v1/site-login/approve", headers=auth,
                        json={"code": response.json()["code"]}).status_code == 200
     assert client.post("/v1/site-login/status", headers=SITE, json={}).json()["status"] == "authenticated"

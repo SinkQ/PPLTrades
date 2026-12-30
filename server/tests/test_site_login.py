@@ -6,13 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.cookies import SimpleCookie
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config
-from app.auth import Identity, issue_token
+from app import config, ratelimit
+from app.auth import FINANCIAL_SCOPE, STANDARD_SCOPE, Identity, issue_token
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
@@ -50,13 +51,14 @@ def browser(client: TestClient, action: str, body: dict | None = None, **kwargs)
                        headers={"Origin": ORIGIN, **kwargs.pop("headers", {})}, **kwargs)
 
 
-def auth(name: str = "Steve", uuid: str = UUID) -> dict[str, str]:
-    return {"Authorization": "Bearer " + issue_token(SECRET, uuid, name, int(time.time()) + 3600)}
+def auth(name: str = "Steve", uuid: str = UUID, *, action: str = "inspect") -> dict[str, str]:
+    scope = FINANCIAL_SCOPE if action == "approve" else STANDARD_SCOPE
+    return {"Authorization": "Bearer " + issue_token(SECRET, uuid, name, int(time.time()) + 600, scope=scope)}
 
 
 def native(client: TestClient, action: str, code: str, **kwargs):
     return client.post(f"/v1/site-login/{action}", json={"code": code},
-                       headers=kwargs.pop("headers", auth()), **kwargs)
+                       headers=kwargs.pop("headers", auth(action=action)), **kwargs)
 
 
 def start(client: TestClient, nickname: str = "Steve") -> dict:
@@ -180,7 +182,7 @@ def test_browser_writes_require_exact_allowed_origin(client, origin, action, bod
     ("inspect", {"code": "A" * 12}), ("approve", {"code": "A" * 12}),
 ])
 def test_login_requires_json_and_rejects_cross_site_fetch_metadata(client, action, body):
-    headers = auth() if action in {"inspect", "approve"} else {"Origin": ORIGIN}
+    headers = auth(action=action) if action in {"inspect", "approve"} else {"Origin": ORIGIN}
     response = client.post(f"/v1/site-login/{action}", content="{}", headers=headers)
     assert response.status_code == 415
     for fetch_site in ("cross-site", "same-site", "none"):
@@ -215,16 +217,31 @@ def test_mod_endpoints_need_bearer_and_refuse_other_player(client, action):
     code = start(client)["code"]
     assert native(client, action, code, headers={}).status_code == 401
     assert native(client, action, code, headers={"Authorization": "Bearer fake"}).status_code == 401
-    assert native(client, action, code, headers=auth("Alex", OTHER_UUID)).status_code == 404
-    assert native(client, action, code, headers={**auth(), "Origin": ORIGIN}).status_code == 403
+    assert native(client, action, code, headers=auth("Alex", OTHER_UUID, action=action)).status_code == 404
+    assert native(client, action, code, headers={**auth(action=action), "Origin": ORIGIN}).status_code == 403
     assert native(client, action, code, headers={
-        **auth("Alex", OTHER_UUID), "X-Nickname": "Steve", "X-UUID": UUID,
+        **auth("Alex", OTHER_UUID, action=action), "X-Nickname": "Steve", "X-UUID": UUID,
     }).status_code == 404
     response = client.post(f"/v1/site-login/{action}",
                            json={"code": code, "nickname": "Steve", "uuid": UUID},
-                           headers=auth("Alex", OTHER_UUID))
+                           headers=auth("Alex", OTHER_UUID, action=action))
     assert response.status_code == 400
     assert browser(client, "status").json() == {"status": "pending"}
+
+
+def test_regular_token_may_inspect_but_cannot_mint_a_website_session(client):
+    code = start(client)["code"]
+    assert native(client, "inspect", code, headers=auth()).status_code == 200
+    denied = native(client, "approve", code, headers=auth())
+    assert denied.status_code == 401
+    assert denied.headers["cache-control"] == "no-store"
+    assert browser(client, "status").json() == {"status": "pending"}
+    assert client.get("/v1/exchange/account").status_code == 401
+    assert native(client, "approve", code).status_code == 200
+    assert browser(client, "status").json() == {"status": "authenticated", "account": ACCOUNT}
+    assert client.get("/v1/exchange/account").json()["uuid"] == UUID
+    # Sending a regular bearer cannot fall back to the valid browser cookie.
+    assert client.get("/v1/exchange/account", headers=auth()).status_code == 401
 
 
 @pytest.mark.parametrize("nickname", ["", "a" * 17, "Steve\n", "Steve ", " Степан", 123, None])
@@ -479,7 +496,10 @@ def test_database_contains_only_scoped_hmac_credentials(client, settings):
     assert len(set((*pair_row, *session_row))) == 3
 
 
-def test_rate_limits_start_polling_and_native_account(client):
+def test_rate_limits_start_polling_and_native_account(client, monkeypatch):
+    # All requests below exercise the same fixed window, even across a real minute boundary.
+    now = time.time()
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: now))
     for i in range(10):
         assert browser(client, "start", {"nickname": f"Steve{i}"}).status_code == 200
     assert browser(client, "start", {"nickname": "Steve11"}).status_code == 429

@@ -11,6 +11,10 @@ import threading
 import time
 from dataclasses import dataclass
 
+STANDARD_SCOPE = "standard"
+FINANCIAL_SCOPE = "financial"
+FINANCIAL_TOKEN_TTL_SECONDS = 600
+
 
 def _b64e(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
@@ -27,20 +31,37 @@ class Identity:
     exp: int
 
 
-def issue_token(secret: str, uuid: str, name: str, exp: int) -> str:
-    payload = json.dumps({"uuid": uuid, "name": name, "exp": exp}, separators=(",", ":"))
+def _signature(secret: str, body: str, scope: str) -> bytes:
+    # Keep the regular wire format/signature; older verifiers that ignore
+    # unknown payload fields must still reject financial tokens.
+    if scope == FINANCIAL_SCOPE:
+        body = f"ppltrades-financial-v1:{body}"
+    elif scope != STANDARD_SCOPE:
+        raise ValueError("unknown token scope")
+    return hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+
+
+def issue_token(secret: str, uuid: str, name: str, exp: int, *, scope: str = STANDARD_SCOPE) -> str:
+    claims = {"uuid": uuid, "name": name, "exp": exp}
+    if scope != STANDARD_SCOPE:
+        claims["scope"] = scope
+    payload = json.dumps(claims, separators=(",", ":"))
     body = _b64e(payload.encode("utf-8"))
-    sig = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    sig = _signature(secret, body, scope)
     return f"{body}.{_b64e(sig)}"
 
 
-def verify_token(secret: str, token: str, now: float | None = None) -> Identity | None:
+def verify_token(
+    secret: str, token: str, now: float | None = None, *, scope: str = STANDARD_SCOPE,
+) -> Identity | None:
     try:
         body, sig = token.split(".")
-        expected = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+        expected = _signature(secret, body, scope)
         if not hmac.compare_digest(expected, _b64d(sig)):
             return None
         data = json.loads(_b64d(body))
+        if not isinstance(data, dict) or data.get("scope", STANDARD_SCOPE) != scope:
+            return None
         ident = Identity(uuid=str(data["uuid"]), name=str(data["name"]), exp=int(data["exp"]))
     except (ValueError, KeyError, TypeError, UnicodeError):
         return None

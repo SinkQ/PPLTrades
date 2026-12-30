@@ -110,6 +110,37 @@ def test_sign_reconciliation_withdrawal_and_delayed_delivery(client, monkeypatch
     assert [r["count"] for r in lots(client)["listings"]] == [8]
 
 
+def test_unrecognized_nonempty_sign_does_not_withdraw_unchanged_map_offer(client, monkeypatch):
+    now = tick_clock(monkeypatch)
+    map_sign = ["Портрет", "", "1 шт - 9 алм", NICK]
+    send(client, SELLER, NICK, barrel(10, item="filled_map", sign=map_sign))
+    assert lots(client, "filled_map")["listings"][0]["price"] == 9
+
+    def scan(signs, observation_id):
+        response = client.post("/v1/sign-scans", headers=token(OTHER, "AnotherBuyer"), json={
+            "modVersion": "test", "server": "pepeland.net", "dimension": "minecraft:overworld",
+            "scans": [{
+                "x": 10, "y": 64, "z": -5, "signs": signs, "withdrawn": True,
+                "observationId": observation_id,
+            }],
+        })
+        assert response.status_code == 200, response.text
+
+    now[0] += 30
+    scan([map_sign], "unknown-same-sign")
+    [current] = lots(client, "filled_map")["listings"]
+    assert (current["count"], current["price"]) == (10, 9)
+
+    scan([["Новый рисунок", "", "1 шт - 9 алм", NICK]], "unknown-changed-sign")
+    assert lots(client, "filled_map")["listings"] == []
+
+    now[0] += 1
+    send(client, SELLER, NICK, barrel(10, item="filled_map", sign=map_sign))
+    scan([], "empty-sign-withdrawal")
+    assert lots(client, "filled_map")["listings"] == []
+    assert shop(client)["barrels"][0]["count"] == 10  # sign scans cannot touch private stock
+
+
 def test_payment_gap_and_paid_same_second_sellout(client, monkeypatch):
     now = tick_clock(monkeypatch)
     send(client, SELLER, NICK, barrel(10, payment=0))

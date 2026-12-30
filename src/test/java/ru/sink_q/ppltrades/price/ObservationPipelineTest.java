@@ -25,6 +25,7 @@ public final class ObservationPipelineTest {
         permanentFailuresDoNotBlockValidSuffix();
         outageAndRecoveryRespectAllLimits();
         saturatedQueueWarningsAreAggregated();
+        officialAddressesShareBacklog();
         scanDuplicatesAndDurableBinding();
         versionedAcknowledgements();
         largeOutboxAndLegacyImport();
@@ -35,6 +36,36 @@ public final class ObservationPipelineTest {
         adjacentChunksMustBeLoaded();
         initialBarrelPacketWithZeroState();
         System.out.println("ObservationPipelineTest: OK");
+    }
+
+    private static void officialAddressesShareBacklog() throws Exception {
+        Path dir = Files.createTempDirectory("ppl-alias");
+        try {
+            var limits = new ReportOutbox.Limits(5, 100_000, 100_000, 2, 3000);
+            var file = dir.resolve("legacy.json");
+            var box = new ReportOutbox(file, "scans", limits, true);
+            box.add("play.pepeland.net", "player", report(1));
+            box.add("alt2.pepeland.net", "other", report(2));
+            box.add("play.pepeland.net.example", "player", report(3));
+            var foreign = report(4);
+            foreign.addProperty("world", "other");
+            box.add("play.pepeland.net", "player", foreign);
+            box.add("alt2.pepeland.net", "player", report(5));
+            box.sync();
+            var restored = new ReportOutbox(file, "scans", limits, true);
+            restored.load(5);
+            check(restored.atCapacity(), "pause the scanner before refusing a record");
+            var batch = restored.prefix("alt2.pepeland.net", "player", "abc"::equals, 50);
+            check(batch.stream().map(ObservationPipelineTest::id).toList().equals(List.of("r1", "r5")),
+                    "aliases must keep FIFO order, world and account isolation");
+            check(ids(restored, "play.pepeland.net.example").equals(List.of("r3")), "untrusted suffix");
+            restored.acknowledge(batch);
+            check(restored.atCapacity(), "settling records still reserve disk space");
+            restored.sync();
+            check(!restored.atCapacity() && restored.size() == 3, "resume scanning after durable ack");
+        } finally {
+            cleanup(dir);
+        }
     }
 
     private static void saturatedQueueWarningsAreAggregated() throws Exception {
@@ -66,6 +97,9 @@ public final class ObservationPipelineTest {
         ChestMenu other = ChestMenu.threeRows(12, inventory);
         incoming.initializeContents(0, java.util.Collections.nCopies(incoming.slots.size(), ItemStack.EMPTY), ItemStack.EMPTY);
         var waiting = new BarrelCollector.Pending(incoming, new BlockPos(28, 3, -43), null);
+        check(waiting.stillOpen(incoming, null) && !waiting.stillOpen(other, null)
+                        && !waiting.stillOpen(null, null),
+                "Auxiliary screen init must preserve only the original open menu, not a reused ID");
         check(incoming.getStateId() == 0 && waiting.matches(incoming, null, 12),
                 "The full initial packet must trigger capture even with state ID zero");
         check(!waiting.matches(incoming, null, 13) && !waiting.matches(other, null, 12)

@@ -1,5 +1,6 @@
 """Signs read from outside the barrel: a price without stock, shown only as signListings."""
 
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -51,6 +52,22 @@ def listings(client: TestClient) -> dict:
     r = client.get("/v1/listings", params={"key": "redstone"})
     assert r.status_code == 200
     return r.json()
+
+
+def test_reparse_removes_old_rental_scans_without_losing_normal_sales(client: TestClient) -> None:
+    client.post("/v1/sign-scans", json=scans(scan(), scan(x=11)), headers=token()).raise_for_status()
+    rental = [SIGN[0], "Аренда", "1 час = 1 алм", "Seller"]
+    client.app.state.db._tx(lambda conn: conn.execute(
+        "UPDATE sign_scans SET signs_json=? WHERE x=10", (json.dumps([rental]),)))
+    def stored_price():
+        return client.app.state.db._tx(lambda conn: conn.execute(
+            "SELECT price_per_item FROM sign_scans WHERE x=10").fetchone()[0])
+
+    assert stored_price() > 0
+    assert [r["x"] for r in listings(client)["signListings"]] == [11]
+    client.post("/v1/admin/reparse", headers={"X-Admin-Token": "admin"}).raise_for_status()
+    assert stored_price() == 0
+    assert [r["x"] for r in listings(client)["signListings"]] == [11]
 
 
 def test_resolve_scan_checks_the_name_and_price() -> None:

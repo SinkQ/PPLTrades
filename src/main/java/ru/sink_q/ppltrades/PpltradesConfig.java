@@ -45,6 +45,9 @@ public final class PpltradesConfig {
     private static final int MAX_ALIAS_LENGTH = 128;
     private static final int MAX_ALIAS_ITEM_ID_LENGTH = 256;
     private static final Pattern ALIAS_ITEM_ID = Pattern.compile("(?:[a-z0-9_.-]+:)?[a-z0-9/._-]+");
+    public static final int MAX_FAVORITE_ITEMS = 512;
+    private static final int MAX_FAVORITE_ITEM_ID_LENGTH = 256;
+    private static final Pattern FAVORITE_ITEM_ID = Pattern.compile("(?:[a-z0-9_.-]+:)?[a-z0-9/._-]+");
 
     private static volatile PpltradesConfig instance = new PpltradesConfig();
 
@@ -73,6 +76,8 @@ public final class PpltradesConfig {
     public boolean showPrices = true;
     /** Дополнительные названия на табличках: {"minecraft:redstone_block": ["ред блок"]}. */
     public Map<String, List<String>> signSearchAliases = Map.of();
+    /** Локальное избранное каталога хранится как список ID предметов, без сетевой синхронизации. */
+    public List<String> favoriteItems = List.of();
 
     // --- подсказка с ценами ---------------------------------------------------------------------
     /** По какой клавише показывать категорию и цены в подсказке. */
@@ -102,8 +107,11 @@ public final class PpltradesConfig {
     // --- поиск по табличкам ----------------------------------------------------------------------
     /** Что писать в чат после запуска поиска по табличкам. */
     public SearchOverlay searchOverlay = SearchOverlay.ITEM_NAME;
-    public SearchCommandHandler searchCommandHandler = SearchCommandHandler.PPLTRADES;
+    public SearchCommandHandler searchCommandHandler = SearchCommandHandler.AUTO;
     public boolean signSearchClassicMode = false;
+    public TargetSort signSearchSort = TargetSort.PRICE;
+    public boolean signSearchNavigationHud = true;
+    public boolean signSearchResultsHud = true;
     public boolean signSearchKeyHints = false;
     public boolean signSearchThroughBlocks = true;
     public boolean signSearchHighlights = true;
@@ -124,8 +132,13 @@ public final class PpltradesConfig {
     // --- мои бочки -------------------------------------------------------------------------------
     /** Уведомления о покупках и закончившемся товаре в своих бочках (и сводка пропущенного при входе). */
     public boolean shopNotifications = true;
+    public boolean shopSoldOutAlerts = true;
+    public int shopLowStock = 8;
+    public int priceRefreshMinutes = 10;
+    public int walletRefreshMinutes = 5;
     /** Сообщать, когда кто-то выставил тот же товар дешевле. */
     public boolean shopUndercutAlerts = true;
+    public boolean shopMapCompetition = false;
 
     // --- биржа и кошелёк -------------------------------------------------------------------------
     /** Кнопка и клавиша биржи. */
@@ -142,6 +155,7 @@ public final class PpltradesConfig {
     public enum TooltipTrigger { SHIFT, ALT, CONTROL, ALWAYS }
 
     public enum PriceLayout { TABLE, COMPACT }
+    public enum TargetSort { PRICE, DISTANCE, STOCK, VALUE }
 
     public enum PriceUnit {
         AUTO, PIECE, STACK, SHULKER;
@@ -180,7 +194,7 @@ public final class PpltradesConfig {
 
     public enum SearchOverlay { OFF, ITEM_NAME, FILTER, BOTH }
 
-    public enum SearchCommandHandler { PPLTRADES, POCHATOK }
+    public enum SearchCommandHandler { PPLTRADES, POCHATOK, AUTO }
 
     public enum PanelStyle { MINIMAL, DETAILED }
 
@@ -250,7 +264,7 @@ public final class PpltradesConfig {
             loaded.searchOverlay = SearchOverlay.ITEM_NAME;
         }
         if (loaded.searchCommandHandler == null) {
-            loaded.searchCommandHandler = SearchCommandHandler.PPLTRADES;
+            loaded.searchCommandHandler = SearchCommandHandler.AUTO;
         }
         if (loaded.panelStyle == null) {
             loaded.panelStyle = PanelStyle.MINIMAL;
@@ -287,18 +301,24 @@ public final class PpltradesConfig {
                 throw new IOException();
             }
             normalizeEnumValue(root, "priceCurrency", PriceCurrency.values(), PriceCurrency.DIAMONDS);
+            normalizeEnumValue(root, "signSearchSort", TargetSort.values(), TargetSort.PRICE);
             normalizeEnumValue(root, "litematicaCurrency", PriceCurrency.values(), PriceCurrency.MIXED);
             normalizeEnumValue(root, "litematicaHighlightMode",
                     LitematicaHighlightMode.values(), LitematicaHighlightMode.WHITE);
             normalizeEnumValue(root, "panelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
             normalizeEnumValue(root, "dealPanelStyle", PanelStyle.values(), PanelStyle.MINIMAL);
+            normalizeFavoriteItems(root);
             PpltradesConfig loaded = GSON.fromJson(root, PpltradesConfig.class);
+            loaded.shopLowStock = Math.clamp(loaded.shopLowStock, 0, 1728);
+            loaded.priceRefreshMinutes = Math.clamp(loaded.priceRefreshMinutes, 5, 60);
+            loaded.walletRefreshMinutes = Math.clamp(loaded.walletRefreshMinutes, 5, 60);
             // New-install defaults must not expand data sharing on upgrade.
             if (!root.has("scanSigns") || root.get("scanSigns").isJsonNull()) loaded.scanSigns = false;
             if (!root.has("uploadPublicMapPreviews") || root.get("uploadPublicMapPreviews").isJsonNull()) {
                 loaded.uploadMapPreviews = false;
             }
             loaded.signSearchAliases = limitedAliases(loaded.signSearchAliases);
+            loaded.favoriteItems = limitedFavoriteItems(loaded.favoriteItems);
             normalizePriceCurrency(loaded);
             if (loaded.litematicaCurrency == null) {
                 loaded.litematicaCurrency = PriceCurrency.MIXED;
@@ -425,6 +445,7 @@ public final class PpltradesConfig {
         }
         config.proxy = proxyWithoutCredentials(config.proxy);
         config.signSearchAliases = limitedAliases(config.signSearchAliases);
+        config.favoriteItems = limitedFavoriteItems(config.favoriteItems);
         PrivateJsonFiles.write(path, PrivateJsonFiles.CONFIG_MAX_BYTES, writer -> GSON.toJson(config, writer));
     }
 
@@ -461,6 +482,50 @@ public final class PpltradesConfig {
             }
         }
         return result;
+    }
+
+    /** Keeps old configs compatible and bounds untrusted IDs loaded from the local JSON file. */
+    static List<String> limitedFavoriteItems(List<String> favorites) {
+        Map<String, Boolean> result = new LinkedHashMap<>();
+        if (favorites == null) {
+            return List.of();
+        }
+        for (String value : favorites) {
+            if (value == null) {
+                continue;
+            }
+            String id = value.strip();
+            if (id.isEmpty() || id.length() > MAX_FAVORITE_ITEM_ID_LENGTH
+                    || !FAVORITE_ITEM_ID.matcher(id).matches()) {
+                continue;
+            }
+            if (id.indexOf(':') < 0) {
+                id = "minecraft:" + id;
+            }
+            if (id.length() <= MAX_FAVORITE_ITEM_ID_LENGTH && !result.containsKey(id)
+                    && result.size() < MAX_FAVORITE_ITEMS) {
+                result.put(id, Boolean.TRUE);
+            }
+        }
+        return List.copyOf(result.keySet());
+    }
+
+    /** A malformed optional favorites field must not make an otherwise readable legacy config fail to load. */
+    private static void normalizeFavoriteItems(JsonObject root) {
+        JsonElement element = root.get("favoriteItems");
+        if (element == null || element.isJsonNull()) {
+            root.remove("favoriteItems");
+            return;
+        }
+        List<String> values = new ArrayList<>();
+        if (element.isJsonArray()) {
+            for (JsonElement value : element.getAsJsonArray()) {
+                if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+                    values.add(value.getAsString());
+                }
+            }
+        }
+        root.add("favoriteItems", GSON.toJsonTree(limitedFavoriteItems(values)));
     }
 
     /** Proxy authentication was never supported. Do not retain it, even in malformed input. */

@@ -21,6 +21,7 @@ import ru.sink_q.ppltrades.compat.litematica.LitematicaPrices;
 import ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.price.SignScanner;
 
 public class Ppltrades implements ClientModInitializer {
     public static final String MOD_ID = "ppltrades";
@@ -28,7 +29,6 @@ public class Ppltrades implements ClientModInitializer {
     public static final KeyMapping.Category KEY_CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
 
-    private static final int PRICES_REFRESH_TICKS = 10 * 60 * 20;
     /** Список торговых миров и номер свежей версии меняются редко. */
     private static final int CONFIG_REFRESH_TICKS = 30 * 60 * 20;
     /** Пока настройки не получены (сервер ответил ошибкой), бочки не читаются: спрашиваем чаще. */
@@ -96,13 +96,15 @@ public class Ppltrades implements ClientModInitializer {
         ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client, next) -> {
             PriceApi.invalidateCollection();
             BarrelCollector.reset();
+            // The next level may not be a trading world, so the scanner may never tick there.
+            SignScanner.reset();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             PriceApi.invalidateCollection();
             BarrelCollector.reset();
             ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
             ru.sink_q.ppltrades.exchange.WalletNotifier.reset();
-            ru.sink_q.ppltrades.price.SignScanner.onDisconnect();
+            SignScanner.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });
@@ -134,7 +136,7 @@ public class Ppltrades implements ClientModInitializer {
         ru.sink_q.ppltrades.exchange.WalletNotifier.tick(mc);
         ticks++;
         boolean retry = PriceApi.retryDue(); // после сбоя связи — и цены, и настройки
-        if (retry || ticks % PRICES_REFRESH_TICKS == 0) {
+        if (retry || ticks % (PpltradesConfig.get().priceRefreshMinutes * 60 * 20) == 0) {
             refreshVisiblePrices();
         }
         if (retry || ticks % CONFIG_REFRESH_TICKS == 0
@@ -150,7 +152,7 @@ public class Ppltrades implements ClientModInitializer {
         }
         if (isCollectingActive()) {
             BarrelCollector.tick(mc);
-            ru.sink_q.ppltrades.price.SignScanner.tick(mc);
+            SignScanner.tick(mc);
             if ((ticks % REPORTS_FLUSH_TICKS == 0 && PriceApi.hasQueued()) || PriceApi.hasFullBatch()) {
                 PriceApi.flush(PepeLand.currentAddress());
             }

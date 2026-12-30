@@ -14,11 +14,31 @@ import java.util.Map;
 public final class SignHintLogicTest {
     public static void main(String[] args) {
         parser();
+        rental();
         coOwners();
         names();
         advisor();
         lint();
         System.out.println("SignHintLogicTest: OK");
+    }
+
+    private static void rental() {
+        for (var sign : List.of(
+                List.of("губки аренда", "1 губка", "1 час = 1 алм", "CyHDooochok"),
+                List.of("Элитры", "аренда 1 алм 1 час"),
+                List.of("Элитры", "1 час 1 алм"),
+                List.of("Трезубец", "1 алм / час"),
+                List.of("Прокат элитр", "5 алм"),
+                List.of("Маяк", "3 аб в сутки"))) {
+            check(SignOfferParser.isRental(sign) && SignOfferParser.parse(sign) == null, "rental is not a sale: " + sign);
+        }
+        for (var sign : List.of(
+                List.of("Часы", "1 шт - 2 алм"),
+                List.of("Удача/Шёлк", "1 шт - 3 алм", "", "VidLex"),
+                List.of("редстоун", "1 ст - 1 алм"),
+                List.of("Ночное зрение", "8 мин", "2 алм"))) {
+            check(!SignOfferParser.isRental(sign) && SignOfferParser.parse(sign) != null, "sale stays a sale: " + sign);
+        }
     }
 
     private static void coOwners() {
@@ -119,6 +139,12 @@ public final class SignHintLogicTest {
     // --- название товара --------------------------------------------------------------------------
 
     private static void names() {
+        equal("pigstep", SignNames.discSongId("item.minecraft.music_disc_pigstep"), "music disc song id");
+        check(SignNames.discSongId("item.minecraft.stone") == null, "non-disc has no song id");
+        equal("Pigstep", SignNames.songTitle("Lena Raine - Pigstep"), "record song title omits author");
+        equal("Creator Music Box", SignNames.songTitle("Mojang Studios — Creator Music Box"),
+                "record song title handles an em dash");
+
         ItemNameIndex index = new ItemNameIndex(Map.ofEntries(
                 Map.entry("netherite_ingot", List.of("Незеритовый слиток", "Netherite Ingot", "незерит")),
                 Map.entry("netherite_block", List.of("Незеритовый блок", "Block of Netherite", "незеритовый бл")),

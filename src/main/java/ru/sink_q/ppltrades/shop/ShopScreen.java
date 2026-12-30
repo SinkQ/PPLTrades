@@ -3,6 +3,7 @@ package ru.sink_q.ppltrades.shop;
 import ru.sink_q.ppltrades.TextFit;
 import ru.sink_q.ppltrades.TimeText;
 import com.google.gson.JsonObject;
+import ru.sink_q.ppltrades.util.Json;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.ChatFormatting;
@@ -10,6 +11,7 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -136,7 +138,8 @@ public final class ShopScreen extends Screen {
         PriceApi.shopRequest("/v1/shop", null, (code, json) -> {
             ShopData.Overview loaded = code == 200 && json != null ? ShopData.overview(json) : null;
             if (loaded != null) {
-                ShopNotifier.onShopLoaded(loaded.barrels().size(), loaded.unread());
+                int own = (int) loaded.barrels().stream().filter(b -> b.owner() == null).count();
+                ShopNotifier.onShopLoaded(own, loaded.unread());
             }
             if (minecraft == null || minecraft.gui.screen() != this) {
                 return;
@@ -146,13 +149,11 @@ public final class ShopScreen extends Screen {
                 summary = ShopStats.summarize(data, data.generatedAt(), ZoneId.systemDefault());
                 selected = data.barrels().isEmpty() ? 0 : Math.clamp(selected, 0, data.barrels().size() - 1);
                 status = Status.READY;
+                if (tab == Tab.HISTORY && !historyLoading) loadHistory();
             } else {
                 status = code == 401 ? Status.UNAUTHORIZED : Status.ERROR;
             }
         });
-        if (tab == Tab.HISTORY) {
-            loadHistory();
-        }
     }
 
     private void loadHistory() {
@@ -160,9 +161,14 @@ public final class ShopScreen extends Screen {
         PriceApi.shopRequest("/v1/shop/events?limit=200", null, (code, json) -> {
             historyLoading = false;
             if (code == 200 && json != null) {
-                history = ShopData.events(json);
+                boolean includeMaps = PpltradesConfig.get().shopMapCompetition;
+                history = ShopData.events(json).stream().filter(e -> e.visibleForCompetition(includeMaps, data)).toList();
             }
         });
+    }
+
+    private static boolean showCompetition(ShopData.Barrel b) {
+        return PpltradesConfig.get().shopMapCompetition || !ShopData.isMapArt(b);
     }
 
     private ShopData.Barrel current() {
@@ -197,10 +203,10 @@ public final class ShopScreen extends Screen {
             }
         });
         highlight.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.highlight.tooltip")));
-        untrack = addButton(Component.translatable("ppltrades.shop.untrack"), ButtonStyle.DANGER, () -> {
+        untrack = addButton(tr("not_mine"), ButtonStyle.DANGER, () -> {
             ShopData.Barrel barrel = current();
-            if (barrel != null) {
-                untrack(barrel);
+            if (barrel != null && barrel.owner() == null) {
+                confirmUntrack(barrel, false);
             }
         });
         untrack.setTooltip(Tooltip.create(Component.translatable("ppltrades.shop.untrack.tooltip")));
@@ -243,7 +249,8 @@ public final class ShopScreen extends Screen {
         List<Rect> buttons = layout.footerButtons(font.width(highlight.getMessage()) + 16,
                 font.width(untrack.getMessage()) + 16);
         place(highlight, buttons.get(0), actions);
-        place(untrack, buttons.get(1), actions);
+        ShopData.Barrel chosen = current();
+        place(untrack, buttons.get(1), actions && chosen != null && chosen.owner() == null);
     }
 
     private static void place(TradeScreenButton button, Rect bounds, boolean show) {
@@ -267,16 +274,34 @@ public final class ShopScreen extends Screen {
     }
 
     private void highlight(ShopData.Barrel b) {
+        BlockPos pos = new BlockPos(b.x(), b.y(), b.z());
         if (!BarrelHighlight.inCurrentWorld(b.world(), b.dimension())) {
             notice = Component.translatable("ppltrades.shop.highlight.failed");
-        } else if (BarrelHighlight.showOwnBarrel(new BlockPos(b.x(), b.y(), b.z()))) {
+        } else if (b.owner() != null ? BarrelHighlight.show(pos) : BarrelHighlight.showOwnBarrel(pos)) {
             SignSearch.returnToWorld(this);
         } else {
-            notice = Component.translatable("ppltrades.shop.highlight.missing");
+            confirmUntrack(b, true);
         }
     }
 
+    private void confirmUntrack(ShopData.Barrel b, boolean missing) {
+        Minecraft mc = minecraft;
+        if (b.owner() != null || mc == null || mc.gui.screen() != this) {
+            return;
+        }
+        mc.gui.setScreen(new ConfirmScreen(yes -> {
+            mc.gui.setScreen(this);
+            if (yes) {
+                untrack(b);
+            }
+        }, tr(missing ? "highlight.missing" : "not_mine"),
+                tr("not_mine.confirm", ShopText.coords(b.x(), b.y(), b.z()))));
+    }
+
     private void untrack(ShopData.Barrel b) {
+        if (b.owner() != null) {
+            return;
+        }
         JsonObject body = new JsonObject();
         body.addProperty("world", b.world());
         body.addProperty("dimension", b.dimension());
@@ -287,7 +312,8 @@ public final class ShopScreen extends Screen {
             if (minecraft == null || minecraft.gui.screen() != this) {
                 return;
             }
-            notice = Component.translatable(code == 200 ? "ppltrades.shop.untracked" : "ppltrades.shop.error");
+            notice = code != 200 || json == null || !json.has("removed") ? tr("error")
+                    : tr(Json.bool(json, "removed") ? "untracked" : "already_removed");
             load();
         });
     }
@@ -474,7 +500,9 @@ public final class ShopScreen extends Screen {
         int mx = hoverable ? mouseX : Integer.MIN_VALUE;
         int my = hoverable ? mouseY : Integer.MIN_VALUE;
         long soldOut = data.barrels().stream().filter(ShopData.Barrel::soldOut).count();
-        long undercut = data.barrels().stream().filter(b -> b.competition().cheaper() > 0 && !b.soldOut()).count();
+        long undercut = data.barrels().stream().filter(ShopScreen::showCompetition)
+                .filter(b -> b.competition().cheaper() > 0 && !b.soldOut()).count();
+        boolean comparable = data.barrels().stream().anyMatch(b -> !b.soldOut() && showCompetition(b));
 
         int cols = width >= 360 ? 4 : 2;
         int gap = ShopLayout.GAP;
@@ -499,7 +527,8 @@ public final class ShopScreen extends Screen {
                         soldOut > 0 ? tr("card.barrels.sold_out", soldOut) : tr("card.barrels.ok"),
                         soldOut > 0 ? BAD : GOOD),
                 new Card(tr("card.competition"),
-                        undercut > 0 ? tr("card.competition.undercut", undercut) : tr("card.competition.best"),
+                        !comparable ? Component.literal("—") : undercut > 0
+                                ? tr("card.competition.undercut", undercut) : tr("card.competition.best"),
                         tr("card.streak", s.streakDays(), s.activeDays()), undercut > 0 ? BAD : MUTED),
         };
         int cardsHeight = ((cards.length + cols - 1) / cols) * (cardH + gap) - gap;
@@ -672,12 +701,15 @@ public final class ShopScreen extends Screen {
             Component revenue = ShopText.money(b.sales().week().revenue(), false);
             g.text(font, clip(ShopText.itemName(b.item(), b.variant()), textW - 6), left + 22, y + 3, TEXT, false);
             Component stock = b.soldOut() ? tr("sold_out") : tr("in_stock", b.count());
-            g.text(font, stock, left + 22, y + 12, b.soldOut() ? BAD : MUTED, false);
+            if (b.owner() != null) {
+                stock = Component.empty().append(stock).append(" · ").append(b.owner());
+            }
+            g.text(font, clip(stock, textW), left + 22, y + 12, b.soldOut() ? BAD : MUTED, false);
             int rx = left + lw - font.width(revenue) - 5;
             if (rx > left + 22 + font.width(stock) + 4) {
                 g.text(font, revenue, rx, y + 12, ACCENT_TEXT, false);
             }
-            if (b.competition().cheaper() > 0 && !b.soldOut()) {
+            if (showCompetition(b) && b.competition().cheaper() > 0 && !b.soldOut()) {
                 g.fill(left + lw - 5, y + 3, left + lw - 3, y + 9, BAD);
             }
         }
@@ -719,6 +751,10 @@ public final class ShopScreen extends Screen {
         g.text(font, clip(Component.empty().append(ShopText.coords(b.x(), b.y(), b.z())).append(" · ")
                 .append(tr("updated", TimeText.agoSince(b.lastSeen()))), w - 20), x + 20, y + font.lineHeight + 1, MUTED, false);
         y += 24;
+        if (b.owner() != null) {
+            g.text(font, clip(tr("detail.owner", b.owner()), w), x, y, ACCENT_TEXT, false);
+            y += line;
+        }
 
         if (b.soldOut()) {
             g.text(font, clip(tr("detail.sold_out"), w), x, y, BAD, false);
@@ -736,7 +772,7 @@ public final class ShopScreen extends Screen {
         y += line + 4;
 
         // Превью содержимого: 3 ряда по 9 ячеек, как в самой бочке.
-        if (b.slots() != null) {
+        if (b.slots() != null && !b.slots().isEmpty()) {
             ItemStack hovered = ItemStack.EMPTY;
             ShopData.Slot hoveredSlot = null;
             for (int i = 0; i < 27; i++) {
@@ -800,6 +836,20 @@ public final class ShopScreen extends Screen {
         y += line + 6;
 
         // Конкуренция
+        if (showCompetition(b)) {
+            y = renderCompetition(g, b, index, now, x, y, w, line);
+        }
+
+        for (List<String> sign : b.signs()) {
+            String text = String.join(" ", sign.stream().filter(l -> !l.isBlank()).toList());
+            g.text(font, clip(Component.literal("✎ " + text), w), x, y, MUTED, false);
+            y += line;
+        }
+        return y + 4;
+    }
+
+    private int renderCompetition(GuiGraphicsExtractor g, ShopData.Barrel b, int index, long now,
+                                  int x, int y, int w, int line) {
         ShopData.Competition c = b.competition();
         y = sectionTitle(g, x, y, w, tr("detail.competition"));
         if (c.partial()) {
@@ -848,15 +898,7 @@ public final class ShopScreen extends Screen {
                 y += line;
             }
         }
-        y += 6;
-
-        // Таблички
-        for (List<String> sign : b.signs()) {
-            String text = String.join(" ", sign.stream().filter(l -> !l.isBlank()).toList());
-            g.text(font, clip(Component.literal("✎ " + text), w), x, y, MUTED, false);
-            y += line;
-        }
-        return y + 4;
+        return y + 6;
     }
 
     /** Подзаголовок раздела с разделительной линией, как в окне предмета. */
@@ -888,22 +930,39 @@ public final class ShopScreen extends Screen {
             return;
         }
         Rect clip = ShopLayout.clip(layout.content());
-        heights.put(Area.HISTORY, history.size() * HISTORY_ROW);
+        int detailHeight = font.lineHeight + 4;
+        int contentHeight = history.size() * HISTORY_ROW;
+        for (var event : history) if (event.underpayment() != null) contentHeight += detailHeight;
+        heights.put(Area.HISTORY, contentHeight);
         int offset = scroll(Area.HISTORY);
         g.enableScissor(clip.x(), clip.y(), clip.right(), clip.bottom());
-        for (int i = Math.max(0, offset / HISTORY_ROW); i < history.size(); i++) {
-            int y = clip.y() - offset + i * HISTORY_ROW;
+        int nextY = clip.y() - offset;
+        for (int i = 0; i < history.size(); i++) {
+            int y = nextY;
             if (y >= clip.bottom()) {
                 break;
             }
             ShopData.Event e = history.get(i);
+            nextY += HISTORY_ROW + (e.underpayment() == null ? 0 : detailHeight);
+            if (nextY <= clip.y()) continue;
             if ((i & 1) == 0) {
-                g.fill(clip.x(), y, clip.right(), y + HISTORY_ROW, STRIPE);
+                g.fill(clip.x(), y, clip.right(), nextY, STRIPE);
             }
             g.item(ShopText.stack(e.item()), clip.x() + 1, y + 1);
-            int color = e.isSoldOut() ? BAD : e.isUndercut() ? WARN : TEXT;
-            g.text(font, clip(ShopText.event(e, true), clip.width() - 24), clip.x() + 22,
+            int color = e.isSoldOut() ? BAD : e.isUndercut() || e.underpayment() != null ? WARN : TEXT;
+            Component text = e.underpayment() == null ? ShopText.event(e, true)
+                    : ShopText.when(e.ts(), e.since()).append(" · ").append(ShopText.underpaymentTitle(e));
+            int textWidth = clip.width() - 24;
+            g.text(font, clip(text, textWidth), clip.x() + 22,
                     y + (HISTORY_ROW - font.lineHeight + 1) / 2, color, false);
+            if (e.underpayment() != null) {
+                var details = ShopText.underpaymentDetail(e.underpayment());
+                g.text(font, clip(details, textWidth), clip.x() + 22, y + HISTORY_ROW, TEXT, false);
+                if (clip.contains(mx, my) && my >= y && my < nextY) {
+                    g.setComponentTooltipForNextFrame(font, List.of(ShopText.underpaymentTitle(e),
+                            details, ShopText.coords(e.x(), e.y(), e.z())), mx, my);
+                }
+            }
         }
         g.disableScissor();
         drawScrollbar(g, Area.HISTORY, mx, my);

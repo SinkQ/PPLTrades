@@ -97,7 +97,9 @@ public final class SignSearch {
         if (stack == null || stack.isEmpty()) {
             return;
         }
-        if (search) {
+        if (search && event.hasShiftDown()) {
+            new ItemInfoScreen(screen, stack).openSearchFilters(screen);
+        } else if (search) {
             search(stack);
         } else {
             Minecraft.getInstance().gui.setScreen(new ItemInfoScreen(screen, stack));
@@ -110,6 +112,10 @@ public final class SignSearch {
     }
 
     static boolean search(ItemStack stack, Runnable afterStarted) {
+        return search(stack, null, afterStarted);
+    }
+
+    static boolean search(ItemStack stack, SignSearchWorld.OfferFilter filter, Runnable afterStarted) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || stack.isEmpty()) {
             return false;
@@ -122,7 +128,7 @@ public final class SignSearch {
                 String title = enchantments.entrySet().stream()
                         .map(entry -> Enchantment.getFullname(entry.getKey(), entry.getIntValue()).getString())
                         .sorted().collect(Collectors.joining(", "));
-                return launchItemSearch(variant, query -> SignSearchWorld.startBook(mc, query, stack), () -> {
+                return launchItemSearch(variant, query -> SignSearchWorld.startBook(mc, query, stack, filter), () -> {
                     notifySearch(mc, Component.literal(title), variant);
                     afterStarted.run();
                 });
@@ -135,7 +141,7 @@ public final class SignSearch {
         Component itemName = stack.getItemName();
         String mask = SignSearchMask.build(vanillaPath, entry == null ? null : entry.mask(), itemName.getString(),
                 PpltradesConfig.get().signSearchAliases.get(id.toString()));
-        return launchItemSearch(mask, query -> SignSearchWorld.startMask(mc, query, stack), () -> {
+        return launchItemSearch(mask, query -> SignSearchWorld.startMask(mc, query, stack, filter), () -> {
             notifySearch(mc, itemName, mask);
             afterStarted.run();
         });

@@ -36,7 +36,7 @@ import static ru.sink_q.ppltrades.sign.SignSearchSession.Style.EMPTY;
 
 final class SignSearchRenderer {
     private static final int SEARCH_EDGE = 0xFF91F4DB;
-    private static final int BEST_EDGE = 0xFFFFCF64;
+    static final int BEST_EDGE = 0xFFFFCF64;
     private static final int EMPTY_EDGE = 0x4C8D9A9F;
     private static final int EDGE_SHADOW = 0xD8121920;
     private static final int CLASSIC_BACKGROUND = 0xD51B1E26;
@@ -67,7 +67,7 @@ final class SignSearchRenderer {
             return;
         }
         var camera = state.levelRenderState.cameraRenderState;
-        var tints = BarrelHighlight.visible(mc.level, camera.pos, config);
+        var tints = BarrelHighlight.visible(mc.level, camera.pos, config, SignSearchWorld.active(mc.level));
         tints.values().removeIf(target -> !camera.cullFrustum.isVisible(new AABB(target.barrel())));
         if (!config.signSearchClassicMode) {
             var candidates = SignSearchGeometry.byPriority(SignSearchWorld.snapshot(mc.level), camera.pos).iterator();
@@ -91,7 +91,7 @@ final class SignSearchRenderer {
         var barrels = new BarrelHudHighlight.Frame(camera.pos, viewProjection, width, height);
         boolean classic = config.signSearchClassicMode, throughBlocks = config.signSearchThroughBlocks;
         boolean hudHighlights = config.signSearchHighlights && !drawsWithWorldDepth(config);
-        var explicit = hudHighlights ? BarrelHighlight.visible(mc.level, camera.pos, config)
+        var explicit = hudHighlights ? BarrelHighlight.visible(mc.level, camera.pos, config, SignSearchWorld.active(mc.level))
                 : Map.<BlockPos, BarrelHighlight.Tint>of();
         var markers = frame.visible(snapshot, SignSearchGeometry.MAX_MARKERS,
                 marker -> project(frame, barrels, marker, mc.level, classic, throughBlocks,

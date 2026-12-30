@@ -105,14 +105,35 @@ def test_valid_code_creates_the_same_site_session(client, mc):
     assert mc.requests[0].headers["x-mc-oauth-secret"] == MC_SECRET
     assert str(mc.requests[0].url) == f"{MC_URL}/code/{code}"
     assert client.get("/v1/site-login/session").json() == {"account": ACCOUNT}
+    exchange = client.get("/v1/exchange/account")
+    assert exchange.status_code == 200 and exchange.json()["uuid"] == ACCOUNT["uuid"]
+    assert exchange.headers["cache-control"] == "no-store"
     # Single use upstream: replay fails and does not disturb the session.
     assert submit(client, code).status_code == 400
     assert client.get("/v1/site-login/session").json() == {"account": ACCOUNT}
     # Logout works exactly as for mod-approved sessions.
     assert client.post("/v1/site-login/logout", json={}, headers={"Origin": ORIGIN}).json() == {"ok": True}
+    assert client.get("/v1/exchange/account").status_code == 401
     assert client.get("/v1/site-login/session", headers={"Cookie": f"{SESSION}={session.value}"}).json() == {
         "account": None,
     }
+
+
+def test_official_mirror_has_its_own_login_session(client, mc):
+    mirror = config.SITE_LOGIN_MIRROR_ORIGIN
+    with TestClient(client.app, base_url=mirror) as browser:
+        headers = {"Origin": mirror, "Sec-Fetch-Site": "same-origin"}
+        pairing = browser.post("/v1/site-login/start", headers=headers, json={"nickname": "Steve"})
+        assert pairing.status_code == 200 and pairing.json()["code"]
+        response = browser.post("/v1/site-login/mc-code", headers=headers, json={"code": mc.issue()})
+        assert response.status_code == 200 and response.json()["account"] == ACCOUNT
+        assert cookie(response, SESSION)["secure"] and not cookie(response, SESSION)["domain"]
+        assert browser.get("/v1/site-login/session").json()["account"] == ACCOUNT
+        assert client.get("/v1/site-login/session").json()["account"] is None
+        assert browser.post("/v1/site-login/logout", headers={**headers, "Sec-Fetch-Site": "cross-site"},
+                            json={}).status_code == 403
+        assert browser.post("/v1/site-login/logout", headers={**headers, "Origin": mirror + ".example"},
+                            json={}).status_code == 403
 
 
 def test_new_login_supersedes_previous_session_and_pending_pairing(client, mc):

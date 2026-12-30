@@ -23,7 +23,7 @@ public final class MapPreviewTest {
             throw new AssertionError("New installations should upload public map previews by default");
         }
         testPreviewEncoding();
-        testBatchPreviewTrimming();
+        testBatchPreviewsSurviveSplit();
         testDisabledPreviewStripping();
     }
 
@@ -51,38 +51,70 @@ public final class MapPreviewTest {
         }
     }
 
-    private static void testBatchPreviewTrimming() {
+    private static void testBatchPreviewsSurviveSplit() throws Exception {
         List<JsonObject> reports = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
             JsonObject report = new JsonObject();
             report.addProperty("item", "filled_map");
             report.addProperty("mapPreview", "A".repeat(MapPreview.MAX_BASE64_CHARS));
+            JsonObject mapSet = new JsonObject();
+            mapSet.addProperty("kind", "shulker");
+            mapSet.addProperty("count", i + 1);
+            report.add("mapSet", mapSet);
+            report.add("slots", JsonParser.parseString("""
+                    [{"slot":0,"item":"shulker_box","count":1,"contents":[{"item":"filled_map","count":%d}]}]
+                    """.formatted(i + 1)));
             reports.add(report);
         }
 
         PpltradesConfig config = PpltradesConfig.get();
         boolean oldUploadMapPreviews = config.uploadMapPreviews;
-        String body;
+        List<String> sentBodies = new ArrayList<>();
+        List<JsonObject> acknowledged = new ArrayList<>();
         try {
             config.uploadMapPreviews = true;
-            body = PriceApi.serializeBatchBody("test", "server", reports);
+            String fullBody = PriceApi.serializeBatchBody("test", "server", reports);
+            if (fullBody.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= ReportBatch.MAX_BYTES) {
+                throw new AssertionError("Fixture should require ordered batch splitting");
+            }
+            boolean sent = ReportBatch.send(reports,
+                    batch -> PriceApi.serializeBatchBody("test", "server", batch),
+                    body -> {
+                        if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > ReportBatch.MAX_BYTES) {
+                            throw new AssertionError("ReportBatch sent an oversized body");
+                        }
+                        sentBodies.add(body);
+                        return ReportBatch.Outcome.ACCEPTED;
+                    }, acknowledged::addAll);
+            if (!sent || acknowledged.size() != reports.size()) {
+                throw new AssertionError("All reports should be acknowledged after splitting");
+            }
         } finally {
             config.uploadMapPreviews = oldUploadMapPreviews;
         }
-        if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 65_536) {
-            throw new AssertionError("Serialized report batch exceeds the HTTP body limit");
-        }
         for (JsonObject report : reports) {
-            if (!report.has("mapPreview")) {
-                throw new AssertionError("Serializing must not mutate the queued report");
+            if (!report.has("mapPreview") || !report.has("mapSet")) {
+                throw new AssertionError("Serialization must not mutate queued map data");
             }
         }
-        JsonArray serializedReports = com.google.gson.JsonParser.parseString(body)
-                .getAsJsonObject().getAsJsonArray("reports");
-        long remaining = serializedReports.asList().stream()
-                .filter(report -> report.getAsJsonObject().has("mapPreview")).count();
-        if (remaining == 0 || remaining >= reports.size()) {
-            throw new AssertionError("Expected only the previews needed to be trimmed");
+        long transmittedPreviews = 0;
+        for (String body : sentBodies) {
+            JsonArray serializedReports = JsonParser.parseString(body).getAsJsonObject().getAsJsonArray("reports");
+            transmittedPreviews += serializedReports.asList().stream()
+                    .filter(report -> report.getAsJsonObject().has("mapPreview")).count();
+            if (serializedReports.asList().stream().anyMatch(report -> !report.getAsJsonObject().has("mapSet"))) {
+                throw new AssertionError("Batch compaction discarded mapSet");
+            }
+            for (var entry : serializedReports) {
+                var report = entry.getAsJsonObject();
+                var contents = report.getAsJsonArray("slots").get(0).getAsJsonObject().getAsJsonArray("contents");
+                if (!contents.get(0).getAsJsonObject().get("count").equals(report.getAsJsonObject("mapSet").get("count"))) {
+                    throw new AssertionError("Map set lost its matching inventory");
+                }
+            }
+        }
+        if (transmittedPreviews != reports.size()) {
+            throw new AssertionError("Batch splitting or compaction lost map previews");
         }
     }
 

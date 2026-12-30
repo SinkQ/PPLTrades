@@ -1,8 +1,9 @@
 """Seller dashboard: a player's own trade barrels, inferred purchases and notifications.
 
 The first matching account claims a barrel using its sign's seller line. This is a client-reported
-claim, not independent proof of Minecraft ownership. A fresh observation from another account only
-updates the dashboard when the sign still identifies the same seller:
+claim, not independent proof of Minecraft ownership. Later observations only update the dashboard
+when the sign still identifies the same seller. Replacing a claim with a different seller/product
+requires a stocked opening corroborated by another authenticated account:
 
 * less of the same product than before, seen by someone else -> an inferred purchase (``sale`` event);
 * nothing left -> also a ``sold_out`` event, so the owner knows to restock;
@@ -14,6 +15,9 @@ visitors, unobserved restocks and withdrawals can affect these deltas. Purchases
 barrel are only noticed on the next observation, so an event carries ``since`` (previous observation) and
 ``ts`` (when the change was seen). Events stay unread until the owner's mod acknowledges them, within
 the event-count and 90-day retention limits.
+
+A possible underpayment is optional metadata on a sale with a measured positive payment delta and
+unchanged product and terms. It is an observation, not a balance adjustment or proof against a buyer.
 
 Competition: priced observations of another barrel with the same product are compared with fresh owners'
 prices within bounded candidate/link limits. A cheaper offer creates an ``undercut`` event once per
@@ -45,6 +49,7 @@ from .db import Database
 from .market import NICK_RE, seller_of
 from .matching import EMPTY_ITEM, SOLD_OUT_VARIANT, UNRESOLVED_VARIANT
 from .observations import admit_receipt, advance_public, capture_ms, visit_nonce, prune_receipts, record_outcome, reserve_order
+from .parser import parse_actual_offer, shulker_size
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shop_barrels (
@@ -67,6 +72,7 @@ CREATE TABLE IF NOT EXISTS shop_barrels (
     last_seen INTEGER NOT NULL,
     history_after INTEGER NOT NULL DEFAULT 0,
     payment_known INTEGER NOT NULL DEFAULT 0,
+    empty_since INTEGER NULL,
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_barrels_owner ON shop_barrels(owner_uuid);
@@ -89,6 +95,8 @@ CREATE TABLE IF NOT EXISTS shop_events (
     quantity INTEGER NOT NULL DEFAULT 0,
     revenue REAL NULL,
     estimated INTEGER NOT NULL DEFAULT 0 CHECK (estimated IN (0, 1)),
+    expected_payment REAL NULL,
+    remaining INTEGER NULL,
     delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
     -- keyed hash of the buyer (never returned), only for purchases seen by the buyer's own mod
     buyer TEXT NULL,
@@ -143,9 +151,41 @@ CREATE TABLE IF NOT EXISTS shop_observation_clock (
     PRIMARY KEY (world, dimension, x, y, z)
 );
 CREATE INDEX IF NOT EXISTS idx_shop_clock_received ON shop_observation_clock(received_at);
+-- Only Mojang verification can replace an alias. An already-issued token can seed the
+-- directory once per UUID, and only for a nickname the directory has never seen.
+CREATE TABLE IF NOT EXISTS shop_friend_seen_accounts (
+    uuid TEXT PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shop_friend_aliases (
+    name TEXT PRIMARY KEY,
+    first_uuid TEXT NOT NULL,
+    current_uuid TEXT UNIQUE,
+    display_name TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shop_friend_requests (
+    id INTEGER PRIMARY KEY,
+    requester_uuid TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    target_uuid TEXT NULL,
+    awaiting_retry INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shop_friend_requests_owner ON shop_friend_requests(requester_uuid, created_at);
+CREATE TABLE IF NOT EXISTS shop_replacement_witnesses (
+    world TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    z INTEGER NOT NULL,
+    reporter_uuid TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    terms TEXT NOT NULL,
+    PRIMARY KEY (world, dimension, x, y, z)
+);
 """
 
 MAX_BARRELS_PER_OWNER = 200
+MAX_FRIENDS = 10
 # Old queued observations do not rewind current state. A later fresh comparison may infer a net
 # change, but cannot recover unobserved purchases/restocks individually.
 MAX_OBSERVATION_AGE = 3600
@@ -158,6 +198,7 @@ HISTORY_SECONDS = 30 * 86400
 MAX_HISTORY_ROWS = 5000
 # Listings seen within this period count as current competitors.
 COMPETITION_SECONDS = 7 * 86400
+EMPTY_GRACE_SECONDS = 24 * 3600
 # Best-effort notification coverage, not an exhaustive product-wide join. Existing links take
 # priority over new candidates; both sides of the graph are capped, without evicting live links
 # just to admit a new competitor (which would allow notification churn).
@@ -167,10 +208,11 @@ CLOCK_RETENTION_SECONDS = COMPETITION_SECONDS
 # Prices are floats per item: ignore differences below this relative tolerance.
 PRICE_EPSILON = 1e-6
 _OWNER_LINE = re.compile(r"(?:продавец|владелец|seller|owner)\s*:\s*([A-Za-z0-9_]{3,16})[.!]?", re.IGNORECASE)
+_PLACE = "world=? AND dimension=? AND x=? AND y=? AND z=?"
 
 
-def sign_identifies_owner(signs: list[list[str]], name: str) -> bool:
-    """Prefer a unique explicit seller field, otherwise a unique trailing nickname."""
+def _sign_owner(signs: list[list[str]]) -> str | None:
+    """Resolve a unique explicit owner or trailing nickname; conflicting fields are ambiguous."""
     explicit = set()
     trailing = set()
     for sign in signs:
@@ -179,11 +221,20 @@ def sign_identifies_owner(signs: list[list[str]], name: str) -> bool:
             if match := _OWNER_LINE.fullmatch(line):
                 explicit.add(match[1].casefold())
         if lines and (lines[-1][0] >= 2 or len(lines) > 1):
-            for _, line in reversed(lines):
-                if not NICK_RE.fullmatch(line):
+            last = lines[-1][0] + 1
+            for index, line in reversed(lines):
+                # A standalone first-line title separated from the seller field is not a
+                # second nickname. Adjacent nicknames still make the field ambiguous.
+                if (index == 0 and last > 1) or not NICK_RE.fullmatch(line):
                     break
                 trailing.add(line.casefold())
-    return bool(name) and (explicit or trailing) == {name.casefold()}
+                last = index
+    names = explicit | trailing
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def sign_identifies_owner(signs: list[list[str]], name: str) -> bool:
+    return bool(name) and _sign_owner(signs) == name.casefold()
 
 
 _NAME_CHARS = "A-Za-z0-9_"
@@ -241,6 +292,14 @@ def _revenue(sold: int, price: float | None, old_payment: int | None, new_paymen
     return None, False
 
 
+def _underpayment(row: sqlite3.Row) -> dict:
+    expected = row["expected_payment"]
+    if expected is None:
+        return {}
+    actual = row["revenue"]
+    return {"underpayment": {"expected": expected, "actual": actual, "difference": expected - actual}}
+
+
 class ShopStore:
     def __init__(self, db: Database, *, event_retention_days: int = 0, max_events_per_owner: int = 0) -> None:
         """event_retention_days / max_events_per_owner: 0 keeps sale history forever / uncapped."""
@@ -254,6 +313,19 @@ class ShopStore:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN history_after INTEGER NOT NULL DEFAULT 0")
             if "payment_known" not in columns:
                 db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN payment_known INTEGER NOT NULL DEFAULT 0")
+            if "empty_since" not in columns:
+                db._conn.execute("ALTER TABLE shop_barrels ADD COLUMN empty_since INTEGER")
+                # Legacy rows retain the previous product. Only an explicit empty inventory
+                # and a measured zero payment are safe evidence for retroactive expiry.
+                db._conn.execute("UPDATE shop_barrels SET empty_since=last_seen WHERE count=0 "
+                                 "AND payment_known=1 AND payment=0 AND slots_json='[]'")
+            db._conn.execute("CREATE INDEX IF NOT EXISTS idx_shop_empty_since ON shop_barrels(empty_since) "
+                             "WHERE empty_since IS NOT NULL")
+            columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_events)")}
+            if "expected_payment" not in columns:
+                db._conn.execute("ALTER TABLE shop_events ADD COLUMN expected_payment REAL")
+            if "remaining" not in columns:
+                db._conn.execute("ALTER TABLE shop_events ADD COLUMN remaining INTEGER")
             clock_columns = {r[1] for r in db._conn.execute("PRAGMA table_info(shop_observation_clock)")}
             for field, declaration in (("observation_order", "INTEGER NOT NULL DEFAULT 0"),
                                        ("reporter_uuid", "TEXT"), ("capture_ms", "INTEGER")):
@@ -286,8 +358,9 @@ class ShopStore:
 
     def ingest(self, rows: list[dict[str, Any]], duplicate_window: int, *,
                changed_keys: set[tuple[str, str]] | None = None, outcomes: dict | None = None,
-               secret: str | None = None) -> tuple[int, int, int]:
-        """Commit each receipt with both projections; rows in a batch see previous rows."""
+               secret: str | None = None,
+               connection: sqlite3.Connection | None = None) -> tuple[int, int, int]:
+        """Ingest receipts and projections together, optionally in the caller's write transaction."""
         def run(conn: sqlite3.Connection) -> tuple[int, int, int]:
             accepted = duplicates = unparsed = 0
             for received in rows:
@@ -315,7 +388,7 @@ class ShopStore:
                 unparsed += u
             return accepted, duplicates, unparsed
 
-        return self.db._tx(run, immediate=True)
+        return run(connection) if connection is not None else self.db._tx(run, immediate=True)
 
     @staticmethod
     def _receive(conn: sqlite3.Connection, row: dict, outcomes: dict | None, secret: str | None) -> str:
@@ -327,10 +400,11 @@ class ShopStore:
         return status
 
     def _process_one(self, conn: sqlite3.Connection, row: dict, legacy: tuple[str | None, sqlite3.Row | None]) -> int:
-        if self._admit(conn, row, legacy) != "accepted":
+        status = self._admit(conn, row, legacy)
+        if status not in {"accepted", "replacement"}:
             return 0
         row["verified_close"] = self._visit_evidence(conn, row)
-        return self._observe_one(conn, row) + self._competition(conn, row)
+        return self._observe_one(conn, row, replacement=status == "replacement") + self._competition(conn, row)
 
     @staticmethod
     def _legacy_ingestion(conn: sqlite3.Connection, r: dict) -> tuple[str | None, sqlite3.Row | None]:
@@ -353,9 +427,39 @@ class ShopStore:
         return token, seen
 
     @staticmethod
+    def _confirmed_replacement(
+        conn: sqlite3.Connection, place: tuple, prev: sqlite3.Row, r: dict[str, Any], seller: str | None, ts: int,
+    ) -> bool:
+        """Only a claimant's own opening can install new stock, after a matching independent opening."""
+        price = r.get("price_per_item")
+        if (seller is None or prev["item"] == r["item"] or r.get("phase") != "open"
+                or r["count"] <= 0 or price is None or price <= 0 or r.get("shulker_blind")
+                or _sold_out(r["item"], r["variant"]) or r["variant"] == UNRESOLVED_VARIANT):
+            return False
+        terms = json.dumps([r["item"], r["variant"], r["signs_json"], price], ensure_ascii=False)
+        if seller != r["name"].casefold():
+            conn.execute(
+                "INSERT INTO shop_replacement_witnesses VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(world,dimension,x,y,z) DO UPDATE SET "
+                "reporter_uuid=excluded.reporter_uuid, observed_at=excluded.observed_at, terms=excluded.terms "
+                "WHERE excluded.observed_at>=shop_replacement_witnesses.observed_at",
+                (*place, r["uuid"], ts, terms),
+            )
+            return False
+        witness = conn.execute(
+            f"SELECT 1 FROM shop_replacement_witnesses WHERE {_PLACE} AND reporter_uuid!=? AND terms=? "
+            "AND observed_at BETWEEN ? AND ? AND reporter_uuid NOT IN (SELECT uuid FROM bans)",
+            (*place, r["uuid"], terms, max(prev["last_seen"], r["ts"] - MAX_OBSERVATION_AGE), ts),
+        ).fetchone()
+        if witness is None:
+            return False
+        owned = conn.execute("SELECT COUNT(*) FROM shop_barrels WHERE owner_uuid=?", (r["uuid"],)).fetchone()[0]
+        return owned < MAX_BARRELS_PER_OWNER
+
+    @staticmethod
     def _admit(
         conn: sqlite3.Connection, r: dict[str, Any], legacy: tuple[str | None, sqlite3.Row | None],
-    ) -> Literal["accepted", "legacy_duplicate", "stale", "old", "untrusted"]:
+    ) -> Literal["accepted", "replacement", "legacy_duplicate", "stale", "old", "untrusted"]:
         """The private seller gate: ownership, retry heuristics, and live-stock age."""
         ts = r.get("observed_at", r["ts"])
         if ts > r["ts"]:
@@ -368,7 +472,7 @@ class ShopStore:
             "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
         prev = conn.execute(
-            "SELECT owner_uuid, owner_name, last_seen FROM shop_barrels "
+            "SELECT owner_uuid, owner_name, last_seen, item FROM shop_barrels "
             "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
         ).fetchone()
         if clock is not None:
@@ -385,13 +489,17 @@ class ShopStore:
                 "INSERT INTO shop_ingestions (reporter_uuid, token, observed_at, received_at) VALUES (?,?,?,?)",
                 (r["uuid"], token, ts, r["ts"]),
             )
+        replacement = False
         if prev is not None:
-            if prev["owner_uuid"] != r["uuid"] and not sign_identifies_owner(
-                json.loads(r["signs_json"]), prev["owner_name"],
-            ):
-                # Crowd observations do not authorize deleting/transferring another owner's claim.
-                # Only the authenticated owner's remove endpoint relinquishes it.
-                return "untrusted"
+            seller = _sign_owner(json.loads(r["signs_json"]))
+            # Use the current authenticated name after an account rename. Coordinates and UUID
+            # alone are not evidence that the owner's newly observed stock still belongs to them.
+            expected = (r["name"] if prev["owner_uuid"] == r["uuid"] else prev["owner_name"]).casefold()
+            if seller != expected:
+                replacement = ShopStore._confirmed_replacement(conn, place, prev, r, seller, ts)
+                if not replacement:
+                    return "untrusted"
+            conn.execute(f"DELETE FROM shop_replacement_witnesses WHERE {_PLACE}", place)
         conn.execute(
             "INSERT INTO shop_observation_clock (world,dimension,x,y,z,observed_at,received_at,observation_order,reporter_uuid,capture_ms) "
             "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
@@ -399,7 +507,7 @@ class ShopStore:
             "reporter_uuid=excluded.reporter_uuid,capture_ms=excluded.capture_ms",
             (*place, ts, r["ts"], r["observation_order"], r["uuid"], captured),
         )
-        return "accepted"
+        return "replacement" if replacement else "accepted"
 
     @staticmethod
     def _visit_evidence(conn: sqlite3.Connection, r: dict[str, Any]) -> bool:
@@ -445,7 +553,7 @@ class ShopStore:
                      "WHERE reporter_uuid=? AND observation_id=?", (r["uuid"], opening[1]))
         return opening[0] is None or r.get("payment") is None or r["payment"] > opening[0]
 
-    def _observe_one(self, conn: sqlite3.Connection, r: dict[str, Any]) -> int:
+    def _observe_one(self, conn: sqlite3.Connection, r: dict[str, Any], *, replacement: bool = False) -> int:
         place = (r.get("world", ""), r["dimension"], r["x"], r["y"], r["z"])
         signs = json.loads(r["signs_json"])
         ts = r.get("observed_at", r["ts"])
@@ -456,8 +564,14 @@ class ShopStore:
         ).fetchone()
         reporter_owns_sign = sign_identifies_owner(signs, r["name"])
 
+        if replacement:
+            # Do not carry private slots, payment, sales-rate baseline or links across owners.
+            # Historical events remain keyed to the previous owner's UUID.
+            self._store(conn, place, r, signs, ts, created_at=ts)
+            return 0
+
         if prev is None:
-            if not reporter_owns_sign:
+            if not reporter_owns_sign or (_sold_out(r["item"], r["variant"]) and not r.get("payment")):
                 return 0  # nobody tracks this barrel
             owned = conn.execute(
                 "SELECT COUNT(*) FROM shop_barrels WHERE owner_uuid=?", (r["uuid"],),
@@ -491,10 +605,26 @@ class ShopStore:
             price = prev["price_per_item"] if prev["price_per_item"] is not None else r.get("price_per_item")
             previous_payment = prev["payment"] if prev["payment_known"] else None
             revenue, estimated = _revenue(sold, price, previous_payment, r.get("payment"))
+            expected_payment = None
+            # A zero/decreasing delta can reflect a withdrawal, and an empty reading does not
+            # independently resolve the product/price. Do not treat either as a measured shortfall.
+            if (same_product and not sold_out_now and r["item"] not in {"diamond", "diamond_block"}
+                    and revenue is not None and not estimated
+                    and price is not None and price > 0 and prev["price_per_item"] == r.get("price_per_item")
+                    and prev["max_stack"] == r["max_stack"] and prev["signs_json"] == r["signs_json"]):
+                # Check exact whole-pack terms: alternate offers and partial packs do not
+                # establish the amount owed. Diamond goods themselves are counted as payment.
+                terms = parse_actual_offer(signs, r["max_stack"], expected_price=price,
+                                           shulker=shulker_size(r["item"], r["max_stack"]))
+                if terms is not None and sold % terms.pack_size == 0:
+                    expected = sold // terms.pack_size * terms.pack_price
+                    if expected > revenue:
+                        expected_payment = expected
             # Close-time changes can be associated with a reporter, but remain observations,
             # not transaction proofs (e.g. another player may have the barrel open too).
             buyer = r.get("buyer") if r.get("phase") == "close" else None
-            self._event(conn, prev, "sale", ts, prev["last_seen"], sold, revenue, estimated, buyer=buyer)
+            self._event(conn, prev, "sale", ts, prev["last_seen"], sold, revenue, estimated,
+                        buyer=buyer, expected_payment=expected_payment)
             events += 1
         if was_stocked and sold_out_now:
             self._event(conn, prev, "sold_out", ts, prev["last_seen"], 0, None, False)
@@ -530,6 +660,12 @@ class ShopStore:
             variant = variant if variant != SOLD_OUT_VARIANT else ""
         payment = r.get("payment") if r.get("payment") is not None else keep_payment
         slots = r.get("slots_json") if r.get("slots_json") is not None else keep_slots
+        # A missing product can mean other goods remain. Only expire a genuinely
+        # empty container; a new observation of the same state must not restart the timer.
+        empty = (r["item"] == EMPTY_ITEM and r.get("payment") == 0
+                 and r.get("slots_json") in (None, "[]") and not r.get("shulker_blind"))
+        if empty:
+            slots = "[]"
         existing = conn.execute(
             "SELECT item, variant, history_after FROM shop_barrels "
             "WHERE world=? AND dimension=? AND x=? AND y=? AND z=?", place,
@@ -547,16 +683,18 @@ class ShopStore:
             history_after = existing["history_after"]
         conn.execute(
             "INSERT INTO shop_barrels (world, dimension, x, y, z, owner_uuid, owner_name, item, variant, count, "
-            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
+            "max_stack, payment, price_per_item, signs_json, slots_json, created_at, last_seen, history_after, payment_known, empty_since) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(world, dimension, x, y, z) DO UPDATE SET "
             "owner_uuid=excluded.owner_uuid, owner_name=excluded.owner_name, item=excluded.item, "
             "variant=excluded.variant, count=excluded.count, max_stack=excluded.max_stack, "
             "payment=excluded.payment, price_per_item=excluded.price_per_item, signs_json=excluded.signs_json, "
             "slots_json=excluded.slots_json, created_at=excluded.created_at, last_seen=excluded.last_seen, "
-            "history_after=excluded.history_after, payment_known=excluded.payment_known",
+            "history_after=excluded.history_after, payment_known=excluded.payment_known, "
+            "empty_since=CASE WHEN excluded.empty_since IS NOT NULL "
+            "THEN COALESCE(shop_barrels.empty_since,excluded.empty_since) END",
             (*place, owner_uuid or r["uuid"], owner_name or r["name"], item, variant, count, max_stack,
              payment, price, json.dumps(signs, ensure_ascii=False), slots, created_at, ts, history_after,
-             int(r.get("payment") is not None)),
+             int(r.get("payment") is not None), ts if empty else None),
         )
 
     @staticmethod
@@ -648,10 +786,11 @@ class ShopStore:
                     budget -= 1
                     if budget == 0:
                         break
+        friends = self._linked(conn, competitor_owner) if mine and competitor_owner else {}
         events = 0
         for barrel, known in mine:
             place = (world, barrel["dimension"], barrel["x"], barrel["y"], barrel["z"])
-            if (place == competitor or barrel["owner_uuid"] == competitor_owner
+            if (place == competitor or barrel["owner_uuid"] == competitor_owner or barrel["owner_uuid"] in friends
                     or barrel["dimension"] != r["dimension"]  # competition stays within one dimension
                     or (barrel["item"], barrel["variant"]) != (r["item"], r["variant"])
                     or barrel["last_seen"] < cutoff or barrel["count"] <= 0
@@ -691,16 +830,18 @@ class ShopStore:
 
     def _event(self, conn: sqlite3.Connection, barrel: sqlite3.Row, kind: str, ts: int, since: int | None,
                quantity: int, revenue: float | None, estimated: bool, *, buyer: str | None = None,
+               expected_payment: float | None = None,
                price: float | None = None, my_price: float | None = None,
                competitor: tuple[int, int, int] | None = None) -> None:
         cx, cy, cz = competitor or (None, None, None)
         conn.execute(
             "INSERT INTO shop_events (owner_uuid, ts, since, kind, world, dimension, x, y, z, item, variant, "
-            "quantity, revenue, estimated, buyer, price, my_price, cx, cy, cz) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "quantity, revenue, estimated, expected_payment, buyer, price, my_price, cx, cy, cz, remaining) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (barrel["owner_uuid"], ts, since, kind, barrel["world"], barrel["dimension"], barrel["x"],
              barrel["y"], barrel["z"], barrel["item"], barrel["variant"], quantity, revenue, int(estimated),
-             buyer, price, my_price, cx, cy, cz),
+             expected_payment, buyer, price, my_price, cx, cy, cz,
+             barrel["count"] - quantity if kind == "sale" else None),
         )
         if self.max_events_per_owner > 0:
             excess = conn.execute(
@@ -713,33 +854,38 @@ class ShopStore:
 
     # --- owner API ----------------------------------------------------------------
 
-    def overview(self, uuid: str, now: int | None = None) -> dict:
+    def overview(self, uuid: str, now: int | None = None, *, include_friends: bool = False) -> dict:
         now = int(time.time()) if now is None else now
 
         def run(conn: sqlite3.Connection) -> dict:
+            friends = self._linked(conn, uuid) if include_friends else {}
+            owners = (uuid, *friends)
+            marks = ",".join("?" for _ in owners)
             barrels = conn.execute(
-                "SELECT * FROM shop_barrels WHERE owner_uuid=? ORDER BY item, variant, world, dimension, x, y, z",
-                (uuid,),
+                f"SELECT * FROM shop_barrels WHERE owner_uuid IN ({marks}) "
+                "ORDER BY item, variant, world, dimension, x, y, z",
+                owners,
             ).fetchall()
             sales = conn.execute(
-                "SELECT id, item, variant, world, dimension, x, y, z, ts, quantity, revenue, estimated, buyer FROM shop_events "
-                "WHERE owner_uuid=? AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
-                (uuid, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
+                "SELECT id, owner_uuid, item, variant, world, dimension, x, y, z, ts, quantity, revenue, estimated, "
+                "expected_payment, buyer FROM shop_events "
+                f"WHERE owner_uuid IN ({marks}) AND kind='sale' AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
+                (*owners, now - HISTORY_SECONDS, MAX_HISTORY_ROWS),
             ).fetchall()
             undercuts = conn.execute(
                 "SELECT u.* FROM shop_undercuts u JOIN shop_barrels b ON b.world=u.world AND "
                 "b.dimension=u.dimension AND b.x=u.x AND b.y=u.y AND b.z=u.z "
-                "WHERE b.owner_uuid=? AND u.last_seen>=?",
-                (uuid, now - COMPETITION_SECONDS),
+                f"WHERE b.owner_uuid IN ({marks}) AND u.last_seen>=?",
+                (*owners, now - COMPETITION_SECONDS),
             ).fetchall()
             unread = conn.execute(
                 "SELECT COUNT(*) FROM shop_events WHERE owner_uuid=? AND delivered=0", (uuid,),
             ).fetchone()[0]
             first_sale = conn.execute(
-                "SELECT MIN(ts) FROM shop_events WHERE owner_uuid=? AND kind='sale'", (uuid,),
+                f"SELECT MIN(ts) FROM shop_events WHERE owner_uuid IN ({marks}) AND kind='sale'", owners,
             ).fetchone()[0]
             return {"barrels": barrels, "sales": sales[::-1], "undercuts": undercuts, "unread": unread,
-                    "firstSale": first_sale}
+                    "firstSale": first_sale, "friends": friends}
 
         data = self.db._tx(run)
         places = [(b["world"], b["dimension"], b["x"], b["y"], b["z"]) for b in data["barrels"]]
@@ -755,12 +901,13 @@ class ShopStore:
             barrel_index = index.get((s["world"], s["dimension"], s["x"], s["y"], s["z"]), -1)
             if barrel_index >= 0:
                 b = data["barrels"][barrel_index]
-                if s["id"] <= b["history_after"] or (s["item"], s["variant"]) != (b["item"], b["variant"]):
+                if (s["owner_uuid"] != b["owner_uuid"] or s["id"] <= b["history_after"]
+                        or (s["item"], s["variant"]) != (b["item"], b["variant"])):
                     barrel_index = -1
             history.append({
                 "ts": s["ts"], "barrel": barrel_index,
                 "quantity": s["quantity"], "revenue": s["revenue"], "estimated": bool(s["estimated"]),
-                "buyer": buyer,
+                "buyer": buyer, **_underpayment(s),
             })
 
         def window_stats(rows: list[dict]) -> dict:
@@ -796,6 +943,8 @@ class ShopStore:
                 "soldOut": b["count"] <= 0, "lastSeen": b["last_seen"], "since": b["created_at"],
                 "sales": window_stats([h for h in history if h["barrel"] == i]),
             }
+            if b["owner_uuid"] != uuid:
+                entry["owner"] = data["friends"][b["owner_uuid"]] or b["owner_name"]
             pair = (b["item"], b["variant"], b["world"], b["dimension"])
             if pair not in listings_cache:
                 listings_cache[pair] = self._listings(*pair, now)
@@ -845,6 +994,129 @@ class ShopStore:
             result["undercutSince"] = min(since) if since else None
         return result
 
+    def record_friend_profile(self, uuid: str, name: str) -> None:
+        """Record the current verified name without changing any existing request's target UUID."""
+        key = name.lower()
+
+        def run(conn: sqlite3.Connection) -> None:
+            conn.execute("INSERT OR IGNORE INTO shop_friend_seen_accounts VALUES (?)", (uuid,))
+            conn.execute("UPDATE shop_friend_aliases SET current_uuid=NULL WHERE current_uuid=? AND name<>?",
+                         (uuid, key))
+            conn.execute(
+                "INSERT INTO shop_friend_aliases VALUES (?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                "current_uuid=excluded.current_uuid, display_name=excluded.display_name "
+                "WHERE current_uuid IS NOT excluded.current_uuid OR display_name<>excluded.display_name",
+                (key, uuid, uuid, name),
+            )
+
+        self.db._tx(run, immediate=True)
+
+    @staticmethod
+    def _friend_requests(conn: sqlite3.Connection, uuid: str) -> list[sqlite3.Row]:
+        # A request to an already known alias stores the UUID directly. One targeting an unseen
+        # alias uses its immutable first UUID, even if the name has since been taken by someone else.
+        return conn.execute(
+            "SELECT r.id, r.target_name, r.awaiting_retry, COALESCE(r.target_uuid, a.first_uuid) AS target_uuid "
+            "FROM shop_friend_requests r LEFT JOIN shop_friend_aliases a ON a.name=r.target_name AND r.awaiting_retry=0 "
+            "WHERE r.requester_uuid=? ORDER BY r.created_at, r.target_name, r.id", (uuid,),
+        ).fetchall()
+
+    @staticmethod
+    def _linked(
+        conn: sqlite3.Connection, uuid: str, requests: list[sqlite3.Row] | None = None,
+    ) -> dict[str, str | None]:
+        rows = ShopStore._friend_requests(conn, uuid) if requests is None else requests
+        linked: dict[str, str | None] = {}
+        for request in rows:
+            other = request["target_uuid"]
+            if other is None or other == uuid or other in linked:
+                continue
+            reciprocal = conn.execute(
+                "SELECT p.display_name FROM shop_friend_requests r "
+                "LEFT JOIN shop_friend_aliases a ON a.name=r.target_name AND r.awaiting_retry=0 "
+                "LEFT JOIN shop_friend_aliases p ON p.current_uuid=r.requester_uuid "
+                "WHERE r.requester_uuid=? AND COALESCE(r.target_uuid, a.first_uuid)=? LIMIT 1", (other, uuid),
+            ).fetchone()
+            if reciprocal is not None:
+                linked[other] = reciprocal["display_name"]
+        return linked
+
+    @staticmethod
+    def _friend_lists(rows: list[sqlite3.Row], linked: dict[str, str | None]) -> dict:
+        return {
+            "friends": [(linked[r["target_uuid"]] or r["target_name"]).lower()
+                        for r in rows if r["target_uuid"] in linked],
+            "pending": [r["target_name"] for r in rows if r["target_uuid"] not in linked],
+        }
+
+    def friends(self, uuid: str) -> dict:
+        def run(conn: sqlite3.Connection) -> dict:
+            rows = self._friend_requests(conn, uuid)
+            return self._friend_lists(rows, self._linked(conn, uuid, rows))
+
+        return self.db._tx(run)
+
+    def add_friend(self, uuid: str, name: str, target: str, now: int | None = None) -> dict:
+        now = int(time.time()) if now is None else now
+        target = target.lower()
+
+        def run(conn: sqlite3.Connection) -> dict:
+            if NICK_RE.fullmatch(name) and conn.execute(
+                "INSERT OR IGNORE INTO shop_friend_seen_accounts VALUES (?)", (uuid,),
+            ).rowcount:
+                # Compatibility with pre-deployment bearer tokens without letting stale
+                # tokens restore a vacated name or replace a more recently verified name.
+                conn.execute("INSERT OR IGNORE INTO shop_friend_aliases VALUES (?,?,?,?)",
+                             (name.lower(), uuid, uuid, name))
+            rows = self._friend_requests(conn, uuid)
+            alias = conn.execute("SELECT current_uuid FROM shop_friend_aliases WHERE name=?", (target,)).fetchone()
+            other = alias["current_uuid"] if alias is not None else None
+            retry = next((r for r in rows if r["target_name"] == target and r["awaiting_retry"]), None)
+            if other == uuid or (other is None and target == name.lower()):
+                status = "self"
+            elif any(r["target_uuid"] == other and (other is not None or r["target_name"] == target) for r in rows):
+                status = "pending"
+            elif other is not None and retry is not None:
+                # This nickname was known to be vacant: require an explicit add now that it is held.
+                conn.execute("UPDATE shop_friend_requests SET target_uuid=?, awaiting_retry=0 WHERE id=?",
+                             (other, retry["id"]))
+                rows = self._friend_requests(conn, uuid)
+                status = "pending"
+            elif len(rows) >= MAX_FRIENDS:
+                status = "limit"
+            else:
+                conn.execute(
+                    "INSERT INTO shop_friend_requests (requester_uuid, target_name, target_uuid, awaiting_retry, created_at) "
+                    "VALUES (?,?,?,?,?)", (uuid, target, other, int(alias is not None and other is None), now),
+                )
+                rows = self._friend_requests(conn, uuid)
+                status = "pending"
+            linked = self._linked(conn, uuid, rows)
+            if status == "pending" and other in linked:
+                status = "linked"
+            return {"status": status, **self._friend_lists(rows, linked)}
+
+        return self.db._tx(run, immediate=True)
+
+    def remove_friend(self, uuid: str, target: str) -> dict:
+        target = target.lower()
+
+        def run(conn: sqlite3.Connection) -> dict:
+            rows = self._friend_requests(conn, uuid)
+            linked = self._linked(conn, uuid, rows)
+            # Prefer the currently displayed name over a historical request with the same spelling.
+            matched = next((r for r in rows if (linked.get(r["target_uuid"]) or "").lower() == target), None)
+            if matched is None:
+                matched = next((r for r in rows if r["target_name"] == target), None)
+            if matched is not None:
+                conn.execute("DELETE FROM shop_friend_requests WHERE requester_uuid=? AND id=?",
+                             (uuid, matched["id"]))
+                rows = [r for r in rows if r["id"] != matched["id"]]
+                linked.pop(matched["target_uuid"], None)
+            return {"removed": matched is not None, **self._friend_lists(rows, linked)}
+
+        return self.db._tx(run, immediate=True)
+
     def site_snapshot(self, conn: sqlite3.Connection, uuid: str) -> dict:
         """Only the signed-in owner's stock and sold-out events; independent of mod acknowledgements."""
         barrels = conn.execute(
@@ -880,6 +1152,8 @@ class ShopStore:
             "item": row["item"], "variant": row["variant"], "key": _key(row["item"], row["variant"]),
             "quantity": row["quantity"], "revenue": row["revenue"], "estimated": bool(row["estimated"]),
             "delivered": bool(row["delivered"]),
+            **({"remaining": row["remaining"]} if row["remaining"] is not None else {}),
+            **_underpayment(row),
             **({"price": row["price"], "myPrice": row["my_price"],
                 "competitor": {"x": row["cx"], "y": row["cy"], "z": row["cz"]}} if row["kind"] == "undercut" else {}),
         } for row in rows]
@@ -909,6 +1183,7 @@ class ShopStore:
             if removed:
                 conn.execute("DELETE FROM shop_undercuts WHERE world=? AND dimension=? AND x=? AND y=? AND z=?",
                              place)
+                conn.execute(f"DELETE FROM shop_replacement_witnesses WHERE {_PLACE}", place)
             return removed
 
         return self.db._tx(run)
@@ -922,8 +1197,13 @@ class ShopStore:
                 deleted = conn.execute("DELETE FROM shop_events WHERE ts<?",
                                        (now - self.event_retention_seconds,)).rowcount
             prune_receipts(conn, now)
+            # Keep sales, unread alerts and the observation clock. A later stocked
+            # owner opening starts a fresh claim, not a sale against the old baseline.
+            conn.execute("DELETE FROM shop_barrels WHERE empty_since<=? AND count=0 "
+                         "AND payment_known=1 AND payment=0", (now - EMPTY_GRACE_SECONDS,))
             conn.execute("DELETE FROM shop_ingestions WHERE received_at<?", (now - INGESTION_RETENTION_SECONDS,))
             conn.execute("DELETE FROM shop_observation_clock WHERE received_at<?", (now - CLOCK_RETENTION_SECONDS,))
+            conn.execute("DELETE FROM shop_replacement_witnesses WHERE observed_at<?", (now - MAX_OBSERVATION_AGE,))
             conn.execute(
                 "DELETE FROM shop_undercuts WHERE last_seen<? OR NOT EXISTS "
                 "(SELECT 1 FROM shop_barrels b WHERE b.world=shop_undercuts.world "

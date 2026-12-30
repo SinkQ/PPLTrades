@@ -290,7 +290,11 @@ public final class PriceApi {
     }
 
     public static void enqueue(JsonObject report) {
-        enqueue(LocalFiles.REPORTS, report);
+        enqueueWithStatus(report);
+    }
+
+    static ReportOutbox.Admission enqueueWithStatus(JsonObject report) {
+        return enqueue(LocalFiles.REPORTS, report);
     }
 
     static ReportOutbox.Admission enqueueSignScan(JsonObject scan) {
@@ -319,6 +323,14 @@ public final class PriceApi {
                 && !PpltradesConfig.activeApiUrl().isEmpty());
     }
 
+    static CollectionGate.Ticket collectionTicket() {
+        return COLLECTION.ticket();
+    }
+
+    static boolean collectionStillAllowed(CollectionGate.Ticket ticket) {
+        return allowed(ticket, false);
+    }
+
     public static void flush(String serverAddress) {
         flush(serverAddress, false);
     }
@@ -327,6 +339,10 @@ public final class PriceApi {
         if (System.currentTimeMillis() >= nextSignAtMs) {
             flush(serverAddress, true);
         }
+    }
+
+    static boolean signQueueFull() {
+        return LocalFiles.SCANS.atCapacity();
     }
 
     // Used only on the network worker; refresh using elapsed time, not the client wall clock.
@@ -421,7 +437,9 @@ public final class PriceApi {
                     backoff.onFailure(System.currentTimeMillis(), null);
                 }
                 if (scans) {
-                    nextSignAtMs = System.currentTimeMillis() + 60_000L;
+                    // 50 scans per 40 seconds stays below the default 5,000/hour quota.
+                    boolean backlog = sent && outbox.size() >= MAX_BATCH;
+                    nextSignAtMs = System.currentTimeMillis() + (backlog ? 40_000L : 60_000L);
                 }
             } catch (CollectionCancelled ignored) {
                 // Keep the prefix intact for a new, authorized dispatch.
@@ -527,7 +545,8 @@ public final class PriceApi {
             String[] pinned = {null};
             JsonObject result = ListingPages.load(key, 3, maxLots, cursor -> {
                 String path = cursor == null ? basePath : basePath + "&cursor=" + query(cursor);
-                var response = send(pinned[0], base -> request(base, path).GET().build());
+                Function<String, HttpRequest> req = base -> request(base, path).GET().build();
+                var response = pinned[0] == null ? send(null, req, true) : send(pinned[0], req);
                 if (response.http().statusCode() != 200) {
                     return null;
                 }
@@ -764,7 +783,7 @@ public final class PriceApi {
     private static String serializeBatchBody(String version, String serverAddress, List<JsonObject> batch,
                                              boolean compact) {
         PpltradesConfig config = PpltradesConfig.get();
-        boolean includeMapPreviews = !compact && config.collectPrices && config.uploadMapPreviews;
+        boolean includeMapPreviews = config.collectPrices && config.uploadMapPreviews;
         List<JsonObject> reports = new ArrayList<>(batch.size());
         long now = System.currentTimeMillis();
         for (JsonObject report : batch) {
@@ -772,7 +791,7 @@ public final class PriceApi {
             if (!includeMapPreviews) {
                 copy.remove("mapPreview");
             }
-            if (compact) {
+            if (compact && !copy.has("mapSet")) {
                 copy.remove("slots");
             }
             // Время наблюдения уходит как «сколько секунд назад»: часы клиента и сервера не сравниваются.
@@ -780,37 +799,23 @@ public final class PriceApi {
             reports.add(copy);
         }
         String body = reportsBody(version, serverAddress, reports);
+        // The server verifies each set against its slots and shulker contents. Split
+        // large batches instead of silently turning their covers into loose maps.
+        if (reports.stream().anyMatch(report -> report.has("mapSet"))) return body;
         while (body.getBytes(StandardCharsets.UTF_8).length > ReportBatch.MAX_BYTES) {
-            JsonObject largestPreviewReport = null;
-            int largestPreviewSize = -1;
-            for (JsonObject report : reports) {
-                JsonElement preview = report.get("mapPreview");
-                if (preview == null) {
-                    continue;
-                }
-                int size = GSON.toJson(preview).getBytes(StandardCharsets.UTF_8).length;
-                if (size > largestPreviewSize) {
-                    largestPreviewSize = size;
-                    largestPreviewReport = report;
-                }
+            // A too-large batch is split by ReportBatch. Keep images on their reports rather than
+            // acknowledging a compacted request that silently discarded the only copy.
+            if (stripShulkerContents(reports)) {
+                body = reportsBody(version, serverAddress, reports);
+                continue;
             }
-            if (largestPreviewReport == null) {
-                // Сначала жертвуем содержимым шалкеров в раскладках, потом самими раскладками.
-                if (stripShulkerContents(reports)) {
-                    body = reportsBody(version, serverAddress, reports);
-                    continue;
-                }
-                // Превью бочки для продавца необязательно: убираем раскладки, но не сами наблюдения.
-                boolean removed = false;
-                for (JsonObject report : reports) {
-                    removed |= report.remove("slots") != null;
-                }
-                if (removed) {
-                    body = reportsBody(version, serverAddress, reports);
-                }
+            boolean removed = false;
+            for (JsonObject report : reports) {
+                removed |= report.remove("slots") != null;
+            }
+            if (!removed) {
                 break;
             }
-            largestPreviewReport.remove("mapPreview");
             body = reportsBody(version, serverAddress, reports);
         }
         return body;
@@ -1460,7 +1465,7 @@ public final class PriceApi {
                                     .header("X-Exchange-Account", target.account());
                         }
                         if (!write) return builder.GET().build();
-                        if (!path.equals("/v1/exchange/wallet/withdrawals")) builder.header("X-Exchange-Mode", "spot-pilot");
+                        if (!path.startsWith("/v1/exchange/wallet/")) builder.header("X-Exchange-Mode", "spot-pilot");
                         return builder.header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString(json)).build();
                     }).http();
@@ -1583,14 +1588,20 @@ public final class PriceApi {
     }
 
     private static HttpResponse<String> get(String path) throws Exception {
-        return send(null, base -> request(base, path).GET().build()).http();
+        return send(null, base -> request(base, path).GET().build(), true).http();
     }
 
     /** Запрос через ApiTransport (зеркала, прокси); при полной недоступности — подсказка игроку. */
     private static ApiTransport.Response send(String pinnedBase,
             java.util.function.Function<String, HttpRequest> request) throws java.io.IOException, InterruptedException {
+        return send(pinnedBase, request, false);
+    }
+
+    private static ApiTransport.Response send(String pinnedBase, Function<String, HttpRequest> request, boolean publicRead)
+            throws IOException, InterruptedException {
         try {
-            ApiTransport.Response response = ApiTransport.send(pinnedBase, request);
+            ApiTransport.Response response = publicRead && pinnedBase == null
+                    ? ApiTransport.sendPublicRead(request) : ApiTransport.send(pinnedBase, request);
             if (unreachableNotified) {
                 notifyRestored();
             }

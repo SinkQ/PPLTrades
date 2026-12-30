@@ -57,17 +57,22 @@ public final class PrivateJsonFilesTest {
                  "mirrorUrls":["https://second.example.org","https://first.example.org"]}
                 """);
         PpltradesConfig current = PpltradesConfig.readForLoad(path).config();
+        check(current.signSearchNavigationHud && current.signSearchResultsHud,
+                "Existing configurations should keep both search panels visible");
         String oldFile = Files.readString(path);
         expectIoFailure(() -> PpltradesConfig.writeChanges(directory, current, c -> c.showPrices = false));
         check(current.showPrices && oldFile.equals(Files.readString(path)), "Failed edit changed the saved state");
 
         PpltradesConfig committed = PpltradesConfig.writeChanges(path, current, c -> {
             c.showPrices = false;
+            c.signSearchNavigationHud = false;
             c.apiUrl = "https://after.example.org";
             c.mirrorUrls = c.mirrorUrls.reversed();
             c.proxy = "http://fixture-user@proxy.example.org:8080/";
         });
         PpltradesConfig reopened = PpltradesConfig.readForLoad(path).config();
+        check(!reopened.signSearchNavigationHud && reopened.signSearchResultsHud,
+                "Search panel visibility should persist independently");
         check(current.showPrices && !committed.showPrices && !reopened.showPrices,
                 "Successful edit did not create a separate committed snapshot");
         check(reopened.litematicaPurchasePrices, "An unrelated current configuration value was lost");

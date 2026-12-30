@@ -24,6 +24,9 @@ public final class MaterialQuoteTest {
         check(!new MaterialQuote(0, 1.0, 0L).shortage(4), "covered rows are not flagged");
 
         check(parse("{\"listings\":[]}").equals(0L), "valid empty response is zero observed stock");
+        check(parse("""
+                {"listings":[{"count":576,"signs":[["Губки Аренда","64.шт - 1.АБ/ч"]]}, {"count":27}]}
+                """).equals(27L), "Rental stock cannot be purchased as building supplies");
         check(parse("{\"listings\":[{\"count\":64},{\"count\":17}]}").equals(81L),
                 "stock sums reported counts");
         check(parse("{\"listings\":[{\"count\":100000}]}").equals(100000L),

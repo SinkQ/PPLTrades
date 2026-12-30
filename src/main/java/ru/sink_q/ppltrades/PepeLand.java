@@ -26,7 +26,10 @@ public final class PepeLand {
 
     /** Принимаем только хосты в официальной зоне PepeLand, а не произвольные похожие адреса. */
     public static boolean isConnected() {
-        String address = currentAddress();
+        return isOfficialAddress(currentAddress());
+    }
+
+    public static boolean isOfficialAddress(String address) {
         if (address == null || !ServerAddress.isValidAddress(address)) {
             return false;
         }

@@ -131,7 +131,9 @@ public final class SignLint {
 
         // --- цена ---
         SignOfferParser.Offer offer = in.offer();
-        if (offer == null) {
+        if (offer == null && SignOfferParser.isRental(in.lines())) {
+            // аренда: цены продажи на табличке нет и быть не должно
+        } else if (offer == null) {
             out.add(in.exampleLine() == null
                     ? new Issue(Severity.ERROR, "ppltrades.sign.issue.no_price")
                     : new Issue(Severity.ERROR, "ppltrades.sign.issue.no_price.example", in.exampleLine()));

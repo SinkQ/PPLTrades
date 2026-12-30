@@ -13,6 +13,7 @@
 !/server/requirements-dev.txt
 !/server/pytest.ini
 /server/tests/test_telegram_comment_reports.py
+/server/tests/test_telegram_office_requests.py
 __pycache__/
 *.pyc
 *.iml

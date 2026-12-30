@@ -22,7 +22,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from .parser import normalize, parse_price, shulker_size
+from .parser import normalize, parse_actual_offer, parse_price, shulker_size
 
 _WORD_RE = re.compile(r"[a-zа-я]{3,}")
 PREFIX = 1.0
@@ -52,6 +52,10 @@ _PRODUCT_TITLES = (
     (re.compile(_TITLE_PREFIX + r"наблюдател(?:ь|и|я|ей)\b"), "observer"),
     (re.compile(_TITLE_PREFIX + r"(?:пузыр[её]к|пузырьк|бутыл(?:ка|ки|ок))"
                 r"(?:и|а|ов)?[\W_]+опыт[а-я]*\b"), "experience_bottle"),
+    # "Незеритовый бл" is a common abbreviation for a block, not the one-word ingot slang.
+    # Some signs repeat "Незерит" on their second title line; consume it as part of this label.
+    (re.compile(_TITLE_PREFIX + r"незеритов(?:ый|ые|ого|ых)[\W_]+бл(?:ок[а-я]*|\.?)\b"
+                r"(?:[\W_]+незерит[а-я]*(?=$))?"), "netherite_block"),
     (re.compile(_TITLE_PREFIX + r"незеритов(?:ый|ые|ого|ых)[\W_]+меч(?:и|а|ей)?\b"), "netherite_sword"),
     (re.compile(_TITLE_PREFIX + r"(?:чар|зачарованн(?:ое|ые|ого|ых))[\W_]+"
                 r"(?:золот(?:ое|ые|ого|ых)[\W_]+)?яблок(?:о|и|а)?\b"), "enchanted_golden_apple"),
@@ -69,6 +73,18 @@ SOLD_OUT_VARIANT = "sold_out"
 UNRESOLVED_VARIANT = "unresolved"
 UNRESOLVED_PRODUCT = "ambiguous product: the sign does not identify one item in the barrel"
 EMPTY_ITEM = "air"  # stored as the item of a completely empty barrel (with SOLD_OUT_VARIANT)
+# Song titles of records as the game prints them (jukebox_song.*), without the author.
+DISC_SONGS = {"lava_chicken": "Lava Chicken", "creator_music_box": "Creator Music Box"}
+
+
+def disc_song(item: str) -> str | None:
+    """"music_disc_pigstep" -> "pigstep"; None for anything that is not a music disc."""
+    if not item.startswith("music_disc_"):
+        return None
+    song = item.removeprefix("music_disc_")
+    return DISC_SONGS.get(song, song.replace("_", " "))
+
+
 _NAMES_PATH = os.path.join(os.path.dirname(__file__), "names_ru.json")
 
 
@@ -140,6 +156,9 @@ def candidate_names(item: str, variant: str) -> list[str]:
         potion = names["potions"].get(base, {}).get(item)
         if potion:
             out.append(potion)
+    if (song := disc_song(item)) and item in names["items"]:
+        # every record is just "Пластинка" in the game: the song tells them apart ("Пластинка Pigstep")
+        out.append(f'{names["items"][item]} {song}')
     if item in names["items"]:
         out.append(names["items"][item])
         if item.endswith("terracotta") and "glazed" not in item:
@@ -432,12 +451,20 @@ def _product_labels() -> dict[str, frozenset[str]]:
                 if deeper in _names()["items"]:
                     labels[title].add(deeper)
     item_ids = _names()["items"]
+    # "Пластинка Pigstep", "Pigstep / Пластинка": the song names one record; a bare "Пластинка" stays generic.
+    for item, name in item_ids.items():
+        song = _label(disc_song(item) or "")
+        if song:
+            labels.setdefault(f"{_label(name)} {song}", set()).add(item)
+            labels.setdefault(f"{song} {_label(name)}", set()).add(item)
     # Known shorthand may describe a family; it never proves which family member was sold.
     labels.update({
         "аметист": {"amethyst_shard", "amethyst_block", "budding_amethyst", "amethyst_cluster"},
         "азалия": {"azalea", "flowering_azalea"},
         "базальт": {"basalt", "smooth_basalt", "polished_basalt"},
         "глубинный сланец": {"deepslate", "cobbled_deepslate"},
+        "губки": {"sponge"},
+        "мокрые губки": {"wet_sponge"},
         "кварц": {"quartz", "quartz_block", "nether_quartz_ore"},
         "железо": {"iron_ingot", "iron_block", "raw_iron", "raw_iron_block"},
         "медь": {"copper_ingot", "copper_block", "raw_copper", "raw_copper_block"},
@@ -490,6 +517,7 @@ _BUNDLE_TITLE = re.compile(
 _COMPOSITE_PRODUCT_TITLE = re.compile(
     r"(?=.*\bалм(?:аз[а-я]*)?\b)(?=.*\bсет(?:ы|ов)?\b)"
     r"|\bнастольн(?:ая\s+игра|ые\s+игры|ой\s+игры)\b"
+    r"|\b(?:шахмат(?:ы|ный\s+набор|ная\s+доска)|набор\s+шахмат)\b"
     r"|\bголов(?:а|ы|ок|ки)?\s+моб(?:а|ов)\b"
     r"|^(?:конь|лошадь)(?:\s+(?:конь|лошадь))?(?=$|\s+\d)"
 )
@@ -608,7 +636,9 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
 
     # A kit/game is not a vanilla item, even if a component has a catalog name.
     # Check before catalog fallback or sold-out detection can attribute its price/stock.
-    if any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings):
+    if (any(_COMPOSITE_PRODUCT_TITLE.search(heading) for heading in headings)
+            or any(re.search(r"\b(?:\d+|за)\s+(?:набор|комплект)\b", normalize(" ".join(sign)))
+                   for sign in signs)):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     curated, _ = _titled_products(titles)
     phrases = _named_by_phrase(signs)
@@ -630,6 +660,10 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
             return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     picked = choose(pool, signs) or fallback
     item, variant, count, max_stack = (picked["item"], picked.get("variant", ""), picked["count"], picked["maxStack"])
+    # "Порыв ветра" names the enchantment, not the "Заряд ветра" used as decoration.
+    # Their shared word "ветра" would otherwise defeat the generic missing-book check.
+    if item == "wind_charge" and "wind_burst" in _explicit_book_enchantments(titles):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     if item == "enchanted_book" and (expected := _explicit_book_enchantments(titles)):
         actual = {part.split("=")[0].split(":")[-1] for part in variant.split(",")}
         if not expected.intersection(actual):
@@ -645,6 +679,13 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
     missing = detect_sold_out(candidates, signs, item)
     if missing:
         return missing, SOLD_OUT_VARIANT, 0, max_stack, None, SOLD_OUT
+    # A spare sign is often the last item in a barrel. Its stack size must not
+    # be used to price the advertised goods, even when it is the only candidate.
+    if item.endswith("_sign") and not any(
+        re.search(r"\b(?:табличк(?:а|и|у|ами|ам|ах|ой)|табличек|signs?)\b", title)
+        for title in titles
+    ):
+        return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     if not labels and (any(_BUNDLE_TITLE.search(heading) for heading in headings) or
                        (len(pool) > 1 and any(_MIXED_LOT_TITLE.fullmatch(heading) for heading in headings))):
         return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
@@ -661,3 +702,55 @@ def resolve_offer(candidates: list[dict], signs: list[list[str]], fallback: dict
             return item, UNRESOLVED_VARIANT, 0, max_stack, None, UNRESOLVED_PRODUCT
     price, error = parse_price(signs, max_stack, picked.get("slotSize"), shulker_size(item, max_stack))
     return item, variant, count, max_stack, price, error
+
+
+_MAP_CONTAINERS = {
+    kind: frozenset({base, *(f"{color}_{base}" for color in _COLORS)})
+    for kind, base in (("bundle", "bundle"), ("shulker", "shulker_box"))
+}
+
+
+def map_set_stock(metadata: object, slots: list[dict], item: str, variant: str,
+                  count: int) -> tuple[str, int, int] | None:
+    """Validate (kind, maps per container, containers for sale) against the collector's layout.
+
+    The metadata applies to the whole offer, not an arbitrary slot in a mixed barrel.
+    Bundles have no slot contents summary; their canonical map_art candidate establishes
+    type, while maps per bundle are independently corroborated by the reporting accounts.
+    Shulkers are flattened to filled_map in candidates; their physical slots prove the size.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    kind, maps = metadata.get("kind"), metadata.get("count")
+    if not isinstance(kind, str) or kind not in _MAP_CONTAINERS or type(maps) is not int:
+        return None
+    if not 1 <= maps <= (64 if kind == "bundle" else 27 * 64):
+        return None
+    stock = [slot for slot in slots if slot["item"] not in CURRENCY_ITEMS]
+    if not stock or len({slot["slot"] for slot in slots}) != len(slots):
+        return None
+    if any(slot["item"] not in _MAP_CONTAINERS[kind] or slot["count"] != 1 for slot in stock):
+        return None
+    if kind == "bundle":
+        if (item, variant, count) != ("bundle", "map_art", len(stock)):
+            return None
+    else:
+        if (item, variant, count) != ("filled_map", "", maps * len(stock)):
+            return None
+        for slot in stock:
+            contents = slot.get("contents")
+            if (slot.get("contentsMore", 0) or not contents
+                    or any(entry["item"] not in CURRENCY_ITEMS
+                           and (entry["item"] != "filled_map" or entry.get("variant")) for entry in contents)
+                    or sum(entry["count"] for entry in contents if entry["item"] == "filled_map") != maps):
+                return None
+    return kind, maps, len(stock)
+
+
+def resolve_shulker_map_set(signs: list[list[str]], containers: int
+                            ) -> tuple[str, str, int, int, float | None, str | None]:
+    """A stocked map shulker is sold as one container, not 27 stacks of loose maps."""
+    terms = parse_actual_offer(signs, 1, 1, shulker=1)
+    if terms is None:
+        return "shulker_box", "", containers, 1, None, "ambiguous map set price"
+    return "shulker_box", "", containers, 1, terms.pack_price / terms.pack_size, None

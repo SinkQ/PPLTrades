@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import ru.sink_q.ppltrades.sign.SignNicks;
+import ru.sink_q.ppltrades.sign.SignOfferParser;
 import ru.sink_q.ppltrades.util.Json;
 
 import java.util.ArrayList;
@@ -24,6 +25,7 @@ public final class ListingJson {
     public static final int MAX_Y = 2048;
     /** Сколько символов строки таблички храним: сборщик обрезает так же. */
     public static final int MAX_SIGN_LINE = 90;
+    private static final int MAX_SIGNS = 4;
     public static final int SIGN_LINES = 4;
     /** Лоты старше недели сервер не отдаёт; сутки запаса на расхождение часов. */
     private static final long MAX_AGE = 8 * 86_400L;
@@ -84,15 +86,41 @@ public final class ListingJson {
         if (signs == null || signs.isEmpty()) {
             return List.of();
         }
-        int index = 0;
-        if (listing.has("signIndex")) {
-            Long i = Json.integer(listing, "signIndex", 0, signs.size() - 1);
-            if (i == null) {
-                return List.of();
-            }
-            index = i.intValue();
+        return sign(signs, signIndex(listing, signs));
+    }
+
+    /**
+     * Whether any raw sign is a rental, using the shared parser's keyword/time-price rules.
+     * This deliberately reads full JSON lines before {@link #sign(JsonObject)} truncates them;
+     * rentals can be advertised on any of the four signs, including the back of a barrel.
+     */
+    public static boolean isRental(JsonObject listing) {
+        JsonArray signs = Json.array(listing, "signs");
+        if (signs == null || signs.isEmpty()) {
+            return false;
         }
-        return sign(signs, index);
+        for (int index = 0; index < Math.min(MAX_SIGNS, signs.size()); index++) {
+            JsonArray raw = rawSign(signs, index);
+            if (raw == null) {
+                continue;
+            }
+            List<String> lines = new ArrayList<>(SIGN_LINES);
+            for (int i = 0; i < Math.min(SIGN_LINES, raw.size()); i++) {
+                lines.add(raw.get(i) instanceof JsonPrimitive p && p.isString() ? p.getAsString() : "");
+            }
+            if (SignOfferParser.isRental(lines)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int signIndex(JsonObject listing, JsonArray signs) {
+        if (!listing.has("signIndex")) {
+            return 0;
+        }
+        Long index = Json.integer(listing, "signIndex", 0, signs.size() - 1);
+        return index == null ? -1 : index.intValue();
     }
 
     /** Табличка с номером {@code index} (галерея карт всегда берёт первую, как сайт). */
@@ -102,7 +130,8 @@ public final class ListingJson {
     }
 
     private static List<String> sign(JsonArray signs, int index) {
-        if (index < 0 || index >= signs.size() || !(signs.get(index) instanceof JsonArray raw)) {
+        JsonArray raw = rawSign(signs, index);
+        if (raw == null) {
             return List.of();
         }
         List<String> lines = new ArrayList<>(SIGN_LINES);
@@ -111,6 +140,10 @@ public final class ListingJson {
             lines.add(line.length() > MAX_SIGN_LINE ? line.substring(0, MAX_SIGN_LINE) : line);
         }
         return List.copyOf(lines);
+    }
+
+    private static JsonArray rawSign(JsonArray signs, int index) {
+        return index < 0 || index >= signs.size() || !(signs.get(index) instanceof JsonArray raw) ? null : raw;
     }
 
     /** Строка для показа: без «§», управляющих и невидимых символов, без пробелов по краям. */
