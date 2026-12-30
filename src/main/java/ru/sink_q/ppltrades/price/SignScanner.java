@@ -18,6 +18,7 @@ import ru.sink_q.ppltrades.PpltradesConfig;
 import ru.sink_q.ppltrades.sign.BarrelSigns;
 import ru.sink_q.ppltrades.sign.SignScanItems;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,7 +43,8 @@ public final class SignScanner {
     private record Seen(int hash, long queuedAt) {}
     private record Area(String world, String dimension, int x, int z) {}
 
-    private static ClientLevel level;
+    // Identity check only: never keep a discarded level and its loaded chunks alive.
+    private static WeakReference<ClientLevel> scannedLevel = new WeakReference<>(null);
     private static String world;
     private static String dimension;
     private static final ArrayDeque<long[]> chunks = new ArrayDeque<>();
@@ -63,9 +65,10 @@ public final class SignScanner {
             return;
         }
         String currentWorld = PepeLand.worldId();
-        if (mc.level != level || currentWorld == null || !currentWorld.equals(world)) {
+        ClientLevel level = mc.level;
+        if (level != scannedLevel.get() || currentWorld == null || !currentWorld.equals(world)) {
             reset();
-            level = mc.level;
+            scannedLevel = new WeakReference<>(level);
             world = currentWorld;
             dimension = level.dimension().identifier().toString();
         }
@@ -83,20 +86,20 @@ public final class SignScanner {
         int chunkCount = 0;
         while (!chunks.isEmpty() && chunkCount++ < MAX_CHUNKS_PER_TICK && System.nanoTime() < deadline) {
             long[] chunk = chunks.poll();
-            collectBarrels(chunk[0], chunk[1]);
+            collectBarrels(level, chunk[0], chunk[1]);
         }
         while (!barrels.isEmpty() && now >= nextAdmissionAt && System.nanoTime() < deadline
                 && !PriceApi.signQueueFull()) {
             BlockPos barrel = barrels.poll();
             queued.remove(barrel);
-            inspect(barrel, now);
+            inspect(level, barrel, now);
         }
         PriceApi.flushSignScans(PepeLand.currentAddress());
     }
 
     /** Abandon only the local traversal, not the durable upload queue. */
     public static void reset() {
-        level = null;
+        scannedLevel.clear();
         world = null;
         dimension = null;
         chunks.clear();
@@ -127,7 +130,7 @@ public final class SignScanner {
         chunks.addAll(order);
     }
 
-    private static void collectBarrels(long cx, long cz) {
+    private static void collectBarrels(ClientLevel level, long cx, long cz) {
         LevelChunk chunk = level.getChunkSource().getChunk((int) cx, (int) cz, ChunkStatus.FULL, false);
         if (chunk == null) {
             return;
@@ -156,7 +159,7 @@ public final class SignScanner {
         }
     }
 
-    private static void inspect(BlockPos barrel, long now) {
+    private static void inspect(ClientLevel level, BlockPos barrel, long now) {
         if (!level.hasChunkAt(barrel)) {
             return;
         }

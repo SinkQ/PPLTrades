@@ -21,6 +21,7 @@ import ru.sink_q.ppltrades.compat.litematica.LitematicaPrices;
 import ru.sink_q.ppltrades.compat.modmenu.PpltradesConfigScreen;
 import ru.sink_q.ppltrades.price.BarrelCollector;
 import ru.sink_q.ppltrades.price.PriceApi;
+import ru.sink_q.ppltrades.price.SignScanner;
 
 public class Ppltrades implements ClientModInitializer {
     public static final String MOD_ID = "ppltrades";
@@ -95,13 +96,15 @@ public class Ppltrades implements ClientModInitializer {
         ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client, next) -> {
             PriceApi.invalidateCollection();
             BarrelCollector.reset();
+            // The next level may not be a trading world, so the scanner may never tick there.
+            SignScanner.reset();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             PriceApi.invalidateCollection();
             BarrelCollector.reset();
             ru.sink_q.ppltrades.shop.ShopNotifier.onDisconnect();
             ru.sink_q.ppltrades.exchange.WalletNotifier.reset();
-            ru.sink_q.ppltrades.price.SignScanner.onDisconnect();
+            SignScanner.onDisconnect();
             PriceApi.clearPrices();
             PriceApi.saveQueue();
         });
@@ -149,7 +152,7 @@ public class Ppltrades implements ClientModInitializer {
         }
         if (isCollectingActive()) {
             BarrelCollector.tick(mc);
-            ru.sink_q.ppltrades.price.SignScanner.tick(mc);
+            SignScanner.tick(mc);
             if ((ticks % REPORTS_FLUSH_TICKS == 0 && PriceApi.hasQueued()) || PriceApi.hasFullBatch()) {
                 PriceApi.flush(PepeLand.currentAddress());
             }
